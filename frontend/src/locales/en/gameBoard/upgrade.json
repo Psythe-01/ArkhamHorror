@@ -26,6 +26,10 @@
     
     "unspendableXp": "Unspendable XP",
     "xp": "{total} XP",
-    "victoryDisplay": "Victory Display"
+    "victoryDisplay": "Victory Display",
+    "spentXp": "Spent XP",
+    "tally": {
+      "vengeance": "Vengeance"
+    }
 
 }

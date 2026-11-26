@@ -6,12 +6,15 @@ import type { AbilityLabel, AbilityMessage, Message } from '@/arkham/types/Messa
 import { MessageType } from '@/arkham/types/Message'
 import { imgsrc } from '@/arkham/helpers'
 import { cardImage } from '@/arkham/cardImages'
+import { cardProhibition, isProhibited } from '@/arkham/cardProhibitions'
+import ProhibitedBadge from '@/arkham/components/ProhibitedBadge.vue'
 import AbilityButton from '@/arkham/components/AbilityButton.vue'
 import AbilitiesMenu from '@/arkham/components/AbilitiesMenu.vue'
 import * as ArkhamGame from '@/arkham/types/Game'
 import { IsMobile } from '@/arkham/isMobile'
 import { useDebug } from '@/arkham/debug'
 import { useCardStore } from '@/stores/cards'
+import { CARD_FLIGHT_ATTR, useCardFlight } from '@/arkham/cardFlight'
 
 export interface Props {
   game: Game
@@ -73,6 +76,9 @@ const cardAction = computed(() => {
 const solo = inject<Ref<boolean>>('solo')
 const showOtherPlayersHands = inject<Ref<boolean>>('showOtherPlayersHands')
 
+// Where a drawn card lands when the spotlight hands it over.
+const cardFlightStyle = useCardFlight(id)
+
 function isAbility(v: Message): v is AbilityLabel {
   if (v.tag !== 'AbilityLabel') {
     return false
@@ -114,9 +120,26 @@ const abilities = computed(() => {
   }, [])
 })
 
+/* Whether the game is offering this card right now, for whatever purpose.
+ *
+ * A ban on one use of a card says nothing about another: Antarctic Wind stops you
+ * playing cards and leaves committing to a skill test open, and the commit is on
+ * offer in the same breath (#5959). Marking the card then reads as "you cannot do
+ * this" over the one thing you can -- so a card the game is offering is not
+ * marked, which is the same reasoning that keeps cost and timing out of the
+ * prohibition list in the first place. */
+const onOffer = computed(() => cardAction.value !== -1)
+
+/* Greyed as well as badged, so a card an effect has taken away reads as spent
+ * at a glance rather than only on hover. ProhibitedBadge owns the mark itself. */
+const prohibited = computed(
+  () => !onOffer.value && isProhibited(cardProhibition(props.game, props.ownerId, id.value)),
+)
+
 const classObject = computed(() => {
   return {
     'card--can-interact': cardAction.value !== -1 || (isMobile.value && abilities.value.length > 0),
+    'card--prohibited': prohibited.value,
   }
 })
 
@@ -275,6 +298,8 @@ function oilPaintEffect(canvas, radius, intensity) {
   <div
     class="card-container"
     :data-index="id"
+    :[CARD_FLIGHT_ATTR]="id"
+    :style="cardFlightStyle"
     v-if="solo || showOtherPlayersHands || investigatorId == ownerId || revealed"
   >
     <img
@@ -290,14 +315,16 @@ function oilPaintEffect(canvas, radius, intensity) {
       @click="handleCardClick"
     />
 
+    <ProhibitedBadge :game="game" :ownerId="ownerId" :cardId="id" :suppressed="onOffer" />
+
     <button
       v-if="canDebugCustomize"
       class="debug-customize"
       type="button"
-      title="Debug customize"
+      :title="$t('debugUi.debugCustomize')"
       @click.stop="debugCustomize"
     >
-      <font-awesome-icon icon="wrench" />
+      <font-awesome-icon icon="bug" />
     </button>
 
     <AbilityButton
@@ -336,6 +363,12 @@ function oilPaintEffect(canvas, radius, intensity) {
 .card--can-interact {
   border: 2px solid var(--select);
   cursor: pointer;
+}
+
+/* Readable at a glance without hiding the card: the art stays identifiable, it
+   just stops looking live. */
+.card--prohibited {
+  filter: grayscale(0.6) brightness(0.8);
 }
 
 .card-container {

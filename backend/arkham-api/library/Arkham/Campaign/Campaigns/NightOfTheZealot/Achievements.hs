@@ -15,6 +15,7 @@ module Arkham.Campaign.Campaigns.NightOfTheZealot.Achievements (
 
 import Arkham.Achievement
 import Arkham.Asset.Cards qualified as Assets
+import Arkham.Asset.Types qualified as Asset
 import Arkham.Campaign.Types (campaignDifficulty)
 import Arkham.CampaignLogKey
 import Arkham.Campaigns.NightOfTheZealot.Key
@@ -24,15 +25,18 @@ import Arkham.Classes.HasGame
 import Arkham.Classes.HasQueue
 import Arkham.Classes.Query
 import Arkham.Difficulty
-import Arkham.Enemy.Cards qualified as Enemies
+import Arkham.Enemy.CardDefs.NightOfTheZealot.ReturnCultOfUmordhoth qualified as Enemies
+import Arkham.Enemy.CardDefs.NightOfTheZealot.TheDevourerBelow qualified as Enemies
+import Arkham.Enemy.CardDefs.NightOfTheZealot.TheGathering qualified as Enemies
 import Arkham.Enemy.Types (Field (..))
 import Arkham.Game.Base
 import Arkham.Game.Settings (activeUltimatumsAndBoons)
 import Arkham.Helpers.Campaign (stored)
 import Arkham.Helpers.Modifiers (getFullModifiers)
-import Arkham.Helpers.SkillTest (getSkillTestInvestigator)
+import Arkham.Helpers.SkillTest (getSkillTestInvestigator, isFighting)
 import Arkham.Id
-import Arkham.Location.Cards qualified as Locations
+import Arkham.Location.CardDefs.NightOfTheZealot.TheMidnightMasks qualified as Locations
+import Arkham.Location.CardDefs.ReturnToNightOfTheZealot.ReturnToTheMidnightMasks qualified as Locations
 import Arkham.Location.Types (Field (..))
 import Arkham.Matcher
 import Arkham.Message
@@ -42,7 +46,7 @@ import Arkham.Prelude
 import Arkham.Projection
 import Arkham.Target
 import Arkham.Trait (Trait (Cultist, Ghoul))
-import Arkham.Treachery.Cards qualified as Treacheries
+import Arkham.Treachery.CardDefs.ReturnToNightOfTheZealot.ReturnToTheDevourerBelow qualified as Treacheries
 import Arkham.UltimatumsAndBoons.Types
 import Data.Aeson.Key qualified as Key
 
@@ -104,35 +108,40 @@ runNotzAchievements msg = whenEligibleCampaign $ case msg of
     cardDef <- fieldMap EnemyCard toCardDef eid
 
     when (Ghoul `elem` traits) do
-      bumpCounter ghoulsDefeatedKey
+      bumpCounter ghoulsDefeatedKey 1
       -- "Pinch Hitter": 3 Ghouls with one Baseball Bat, without it breaking.
-      -- Kills are counted per asset id; a broken (discarded) bat's id simply
-      -- never reaches 3, and a re-played copy enters with a fresh id.
+      -- Kills are counted per asset id (each bat gets its own store key, so the
+      -- bumps stay atomic); a broken (discarded) bat's key simply never reaches
+      -- 3, and a re-played copy enters with a fresh id.
       for_ source.asset \aid -> do
         isBat <- selectAny $ AssetWithId aid <> mapOneOf assetIs [Assets.baseballBat, Assets.baseballBat2]
-        when isBat do
-          kills <- fromMaybe mempty <$> stored @(Map Text Int) baseballBatKillsKey
-          let kills' = insertWith (+) (tshow aid) 1 kills
-          setStore baseballBatKillsKey kills'
-          when (findWithDefault 0 (tshow aid) kills' >= 3) do
-            earnAchievement $ NightOfTheZealotAchievement PinchHitter
+        when isBat $ bumpCounter (baseballBatKillsKey aid) 1
 
     when (Cultist `elem` traits && cdUnique cardDef) do
-      bumpCounter uniqueCultistsDefeatedKey
+      bumpCounter uniqueCultistsDefeatedKey 1
 
     when (cardDef == Enemies.ghoulPriest) do
       -- "The Zealot's Revenge": Lita Chantler's reaction (+1 damage while the
-      -- attack's skill test resolves) deals the killing blow, i.e. without her
-      -- bonus the total damage would not have reached his (modified) health.
-      getSkillTestInvestigator >>= traverse_ \iid -> do
-        litas <- select $ assetIs Assets.litaChantler
-        mods <- getFullModifiers iid
-        let litaBonus = sum [n | Modifier src (DamageDealt n) _ _ <- mods, maybe False (`elem` litas) src.asset]
-        when (litaBonus > 0) do
-          dmg <- field EnemyDamage eid
-          mHealth <- field EnemyHealth eid
-          when (maybe False (\h -> dmg - litaBonus < h) mHealth) do
-            earnAchievement $ NightOfTheZealotAchievement TheZealotsRevenge
+      -- attack's skill test resolves) deals the killing blow. Her bonus has to
+      -- be the damage that finishes him, not merely part of the blow that did:
+      -- without her bonus the total damage must not have reached his (modified)
+      -- health, so an attack that would have killed him anyway does not count
+      -- (#5948).
+      whenM (isFighting eid) do
+        getSkillTestInvestigator >>= traverse_ \iid -> do
+          litas <- select $ assetIs Assets.litaChantler
+          mods <- getFullModifiers iid
+          let litaBonus =
+                sum
+                  [ n
+                  | Modifier {modifierSource = src, modifierType = DamageDealt n} <- mods
+                  , maybe False (`elem` litas) src.asset
+                  ]
+          when (litaBonus > 0) do
+            dmg <- field EnemyDamage eid
+            mHealth <- field EnemyHealth eid
+            when (maybe False (\h -> dmg - litaBonus < h) mHealth) do
+              earnAchievement $ NightOfTheZealotAchievement TheZealotsRevenge
       -- "Do You Get It Now?": Billy Cooper's Forced ability triggers off any
       -- Monster defeated at his location; the achievement wants specifically
       -- the Ghoul Priest, so check Billy is at the priest's location.
@@ -153,14 +162,7 @@ runNotzAchievements msg = whenEligibleCampaign $ case msg of
   -- ability 1 on their location.
   UseCardAbility _ source 1 _ _ -> whenMidnightMasks $ for_ source.location \lid -> do
     code <- field LocationCardCode lid
-    when (code `elem` oncePerGameLocationCodes) do
-      used <- fromMaybe [] <$> stored @[CardCode] tourOfArkhamKey
-      let used' = nub (code : used)
-      setStore tourOfArkhamKey used'
-      inPlay <- selectField LocationCardCode Anywhere
-      let required = filter (`elem` oncePerGameLocationCodes) (nub inPlay)
-      when (notNull required && all (`elem` used') required) do
-        earnAchievement $ NightOfTheZealotAchievement TourOfArkham
+    when (code `elem` oncePerGameLocationCodes) $ insertGlobal tourOfArkhamKey code
 
   -- "But Do I Have To?": leaving Your House mid-round during the first three
   -- rounds also breaks the achievement, not just being elsewhere at round end.
@@ -180,11 +182,27 @@ runNotzAchievements msg = whenEligibleCampaign $ case msg of
         selectAny $ UneliminatedInvestigator <> not_ (InvestigatorAt (locationIs Locations.yourHouse))
       leftHome <- fromMaybe False <$> stored @Bool leftHomeKey
       if houseInPlay && not violation && not leftHome
-        then do
-          setStore stayedHomeRoundsKey (rounds + 1)
-          when (rounds + 1 == 3) do
-            earnAchievement $ NightOfTheZealotAchievement ButDoIHaveTo
+        then bumpCounter stayedHomeRoundsKey 1
         else setStore leftHomeKey True
+
+  -- Deferred threshold checks. 'bumpCounter'/'insertGlobal' do their arithmetic
+  -- when the message is processed, so the value is only correct here.
+  CounterBumped k | k == stayedHomeRoundsKey -> do
+    whenM ((== 3) <$> storedInt k) do
+      earnAchievement $ NightOfTheZealotAchievement ButDoIHaveTo
+  CounterBumped k | baseballBatKillsPrefix `isPrefixOf` k -> do
+    -- Re-select rather than parsing the asset id back out of the key. Credited
+    -- to the wielder, not the table.
+    bats <- select $ mapOneOf assetIs [Assets.baseballBat, Assets.baseballBat2]
+    for_ bats \aid -> whenM ((>= 3) <$> storedInt (baseballBatKillsKey aid)) do
+      field Asset.AssetController aid >>= traverse_ \iid ->
+        earnAchievementBy iid $ NightOfTheZealotAchievement PinchHitter
+  GlobalInserted k | k == tourOfArkhamKey -> do
+    used <- fromMaybe [] <$> stored @[CardCode] k
+    inPlay <- selectField LocationCardCode Anywhere
+    let required = filter (`elem` oncePerGameLocationCodes) (nub inPlay)
+    when (notNull required && all (`elem` used) required) do
+      earnAchievement $ NightOfTheZealotAchievement TourOfArkham
   _ -> pure ()
 
 {- | Gate the whole module (including store writes) to campaigns that can earn
@@ -252,22 +270,21 @@ ghoulsDefeatedKey
   , stayedHomeRoundsKey
   , leftHomeKey
   , tourOfArkhamKey
-  , baseballBatKillsKey
+  , baseballBatKillsPrefix
     :: Text
 ghoulsDefeatedKey = "notzAchGhoulsDefeated"
 uniqueCultistsDefeatedKey = "notzAchUniqueCultistsDefeated"
 stayedHomeRoundsKey = "notzAchStayedHomeRounds"
 leftHomeKey = "notzAchLeftHome"
 tourOfArkhamKey = "notzAchTourOfArkham"
-baseballBatKillsKey = "notzAchBaseballBatKills"
+baseballBatKillsPrefix = "notzAchBaseballBatKills:"
+
+-- One key per bat: a map value cannot be bumped atomically.
+baseballBatKillsKey :: AssetId -> Text
+baseballBatKillsKey aid = baseballBatKillsPrefix <> tshow aid
 
 setStore :: (HasQueue Message m, ToJSON a) => Text -> a -> m ()
 setStore k v = push $ SetGlobal CampaignTarget (Key.fromText k) (toJSON v)
 
 storedInt :: (HasCallStack, HasGame m) => Text -> m Int
 storedInt k = fromMaybe 0 <$> stored k
-
-bumpCounter :: (HasCallStack, HasGame m, HasQueue Message m) => Text -> m ()
-bumpCounter k = do
-  n <- storedInt k
-  setStore k (n + 1)

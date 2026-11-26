@@ -5,6 +5,7 @@ import Arkham.Asset.Cards qualified as Cards
 import Arkham.Asset.Import.Lifted
 import Arkham.Campaigns.TheDrownedCity.Helpers
 import Arkham.Helpers.Modifiers (ModifierType (..), modifySelect)
+import Arkham.I18n
 import Arkham.Keyword qualified as Keyword
 import Arkham.Matcher
 import Arkham.Message.Lifted.Choose
@@ -35,7 +36,9 @@ instance HasAbilities HorrorInClaySculptureOfDreams where
   getAbilities (HorrorInClaySculptureOfDreams a) =
     -- The glyphs sit above the [fast] ability, so it stays blank until every one of
     -- them has been translated.
-    [ controlled a 1 (glyphsAllKnown "UXOODFZ") $ FastAbility (exhaust a)
+    [ cardI18n (withI18nTooltip "horrorInClay.blankOrMove")
+        $ controlled a 1 (glyphsAllKnown "UXOODFZ")
+        $ FastAbility (exhaust a)
     , artifactAbility a 2
     ]
 
@@ -46,9 +49,9 @@ instance RunMessage HorrorInClaySculptureOfDreams where
       campaignI18n $ chooseOneM iid do
         -- Blanking the sculpture also takes the hunter/prey grant above with it,
         -- which is the whole point of turning it off for a round.
-        labeled' "horrorInClay.blankPrintedText" $ roundModifier (attrs.ability 1) attrs Blank
+        labeled "horrorInClay.blankPrintedText" $ roundModifier (attrs.ability 1) attrs Blank
         when (notNull starSpawn) do
-          labeled' "horrorInClay.moveStarSpawn" $ chooseTargetM iid starSpawn \eid -> do
+          labeled "horrorInClay.moveStarSpawn" $ chooseTargetM iid starSpawn \eid -> do
             connecting <- select $ connectedFrom (locationWithEnemy eid) <> LocationCanBeEnteredBy eid
             chooseTargetM iid connecting $ enemyMoveTo (attrs.ability 1) eid
       pure a

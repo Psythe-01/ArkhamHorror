@@ -1,6 +1,6 @@
 {-# OPTIONS_GHC -Wno-orphans #-}
 
-module Arkham.SkillTest.Runner (module X, totalModifiedSkillValue) where
+module Arkham.SkillTest.Runner (module X, totalModifiedSkillValue, withSkillTestCards) where
 
 import Arkham.SkillTest as X
 
@@ -8,13 +8,13 @@ import Arkham.Ability
 import Arkham.Action qualified as Action
 import Arkham.Calculation
 import Arkham.Card
-import Arkham.ChaosBag.RevealStrategy
 import Arkham.ChaosToken
 import Arkham.ChaosToken.Types
 import Arkham.Classes hiding (matches)
 import Arkham.Classes.HasGame
 import Arkham.Deck qualified as Deck
 import Arkham.Game.Utils (maybeLocation)
+import Arkham.Helpers.Ability (getResolvableHauntedAbilities)
 import Arkham.Helpers.ChaosToken (getModifiedChaosTokenFaces)
 import Arkham.Helpers.Cost (getCanAffordCost)
 import Arkham.Helpers.Enemy (ignoredKeywordWindowsForEnemy)
@@ -66,6 +66,29 @@ skillTestSourceToMaybeCard (toSource -> source) = case source of
   PaymentSource inner -> skillTestSourceToMaybeCard inner
   s -> sourceToMaybeCard s
 
+{- | Fill in the cards the client renders for a test: its source and its target.
+
+Called where the test is installed, not just at declaration. A revelation test opens a
+@WouldPerformRevelationSkillTest@ window, and a skill test with two or more available
+skills asks which to use, both before 'BeginSkillTestAfterFast' runs -- so a test that
+only learned its cards at declaration sat on screen with no card at all.
+
+The ability source is unwrapped first so an ability's own card wins over the card the
+ability happens to be printed on.
+-}
+withSkillTestCards :: (HasCallStack, HasGame m) => SkillTest -> m SkillTest
+withSkillTestCards s = do
+  mAbilityCardId <- case s.source of
+    AbilitySource src _ -> fmap toCardId <$> skillTestSourceToMaybeCard src
+    UseAbilitySource _ src _ -> fmap toCardId <$> skillTestSourceToMaybeCard src
+    t -> fmap toCardId <$> skillTestSourceToMaybeCard t
+  mTargetCardId <- fmap toCardId <$> skillTestTargetToMaybeCard s.target
+  mSourceCardId <- fmap toCardId <$> skillTestSourceToMaybeCard s.source
+  pure
+    $ s
+    & (targetCardL .~ mTargetCardId)
+    & (sourceCardL .~ (mAbilityCardId <|> mSourceCardId))
+
 totalModifiedSkillValue :: HasGame m => SkillTest -> m Int
 totalModifiedSkillValue s = do
   results <- calculateSkillTestResultsData s
@@ -92,9 +115,9 @@ computeCommitCosts iid cards = do
 instance RunMessage SkillTest where
   runMessage msg s@SkillTest {..} = case msg of
     RepeatSkillTest sid skillTestId' | skillTestId' == skillTestId -> do
-      push
-        $ BeginSkillTestWithPreMessages' []
-        $ ( buildSkillTest
+      let
+        repeated =
+          ( buildSkillTest
               sid
               skillTestInvestigator
               skillTestSource
@@ -103,15 +126,54 @@ instance RunMessage SkillTest where
               skillTestBaseValue
               (fromMaybe skillTestDifficulty skillTestOriginalDifficulty)
           )
-          { skillTestAction = skillTestAction
-          }
+            { skillTestAction = skillTestAction
+            , skillTestDifficultyIncrease = skillTestDifficultyIncrease
+            }
+      -- A repeat is not the declaring card's own test, so it is deferred here rather than
+      -- by 'handleSkillTestNesting': the card's tail must not ride along with it, or an
+      -- event that repeats a test (Live and Learn) discards only after the repeat ends.
+      --
+      -- The window it was declared in is after ST.8, outside the test's own steps, so the
+      -- repeat nests inside that window: it runs to completion and then the window
+      -- continues, where a second copy can answer the same failure again. Carry the ask
+      -- across rather than re-emitting it, and re-seat this test for its duration -- it has
+      -- torn down by then, and the window's cards still read it.
+      let
+        isThisWindowAsk = \case
+          Do (CheckWindows ws) -> flip any ws \w -> case windowType w of
+            Window.SkillTestEnded st -> st.id == skillTestId
+            _ -> False
+          _ -> False
+      let
+        -- the declaring card still has a tail in the queue, so the repeat goes where the
+        -- ask sat (after that tail) and the window resumes behind it
+        withResume windowAsk =
+          BeginSkillTestWithPreMessages' [] repeated
+            : concat
+              [ [RestoreSkillTestForWindow (Just s), a, RestoreSkillTestForWindow Nothing]
+              | a <- windowAsk
+              ]
+      inSkillTestWindow <- fromQueue $ elem EndSkillTestWindow
+      if inSkillTestWindow
+        then do
+          windowAsk <- popMessagesMatching isThisWindowAsk
+          -- while this test is still current, so 'EffectNextSkillTestWindow' re-points
+          push $ NextSkillTest sid
+          insertAfterMatching (withResume windowAsk) (== EndSkillTestWindow)
+        else
+          -- this test has already torn down and been re-seated for its own window, so there
+          -- is no sentinel left to defer behind
+          findFromQueue isThisWindowAsk >>= \case
+            Just _ -> replaceMessageMatching isThisWindowAsk (withResume . pure)
+            Nothing -> push $ BeginSkillTestWithPreMessages' [] repeated
       pure s
     IncreaseSkillTestDifficulty n -> do
       -- see: faqs/drawing-thin
-      -- This alters the test's *inherent* difficulty, so it must also apply to
-      -- the original difficulty a RepeatSkillTest (Live and Learn) restores.
-      let increase (SkillTestDifficulty d) = SkillTestDifficulty (SumCalculation [d, Fixed n])
-      pure $ s & difficultyL %~ increase & originalDifficultyL %~ fmap increase
+      -- Tracked apart from the difficulty calculation so a SetDifficulty effect
+      -- (Sixth Sense, Unearth the Ancients) replaces the base value without
+      -- swallowing the increase. It is the test's *inherent* difficulty though,
+      -- so a RepeatSkillTest (Live and Learn) carries it over.
+      pure $ s & difficultyIncreaseL +~ n
     ChaosTokenCanceled _ _ token -> do
       let cancelIf t = if t.id == token.id then token {chaosTokenCancelled = True} else t
       pure
@@ -153,12 +215,7 @@ instance RunMessage SkillTest where
         $ windows'
         <> ignoreWindows
         <> [Do BeginSkillTestAfterFast, windowMsg, BeforeSkillTest s.id, EndSkillTestWindow]
-      mAbilityCardId <- case skillTestSource of
-        AbilitySource src _ -> fmap toCardId <$> skillTestSourceToMaybeCard src
-        UseAbilitySource _ src _ -> fmap toCardId <$> skillTestSourceToMaybeCard src
-        t -> fmap toCardId <$> skillTestSourceToMaybeCard t
-      mTargetCardId <- fmap toCardId <$> skillTestTargetToMaybeCard skillTestTarget
-      mSourceCardId <- fmap toCardId <$> skillTestSourceToMaybeCard skillTestSource
+      withCards <- withSkillTestCards s
 
       updatedSkillTestType <- case skillTestType of
         SkillSkillTest stype -> SkillSkillTest <$> getAlternateSkill s stype
@@ -188,9 +245,7 @@ instance RunMessage SkillTest where
                   $ foldr applyModifiers (mapToList skillTestIconValues) mods
 
       pure
-        $ s
-        & (targetCardL .~ mTargetCardId)
-        & (sourceCardL .~ (mAbilityCardId <|> mSourceCardId))
+        $ withCards
         & (skillTestTypeL .~ updatedSkillTestType)
         & (iconValuesL .~ icons)
         & (baseValueL .~ updatedBaseValue)
@@ -261,37 +316,21 @@ instance RunMessage SkillTest where
                   t <- getRandom
                   pushAll
                     $ resolve (RevealChaosToken (toSource s) iid (ChaosToken t chaosTokenFace (Just iid) False False))
-        | otherwise -> do
-            let
-              applyRevealStategyModifier (MultiReveal _ b) (ChangeRevealStrategy n) = MultiReveal n b
-              applyRevealStategyModifier _ (ChangeRevealStrategy n) = n
-              applyRevealStategyModifier n RevealAnotherChaosToken = MultiReveal n (Reveal 1)
-              applyRevealStategyModifier n (DrawAdditionalChaosTokens m) =
-                let
-                  go = \case
-                    Reveal x -> RevealAndChoose (x + m) 1
-                    RevealAndChoose x z -> RevealAndChoose (x + m) z
-                    other -> other
-                 in
-                  go n
-              applyRevealStategyModifier n _ = n
-              revealStrategy =
-                foldl' applyRevealStategyModifier (Reveal 1) (modifiers' <> modifiers'')
+        -- Scrying Mirror performed ST.3 back in the test's "after it begins" window, so
+        -- the tokens are already in hand. Resolve those instead of drawing again.
+        | RevealChaosTokensBeforeCommittingCards `elem` modifiers''
+        , notNull skillTestSetAsideChaosTokens -> do
             hasRun <- fromQueue (elem (RunSkillTest iid))
-            lockCommits <-
-              if RevealChaosTokensBeforeCommittingCards `notElem` modifiers''
-                then for (concat $ Map.elems skillTestCommittedCards) \card ->
-                  skillTestModifier s.id (SkillTestSource s.id) card MustBeCommitted
-                else pure []
+            pushAll $ RevealSkillTestChaosTokens iid : [RunSkillTest iid | not hasRun]
+        | otherwise -> do
+            revealStrategy <- getSkillTestRevealStrategy s
+            hasRun <- fromQueue (elem (RunSkillTest iid))
+            lockCommits <- for (concat $ Map.elems skillTestCommittedCards) \card ->
+              skillTestModifier s.id (SkillTestSource s.id) card MustBeCommitted
             pushAll
-              $ [ RequestChaosTokens (toSource s) (Just iid) revealStrategy SetAside
-                ]
-              <> ( guard (RevealChaosTokensBeforeCommittingCards `notElem` modifiers'')
-                     *> ( lockCommits
-                            <> [ DoStep 3 (CommitToSkillTest s.id (Label "$label.doneCommitting" [CheckAllAdditionalCommitCosts]))
-                               ]
-                        )
-                 )
+              $ [RequestChaosTokens (toSource s) (Just iid) revealStrategy SetAside]
+              <> lockCommits
+              <> [DoStep 3 (CommitToSkillTest s.id (Label "$label.doneCommitting" [CheckAllAdditionalCommitCosts]))]
               <> [RunSkillTest iid | not hasRun]
       pure s
     DrawAnotherChaosToken iid -> do
@@ -303,17 +342,17 @@ instance RunMessage SkillTest where
       withQueue_ $ filter $ \case
         Will FailedSkillTest {} -> False
         Will PassedSkillTest {} -> False
-        CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _] ->
+        CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _ _] ->
           False
-        CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _] ->
+        CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _ _] ->
           False
-        Do (CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _]) ->
+        Do (CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _ _]) ->
           False
-        Do (CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _]) ->
+        Do (CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _ _]) ->
           False
-        CheckWindows [Window Timing.After (Window.SkillTestStep ResolveChaosSymbolEffectsStep) _] ->
+        CheckWindows [Window Timing.After (Window.SkillTestStep ResolveChaosSymbolEffectsStep) _ _] ->
           False
-        Do (CheckWindows [Window Timing.After (Window.SkillTestStep ResolveChaosSymbolEffectsStep) _]) ->
+        Do (CheckWindows [Window Timing.After (Window.SkillTestStep ResolveChaosSymbolEffectsStep) _ _]) ->
           False
         Ask player' (ChooseOne [SkillTestApplyResultsButton])
           | player == player' -> False
@@ -325,20 +364,17 @@ instance RunMessage SkillTest where
       pure s
     RequestedChaosTokens (SkillTestSource sid) (Just iid) chaosTokens -> do
       skillTestModifiers' <- getModifiers (SkillTestTarget sid)
-      windowMsg <- checkWindows [mkWhen Window.FastPlayerWindow]
+      -- Scrying Mirror's early ST.3: the tokens are revealed now, but they are not
+      -- resolved until cards have been committed, so leave that to TriggerSkillTest. The
+      -- step guard keeps a later DrawAnotherChaosToken on the normal path.
+      let
+        earlyReveal =
+          (RevealChaosTokensBeforeCommittingCards `elem` skillTestModifiers')
+            && (skillTestStep < CommitCardsFromHandToSkillTestStep)
       popMessageMatching_ $ \case
         RevealSkillTestChaosTokens _ -> True
         _ -> False
-      push
-        $ if RevealChaosTokensBeforeCommittingCards `elem` skillTestModifiers'
-          then
-            CommitToSkillTest
-              s.id
-              ( Label
-                  "$label.doneCommitting"
-                  [CheckAllAdditionalCommitCosts, windowMsg, RevealSkillTestChaosTokens iid]
-              )
-          else RevealSkillTestChaosTokens iid
+      unless earlyReveal $ push (RevealSkillTestChaosTokens iid)
       for_ chaosTokens $ \chaosToken -> do
         let revealMsg = RevealChaosToken (SkillTestSource sid) iid chaosToken
         if chaosToken.cancelled
@@ -432,6 +468,7 @@ instance RunMessage SkillTest where
             & (resultL .~ SucceededBy Automatic modifiedSkillValue')
             & (originalDifficultyL .~ skillTestOriginalDifficulty)
             & (difficultyL .~ SkillTestDifficulty (Fixed 0))
+            & (difficultyIncreaseL .~ 0)
       results <- calculateSkillTestResultsData s'
       push $ SkillTestResults results
       pure $ s' & stepL .~ DetermineSuccessOrFailureOfSkillTestStep
@@ -442,14 +479,15 @@ instance RunMessage SkillTest where
         _ -> False
       push $ chooseOne player [SkillTestApplyResultsButton]
       -- "You succeed by n, instead" overrides the tested values entirely, so the
-      -- result can't be recalculated from them (FailTies etc. must not apply)
-      mods <- getModifiers (toTarget s)
-      let x = getSum $ mconcat [Sum m | SkillTestResultValueModifier m <- mods]
-      push $ SkillTestResults $ SkillTestResultsData n 0 0 0 (guard (x /= 0) $> x) True
+      -- result can't be recalculated from them (FailTies etc. must not apply).
+      -- The test itself is untouched though: only an *automatic* success has a
+      -- total difficulty of 0, so the real numbers are still reported.
+      results <- calculateRawSkillTestResultsData s
+      push $ SkillTestResults results {skillTestResultsSuccess = True}
       pure
         $ s
         & (resultL .~ SucceededBy NonAutomatic n)
-        & (difficultyL .~ SkillTestDifficulty (Fixed 0))
+        & (resultForcedL .~ True)
     FailSkillTest -> do
       push $ Do FailSkillTest
       when (skillTestStep < SkillTestFastWindow2) $ push CheckAllAdditionalCommitCosts
@@ -576,6 +614,11 @@ instance RunMessage SkillTest where
           -- triggers run *after* the plain/additional-cost commits.
           case triggerCommits of
             [] -> pure ()
+            -- Copies of the same card have the same on-commit effect, so ordering
+            -- them is not a real choice; run them in commit order instead.
+            _
+              | length (nub $ map (toCardCode . snd) triggerCommits) <= 1 ->
+                  pushAll [CommitCard i c | (i, c) <- triggerCommits]
             _ -> do
               player <- getPlayer skillTestInvestigator
               push
@@ -883,7 +926,6 @@ instance RunMessage SkillTest where
 
       modifiers' <- getModifiers (toTarget s)
       let
-        successTimes = if DoubleSuccess `elem` modifiers' then 2 else 1
         modifiedSkillTestResult =
           foldl' modifySkillTestResult skillTestResult modifiers'
         modifySkillTestResult r (SkillTestResultValueModifier n) = case r of
@@ -907,12 +949,16 @@ instance RunMessage SkillTest where
           -- The collect must come last so initiators still get to register --
           -- see the Fight/Evade handlers in "Arkham.Enemy.Runner". Mirrors the
           -- failure branch below.
+          --
+          -- Results are DETERMINED once and RESOLVED N times (Double or Nothing
+          -- makes N 2, see 'getSkillTestResolveTimes' at the collect). Repeating
+          -- the determination instead would let riders such as Vicious Blow push
+          -- their 'DamageDealt' modifier once per repeat and stack it, whereas
+          -- the FAQ says to first determine the results of the successful test
+          -- (bonus damage included) and only then resolve those effects twice.
           pushAll
-            $ cycleN
-              successTimes
-              ( [passed target | target <- skillTestSubscribers <> tokenSubscribers]
-                  <> [passed (SkillTestInitiatorTarget skillTestTarget), CollectSkillTestOptions]
-              )
+            $ [passed target | target <- skillTestSubscribers <> tokenSubscribers]
+            <> [passed (SkillTestInitiatorTarget skillTestTarget), CollectSkillTestOptions]
         FailedBy _ n -> do
           investigatorsToResolveFailure <-
             (`notNullOr` [skillTestInvestigator])
@@ -945,6 +991,18 @@ instance RunMessage SkillTest where
         Unrun -> pure ()
 
       pure $ s & stepL .~ ApplySkillTestResultsStep
+    {- A second telling of the result, asked for by a card that resolves at ST.7
+    ("resolve its effects an additional time"). The result is read here rather
+    than where the ask was built: an option is captured before the result is
+    settled, so a message carrying it would carry @Unrun@. -}
+    NotifyResultAgain target -> do
+      result <- fromMaybe skillTestResult <$> getSkillTestResultWithResultModifiers
+      let tell f n = f skillTestInvestigator skillTestAction skillTestSource target skillTestType n
+      case result of
+        SucceededBy _ n -> push $ Priority $ tell PassedSkillTest n
+        FailedBy _ n -> push $ Priority $ tell FailedSkillTest n
+        Unrun -> pure ()
+      pure s
     SkillTestApplyResults -> do
       -- ST.6 Determine Success
       push SkillTestApplyResultsAfter
@@ -970,9 +1028,13 @@ instance RunMessage SkillTest where
             <> [After $ passed target | target <- skillTestSubscribers <> tokenSubscribers]
             <> [After $ passed (SkillTestInitiatorTarget skillTestTarget)]
         FailedBy _ n -> do
-          hauntedAbilities <- case (skillTestTarget, skillTestAction) of
-            (LocationTarget lid, Just Action.Investigate) -> select $ HauntedAbility <> AbilityOnLocation (LocationWithId lid)
-            _ -> pure []
+          -- Deferred so the ask is built after the `When` windows below, where a
+          -- card like Neither Rain nor Snow can still cancel it.
+          mHauntedLocation <- case (skillTestTarget, skillTestAction) of
+            (LocationTarget lid, Just Action.Investigate) -> do
+              hasHaunted <- selectAny $ HauntedAbility <> AbilityOnLocation (LocationWithId lid)
+              pure $ guard hasHaunted $> lid
+            _ -> pure Nothing
 
           investigatorsToResolveFailure <-
             (`notNullOr` [skillTestInvestigator])
@@ -980,33 +1042,36 @@ instance RunMessage SkillTest where
 
           let needsChoice = skillTestResolveFailureInvestigator `notElem` investigatorsToResolveFailure
           let
-            handleChoice resolver player =
+            handleChoice resolver =
               let failed target = FailedSkillTest resolver skillTestAction skillTestSource target skillTestType n
                in [When (failed (Initiator skillTestTarget))]
                     <> [When (failed target) | target <- skillTestSubscribers <> tokenSubscribers]
-                    <> [ chooseOneAtATime player [AbilityLabel resolver ab [] [] [] | ab <- hauntedAbilities]
-                       | notNull hauntedAbilities
-                       ]
+                    <> [ResolveHauntedAbilities resolver lid | lid <- toList mHauntedLocation]
                     <> [After $ failed target | target <- skillTestSubscribers <> tokenSubscribers]
                     <> [After $ failed (SkillTestInitiatorTarget skillTestTarget)]
 
           if needsChoice
             then do
-              resolversWithPlayers <- traverse (traverseToSnd getPlayer) investigatorsToResolveFailure
               lead <- getLeadPlayer
 
               push
                 $ chooseOrRunOne
                   lead
-                  [ targetLabel resolver
-                      $ SetSkillTestResolveFailureInvestigator resolver
-                      : handleChoice resolver player
-                  | (resolver, player) <- resolversWithPlayers
+                  [ targetLabel resolver $ SetSkillTestResolveFailureInvestigator resolver : handleChoice resolver
+                  | resolver <- investigatorsToResolveFailure
                   ]
-            else do
-              player <- getPlayer skillTestResolveFailureInvestigator
-              pushAll $ handleChoice skillTestResolveFailureInvestigator player
+            else pushAll $ handleChoice skillTestResolveFailureInvestigator
         Unrun -> pure ()
+      pure s
+    ResolveHauntedAbilities iid lid -> do
+      modifiers' <- getModifiers (toTarget s)
+      targetMods <- getModifiers skillTestTarget
+      let cancelled = CancelEffects `elem` modifiers' && EffectsCannotBeCanceled `notElem` targetMods
+      unless cancelled do
+        hauntedAbilities <- getResolvableHauntedAbilities iid lid
+        unless (null hauntedAbilities) do
+          player <- getPlayer iid
+          push $ chooseOneAtATime player [AbilityLabel iid ab [] [] [] | ab <- hauntedAbilities]
       pure s
     AddSubscriber t -> pure $ s & subscribersL <>~ [t]
     RerunSkillTest -> case skillTestResult of
@@ -1016,13 +1081,13 @@ instance RunMessage SkillTest where
         withQueue_ $ filter $ \case
           Will FailedSkillTest {} -> False
           Will PassedSkillTest {} -> False
-          CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _] ->
+          CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _ _] ->
             False
-          CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _] ->
+          CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _ _] ->
             False
-          Do (CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _]) ->
+          Do (CheckWindows [Window Timing.When (Window.WouldFailSkillTest _ _) _ _]) ->
             False
-          Do (CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _]) ->
+          Do (CheckWindows [Window Timing.When (Window.WouldPassSkillTest _ _) _ _]) ->
             False
           Ask player' (ChooseOne [SkillTestApplyResultsButton])
             | player == player' -> False
@@ -1031,6 +1096,9 @@ instance RunMessage SkillTest where
         unless hasRun $ push $ RunSkillTest skillTestInvestigator
         pure s
     RecalculateSkillTestResults -> runMessage (RecalculateSkillTestResultsCanChangeAutomatic False) s
+    -- A forced "you succeed by n instead" is not derived from the tested
+    -- values, so there is nothing to recalculate it from.
+    RecalculateSkillTestResultsCanChangeAutomatic _ | skillTestResultForced -> pure s
     RecalculateSkillTestResultsCanChangeAutomatic canChange -> do
       let
         isAutomatic =

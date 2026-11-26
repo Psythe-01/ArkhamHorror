@@ -67,6 +67,8 @@ data instance Field Event :: Type -> Type where
   EventWindows :: Field Event [Window]
   EventCustomizations :: Field Event Customizations
   EventMeta :: Field Event Value
+  EventPlayTarget :: Field Event (Maybe Target)
+  EventPlayedFrom :: Field Event Zone
 
 data instance Field (InHandEntity Event) :: Type -> Type where
   InHandEventCardId :: Field (InHandEntity Event) CardId
@@ -93,6 +95,11 @@ data EventAttrs = EventAttrs
   , eventWindows :: [Window]
   , eventTarget :: Maybe Target
   , eventMeta :: Value
+  , {- | What the card has remembered, the way an asset does: a @SetGlobal@
+    writes a key here and "Arkham.Custom.Ability" binds every key back, so a
+    custom event that stays in play can act on a choice made when it was played.
+    -}
+    eventMetaMap :: KeyMap.KeyMap Value
   , eventTokens :: Map UseType Int
   , eventCustomizations :: Customizations
   , eventPrintedUses :: Uses GameCalculation
@@ -183,7 +190,7 @@ instance HasCardCode EventAttrs where
   toCardCode = eventCardCode
 
 instance HasCardDef EventAttrs where
-  toCardDef a = case lookup (eventCardCode a) allEventCards of
+  toCardDef a = case lookup (eventCardCode a) allEventCards <|> lookupCustomCardDef (eventCardCode a) of
     Just def -> def
     Nothing -> error $ "missing card def for asset " <> show (eventCardCode a)
 
@@ -229,6 +236,7 @@ event f cardDef =
             , eventWindows = []
             , eventTarget = Nothing
             , eventMeta = Null
+            , eventMetaMap = mempty
             , eventTokens = mempty
             , eventCustomizations = mempty
             , eventPrintedUses = cdUses cardDef
@@ -410,6 +418,8 @@ instance FromJSON EventAttrs where
     eventWindows <- o .: "windows"
     eventTarget <- o .: "target"
     eventMeta <- o .: "meta"
+    -- Absent on every event saved before this field existed.
+    eventMetaMap <- o .:? "metaMap" .!= mempty
     eventTokens <- addTokens Doom eventDoom <$> o .: "tokens"
     eventCustomizations <- o .: "customizations"
     eventPrintedUses <- o .: "printedUses"

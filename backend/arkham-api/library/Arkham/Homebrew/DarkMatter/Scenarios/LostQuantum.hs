@@ -82,7 +82,7 @@ instance RunMessage LostQuantum where
       setActDeck [Acts.elbrusStation, Acts.quantumZeno]
     DrewCards iid drew | drew.deck == EncounterDeck && null drew.cards -> do
       drewFacedown <- drawRandomFacedownCard iid
-      unless drewFacedown $ push $ InvestigatorDefeated (toSource attrs) iid
+      unless drewFacedown $ investigatorDefeated attrs iid
       pure s
     ResolveChaosToken _ Tablet iid -> do
       drawAnotherChaosToken iid
@@ -97,11 +97,22 @@ instance RunMessage LostQuantum where
       case r of
         NoResolution -> do
           resolution "noResolution"
-          let erwinResigned = toCardCode Assets.erwinSimmonsFading `elem` attrs.resignedCardCodes
-          push $ ScenarioResolution $ Resolution $ if erwinResigned then 3 else 1
+          -- "...an investigator resigned with the Erwin Simmons story asset under
+          -- their control" — either printing counts. Which one you can be holding
+          -- depends on how act 1 advanced: Quantum Physicist is taken control of
+          -- directly, while Fading only shuffles itself back into the face-down
+          -- cards when there are some left to shuffle into, so it too can still be
+          -- controlled at resign time.
+          let erwinResigned =
+                any
+                  ((`elem` attrs.resignedCardCodes) . toCardCode)
+                  [Assets.erwinSimmonsQuantumPhysicist, Assets.erwinSimmonsFading]
+          push $ if erwinResigned then R3 else R1
         Resolution 1 -> do
           record TheElbrusStationHasBeenLostInTheQuantumRealm
-          record YouHaveWitnessedThePrimordialChaos
+          -- "If it is not already written" — Crystal Peak can have recorded it.
+          unlessHasRecord YouHaveWitnessedThePrimordialChaos
+            $ record YouHaveWitnessedThePrimordialChaos
           addImpendingDoom 4
           earnXp attrs "resolution1"
         Resolution 2 -> do
@@ -111,10 +122,10 @@ instance RunMessage LostQuantum where
           earnXp attrs "resolution2"
         Resolution 3 -> do
           record TheElbrusStationHasBeenLostInTheQuantumRealm
-          iids <- allInvestigators
-          addCampaignCardToDeckChoice iids DoNotShuffleIn Assets.erwinSimmonsQuantumPhysicist
           addImpendingDoom 2
           earnXp attrs "resolution3"
+          iids <- allInvestigators
+          addCampaignCardToDeckChoice iids DoNotShuffleIn Assets.erwinSimmonsQuantumPhysicist
         _ -> error "invalid resolution"
       when (r /= NoResolution) endOfScenario
       pure s

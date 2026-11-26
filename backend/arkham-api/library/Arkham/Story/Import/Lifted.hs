@@ -21,6 +21,8 @@ import Arkham.Message as X (
   pattern BeforeRevealChaosTokens,
   pattern BeforeSkillTest,
   pattern BeginSkillTestAfterFast,
+  pattern AddChaosToken,
+  pattern AddChaosTokenForGame,
   pattern BeginSkillTestWithPreMessages,
   pattern BeginSkillTestWithPreMessages',
   pattern CancelAssetHorror,
@@ -249,8 +251,8 @@ import Arkham.Story.Runner as X (
   pushWhen,
   removeAfterResolutionL,
   story,
-  storyWith,
   storyOtherSide,
+  storyWith,
  )
 import Arkham.Target as X
 

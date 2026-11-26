@@ -35,6 +35,7 @@ import Arkham.Deck qualified as Deck
 import Arkham.Discover
 import Arkham.Enemy.Types
 import Arkham.Enemy.Types qualified as Field
+import Arkham.EnemyLocation.Types (EnemyLocationAttrs, enemyLocationAsEnemyId)
 import Arkham.Entities qualified as Entities
 import Arkham.Exhaust
 import Arkham.Fight
@@ -47,6 +48,7 @@ import Arkham.Helpers.Investigator qualified as Helpers
 import Arkham.Helpers.Message qualified as Helpers
 import Arkham.Helpers.Playable
 import Arkham.Helpers.Use (asStartingUses)
+import Arkham.I18n
 import Arkham.Investigate.Types
 import Arkham.Investigator.Types qualified as Field
 import Arkham.Keyword qualified as Keyword
@@ -109,7 +111,8 @@ useAbility i a = run $ UseAbility (toId i) a []
 
 clickLabel :: Text -> TestAppT ()
 clickLabel txt = chooseOptionMatching (T.unpack txt) \case
-  Label label _ -> label == txt
+  -- i18n vars ride along as "$key var=...", compare the key
+  Label label _ -> T.takeWhile (/= ' ') label == T.takeWhile (/= ' ') txt
   _ -> False
 
 useReaction :: HasCallStack => TestAppT ()
@@ -136,7 +139,47 @@ genMyCard :: Investigator -> CardDef -> TestAppT Card
 genMyCard self = genCard >=> setOwner self.id
 
 useForcedAbility :: HasCallStack => TestAppT ()
-useForcedAbility = chooseOptionMatching "use forced ability" \case
+useForcedAbility = chooseOptionMatching "use forced ability" isForcedAbilityLabel
+
+{- | 'useForcedAbility', but answered the way the server does: with a @ClearUI@ ahead of the
+answer's messages (@Api.Handler.Arkham.Games.Shared@).
+
+The other helpers skip that, so the question they answered stays parked in @gameQuestion@ and
+anything read out of it afterwards cannot tell a fresh offer from the one just taken. Use
+this whenever a spec asserts on what is (or is not) offered AFTER resolving a forced
+ability -- the shape of the #6018 loop, where the window's trailing @Do (CheckWindows ws)@
+re-derived the same ability.
+-}
+resolveForcedAbility :: HasCallStack => TestAppT ()
+resolveForcedAbility = do
+  questionMap <- gameQuestion <$> getGame
+  case mapToList questionMap of
+    [(_, question)] -> case stripQuestionWrappers question of
+      ChooseOne msgs -> case find isForcedAbilityLabel msgs of
+        Just msg -> pushAll [ClearUI, uiToRun msg] >> runMessages
+        Nothing -> expectationFailure $ "expected a forced ability in: " <> show msgs
+      q -> expectationFailure $ "expected a choice of abilities, got: " <> show q
+    other -> expectationFailure $ "expected exactly one question, got: " <> show other
+
+{- | 'useForcedAbility' / 'skip' for a window that has parked a question on several seats.
+
+A spec pushes a choice's messages straight onto the queue rather than going through
+'Entity.Answer', so answering one seat never clears its entry from @gameQuestion@ the way
+the server does. The single-seat helpers reject a multi-seat map outright, so a spec about
+which seat answers FIRST has to search across seats instead. Each still insists on exactly
+one match.
+-}
+useForcedAbilityAcrossQuestions :: HasCallStack => TestAppT ()
+useForcedAbilityAcrossQuestions =
+  chooseOptionAcrossQuestions "use forced ability" isForcedAbilityLabel
+
+skipAcrossQuestions :: HasCallStack => TestAppT ()
+skipAcrossQuestions = chooseOptionAcrossQuestions "skip" \case
+  SkipTriggersButton {} -> True
+  _ -> False
+
+isForcedAbilityLabel :: UI Message -> Bool
+isForcedAbilityLabel = \case
   AbilityLabel {ability} -> case abilityType ability of
     ForcedAbility {} -> True
     _ -> False
@@ -147,6 +190,27 @@ setChaosTokens = run . SetChaosTokens
 
 spawnAt :: Enemy -> Location -> TestAppT ()
 spawnAt e l = run $ EnemySpawnAtLocationMatching Nothing (Matcher.LocationWithId $ toId l) (toId e)
+
+{- | Put an enemy-location into play. Enemy-locations aren't 'Location' entities, so
+they need their own helper; 'PlaceEnemyLocation' is the path 'Arkham.Game.Runner' uses.
+-}
+placeEnemyLocation :: CardDef -> TestAppT LocationId
+placeEnemyLocation def = do
+  card <- genCard def
+  lid <- getRandom
+  run $ PlaceEnemyLocation lid card
+  pure lid
+
+-- | The coerced 'EnemyId' the fight and evade subsystems target an enemy-location by.
+asEnemyLocationEnemy :: LocationId -> EnemyId
+asEnemyLocationEnemy = enemyLocationAsEnemyId . EnemyLocationId
+
+enemyLocationAttrs :: HasCallStack => LocationId -> TestAppT EnemyLocationAttrs
+enemyLocationAttrs lid = do
+  els <- view (entitiesL . Entities.enemyLocationsL) <$> getGame
+  case lookup lid els of
+    Just el -> pure (toAttrs el)
+    Nothing -> error $ "expected an enemy-location at " <> show lid
 
 class CanMoveTo a where
   moveTo :: Investigator -> a -> TestAppT ()
@@ -471,7 +535,10 @@ chooseOptionAcrossQuestions
 chooseOptionAcrossQuestions reason f = do
   questionMap <- gameQuestion <$> getGame
   let
-    findIn = \case
+    -- via stripQuestionWrappers so a window ask (WindowChooseOne) is searched too: this
+    -- is the helper for reaching ONE seat of a multi-seat ask, and a window parking a
+    -- question on several seats at once is exactly where that happens.
+    findIn q' = case stripQuestionWrappers q' of
       QuestionLabel _ _ q -> findIn q
       QuestionWithSource _ _ q -> findIn q
       ChooseOne msgs -> find f msgs
@@ -522,7 +589,7 @@ chooseSkill :: HasCallStack => SkillType -> TestAppT ()
 chooseSkill sType =
   chooseOptionMatching "choose self" \case
     SkillLabel sType' _ -> sType == sType'
-    Label lbl _ -> lookup lbl labeledSkills == Just sType
+    Label lbl _ -> lbl == withI18n (skillVar sType $ "$" <> labelKey "chooseSkill")
     _ -> False
 
 evadedBy :: Enemy -> Investigator -> TestAppT Bool
@@ -723,6 +790,55 @@ commitFor i (toCardId -> cid) = do
     TargetLabel (CardIdTarget c) _ -> c == cid
     _ -> False
 
+{- | Like 'assertNoReaction', but scoped to a single source and scanning every
+pending question rather than requiring exactly one. Use this when another
+investigator may hold the window open, so the absence being asserted is real
+rather than an artifact of there being no question at all.
+-}
+assertNoReactionOf :: (HasCallStack, Sourceable source) => source -> TestAppT ()
+assertNoReactionOf (toSource -> source) = do
+  questionMap <- gameQuestion <$> getGame
+  let
+    choicesOf question = case stripQuestionWrappers question of
+      ChooseOne msgs -> msgs
+      PlayerWindowChooseOne msgs -> msgs
+      WindowChooseOne msgs -> msgs
+      _ -> []
+    isReaction = \case
+      AbilityLabel {ability} -> case abilityType ability of
+        ReactionAbility {} -> abilitySource ability == source
+        _ -> False
+      _ -> False
+  case find isReaction (concatMap (choicesOf . snd) (mapToList questionMap)) of
+    Nothing -> pure ()
+    Just choice ->
+      expectationFailure
+        $ "expected no reaction from "
+        <> show source
+        <> ", but found:\n\n"
+        <> show choice
+
+{- | Like 'assertNoReactionOf', but matches any ability from the source, forced
+abilities included. A forced trigger that fires for the wrong investigator shows
+up as an 'AbilityLabel' in someone's pending question, not as a reaction.
+-}
+assertNoAbilityOf :: (HasCallStack, Sourceable source) => source -> TestAppT ()
+assertNoAbilityOf (toSource -> source) = do
+  questionMap <- gameQuestion <$> getGame
+  let
+    choicesOf question = case stripQuestionWrappers question of
+      ChooseOne msgs -> msgs
+      PlayerWindowChooseOne msgs -> msgs
+      WindowChooseOne msgs -> msgs
+      _ -> []
+    isAbility = \case
+      AbilityLabel {ability} -> abilitySource ability == source
+      _ -> False
+  case find isAbility (concatMap (choicesOf . snd) (mapToList questionMap)) of
+    Nothing -> pure ()
+    Just choice ->
+      expectationFailure $ "expected no ability from " <> show source <> ", but found:\n\n" <> show choice
+
 assertNoReaction :: TestAppT ()
 assertNoReaction = do
   questionMap <- gameQuestion <$> getGame
@@ -821,6 +937,42 @@ assertNotTarget (toTarget -> target) = do
   case find isMessageTarget choices of
     Nothing -> pure ()
     Just _ -> expectationFailure $ "expected not to find target " <> show target <> " but did"
+
+{- | Assert the open question does not offer to /play/ this card.
+
+Narrower than 'assertNotTarget', which only sees the target: a card can sit under
+the same 'CardIdTarget' as a commit option, so an event with a skill icon (Live
+and Learn) is a legitimate target of a commit window while not being on offer as
+a reaction.
+-}
+assertNotPlayable :: (HasCallStack, IsCard card) => card -> TestAppT ()
+assertNotPlayable (toCardId -> cardId) = do
+  questionMap <- gameQuestion <$> getGame
+  let
+    choices = case mapToList questionMap of
+      [(_, question)] -> case stripQuestionWrappers question of
+        ChooseOne msgs -> msgs
+        PlayerWindowChooseOne msgs -> msgs
+        ChooseN _ msgs -> msgs
+        _ -> []
+      _ -> []
+    isPlayOf = \case
+      InitiatePlayCard _ c _ _ _ _ -> toCardId c == cardId
+      InitiatePlayCardWithWindows _ c _ _ _ _ -> toCardId c == cardId
+      PlayCard _ c _ _ _ _ -> toCardId c == cardId
+      _ -> False
+    playsCard = \case
+      TargetLabel _ msgs -> any isPlayOf msgs
+      _ -> False
+
+  case find playsCard choices of
+    Nothing -> pure ()
+    Just choice ->
+      expectationFailure
+        $ "expected "
+        <> show cardId
+        <> " not to be playable, but found:\n\n"
+        <> show choice
 
 unlessSetting :: (Settings -> Bool) -> TestAppT () -> TestAppT ()
 unlessSetting f body = do

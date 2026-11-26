@@ -6,20 +6,26 @@ import type { Ref } from 'vue'
 import Draggable from '@/components/Draggable.vue';
 import CardView from '@/arkham/components/Card.vue';
 import Modifiers from '@/arkham/components/Modifiers.vue';
+import ModifierPip from '@/arkham/components/ModifierPip.vue'
+import { investigatorSkillReadings, presentableModifiers, toWireModifiers, wireModifierRows } from '@/arkham/modifierDisplay'
 import PendingDamageTokens from '@/arkham/components/PendingDamageTokens.vue';
 import { useDebug } from '@/arkham/debug'
 import { ForwardIcon, PaperClipIcon } from '@heroicons/vue/20/solid'
 import type { Game } from '@/arkham/types/Game'
 import { imgsrc } from '@/arkham/helpers'
-import { cardArt, cardImage, portraitImage, sourceCardCode } from '@/arkham/cardImages'
+import { cardArt, cardImage, customInvestigatorUsesCardPortrait, portraitImage, sourceCardCode } from '@/arkham/cardImages'
 import * as Arkham from '@/arkham/types/Investigator'
 import type { AbilityLabel, AbilityMessage, Message } from '@/arkham/types/Message'
 import { MessageType } from '@/arkham/types/Message'
 import { cardId, toCardContents } from '@/arkham/types/Card'
-import Token from '@/arkham/components/Token.vue';
+import SealedChaosTokens from '@/arkham/components/SealedChaosTokens.vue';
+import CardDebugWindow from '@/arkham/components/debug/CardDebugWindow.vue';
+import { investigatorTarget, cardDropHandlers } from '@/arkham/debugCardDrop';
 import AbilityButton from '@/arkham/components/AbilityButton.vue'
 import { useMenu } from '@/composable/menu';
+import { useEscape } from '@/composable/escape';
 import { useI18n } from 'vue-i18n';
+import { localizedInvestigatorName } from '@/arkham/investigatorName'
 import useEmitter from '@/composable/useEmitter';
 import useHighlighter from '@/composable/useHighlighter';
 import Resources from '@/arkham/components/Resources.vue';
@@ -43,6 +49,32 @@ const highlighter = useHighlighter()
 const isHighlighted = computed(() => highlighter.highlighted.value === props.investigator.id)
 const isAttackTarget = computed(() => props.game.enemyAttackTargets.some((e) => e.target.contents === props.investigator.id))
 const debug = useDebug()
+const debugging = ref(false)
+
+/* One handler reading shiftKey rather than a @click.exact / @click.shift pair: two
+ * competing listeners only agree while the event's modifier state is exactly what
+ * each guard expects, and shift was landing on the .exact one. Matches how
+ * SkillTest.vue and Draw.vue already read the modifier. */
+function debugGainActions(event: MouseEvent) {
+  debug.send(props.game.id, {
+    tag: 'GainActions',
+    contents: [id.value, { tag: 'TestSource', contents: [] }, event.shiftKey ? 5 : 1],
+  })
+}
+
+// A negative gain, so no "lose actions" windows fire and additional actions
+// are left alone.
+function debugLoseActions(event: MouseEvent) {
+  const amount = Math.min(event.shiftKey ? 5 : 1, props.investigator.remainingActions)
+  if (amount <= 0) return
+  debug.send(props.game.id, {
+    tag: 'GainActions',
+    contents: [id.value, { tag: 'TestSource', contents: [] }, -amount],
+  })
+}
+// Debug: a chaos token dragged from the bag seals here; a token from the debug
+// token panel is placed here.
+const cardDrop = cardDropHandlers(props.game.id, () => investigatorTarget(props.investigator.id))
 const choose = (idx: number) => emit('choose', idx)
 
 function clicked() {
@@ -66,8 +98,9 @@ watch(() => props.playerId, () => {
         id: `viewBonded-${props.investigator.playerId}`,
         icon: PaperClipIcon,
         content: t('gameBar.viewBonded'),
-        shortcut: "b",
+        binding: "viewBonded",
         nested: 'view',
+        section: 'panels',
         action: () => toggleShowBonded()
       })
     } else {
@@ -199,6 +232,18 @@ const investigatorPortraitImage = computed(() => {
   return portraitImage(props.investigator.cardCode, suffix)
 })
 
+const investigatorPortraitUsesCardArt = computed(() => {
+  if (props.investigator.form.tag !== 'RegularForm') return false
+  const suffix = props.investigator.endedTurn ? 'b' : ''
+  return customInvestigatorUsesCardPortrait(props.investigator.cardCode, suffix)
+})
+
+const investigatorCardPortraitStyle = computed(() => ({
+  // A CSS crop cannot flip like an image element. Keep the recognisable face;
+  // the ended-turn class supplies the visual back-side cue instead.
+  backgroundImage: `url(${JSON.stringify(portraitImage(props.investigator.cardCode))})`,
+}))
+
 const miniCardDevoured = computed(() => {
   const devouredMiniCards = props.game.scenario?.meta?.devouredMiniCards
   return Array.isArray(devouredMiniCards) && devouredMiniCards.includes(id.value)
@@ -267,6 +312,14 @@ watch(() => choices.value, () => {
 
 const modifiers = computed(() => props.investigator.modifiers)
 
+const blockedActions = computed(() => modifiers.value?.reduce((total, modifier) =>
+  total + (modifier.type.tag === 'CannotSpendLastActions' ? Math.max(0, modifier.type.contents) : 0), 0) ?? 0)
+
+const blockedActionSources = computed(() => modifiers.value?.flatMap(modifier =>
+  modifier.type.tag === 'CannotSpendLastActions'
+    ? Array.from({ length: Math.max(0, modifier.type.contents) }, () => sourceCardCode(modifier.source, props.game))
+    : []) ?? [])
+
 const blankedModifier = computed(() => {
   return modifiers.value?.find(
     (m) =>
@@ -316,59 +369,46 @@ function isActiveEffectAction(action: { tag?: "EffectAction"; contents: any }) {
   return choice !== -1
 }
 
+/* The engine resolved these; the client must not. `skillValueFor` handles
+ * SkillCannotBeIncreased, AddSkillToOtherSkill, DoubleBaseSkillValue,
+ * CalculatedSkillModifier and the clamping between them, and it is passed the
+ * current test's action so an ActionSkillModifier counts only where it should.
+ * This used to be a switch over 6 of the engine's 471 modifier tags. */
 const skills = computed(() => {
-  const st = props.game.skillTest
-  const activeSkills = st ? new Set(st.skills) : null
-  const action = st?.action
-
-  const base = {
-    SkillWillpower: props.investigator.willpower,
-    SkillIntellect: props.investigator.intellect,
-    SkillCombat: props.investigator.combat,
-    SkillAgility: props.investigator.agility,
+  const inv = props.investigator
+  // A server that does not send these falls back to the base value, which is
+  // simply "no modifiers known" rather than a wrong number.
+  const resolved = {
+    willpower: inv.modifiedWillpower ?? inv.willpower,
+    intellect: inv.modifiedIntellect ?? inv.intellect,
+    combat: inv.modifiedCombat ?? inv.combat,
+    agility: inv.modifiedAgility ?? inv.agility,
   }
-
-  const baseOverride: Record<string, number|undefined> = {}
-  const plus: Record<string, number> = {
-    SkillWillpower: 0, SkillIntellect: 0, SkillCombat: 0, SkillAgility: 0
-  }
-  const finalSet: Record<string, number|undefined> = {}
-
-  for (const m of (props.investigator.modifiers ?? [])) {
-    const t = m.type
-    switch (t.tag) {
-      case 'BaseSkillOf':
-        baseOverride[t.skillType] = t.value
-        break
-      case 'BaseSkill':
-        if (activeSkills)
-          for (const k of activeSkills) baseOverride[k] = t.contents
-        break
-      case 'SkillModifier':
-        plus[t.skillType] += t.value
-        break
-      case 'AnySkillValue':
-        if (activeSkills) for (const k of activeSkills) plus[k] += t.contents
-        break
-      case 'ActionSkillModifier':
-        if (t.action === action) plus[t.skillType] += t.value
-        break
-      case 'SetSkillValue':
-        finalSet[t.skillType] = t.value
-        break
-    }
-  }
-
-  const calc = (k:'SkillWillpower'|'SkillIntellect'|'SkillCombat'|'SkillAgility') =>
-    Math.max(0, finalSet[k] ?? ((baseOverride[k] ?? base[k]) + plus[k]))
-
   return {
-    willpower: calc('SkillWillpower'),
-    intellect: calc('SkillIntellect'),
-    combat: calc('SkillCombat'),
-    agility: calc('SkillAgility'),
+    ...resolved,
+    drift: {
+      willpower: resolved.willpower - inv.willpower,
+      intellect: resolved.intellect - inv.intellect,
+      combat: resolved.combat - inv.combat,
+      agility: resolved.agility - inv.agility,
+    },
   }
 })
+
+/* A stat whose shown number is not the printed one.
+ *
+ * The tinted bar under the cell is the whole visible signal, and the colour
+ * carries the direction. A superscript "+1" was tried here and could not fit:
+ * the pill is about 32px wide, so the mark collided with the digit and rode
+ * off the rounded edge. The magnitude lives in the tooltip and, with its
+ * source, in the modifier panel on the pip. */
+const skillDrift = computed(() => skills.value.drift)
+const driftClass = (n: number) => (n === 0 ? null : n > 0 ? 'stat--raised' : 'stat--lowered')
+const driftTitle = (skill: 'willpower' | 'intellect' | 'combat' | 'agility') => {
+  const n = skillDrift.value[skill]
+  if (n === 0) return undefined
+  return `${skills.value[skill] - n} \u2192 ${skills.value[skill]}`
+}
 
 const willpower = computed(() => skills.value.willpower)
 const intellect = computed(() => skills.value.intellect)
@@ -377,6 +417,7 @@ const agility = computed(() => skills.value.agility)
 
 const dragging = ref(false)
 const showModifiers = ref(false)
+useEscape(() => { showModifiers.value = false }, showModifiers)
 function startDrag(event: DragEvent) {
   dragging.value = true
   if (event.dataTransfer) {
@@ -426,13 +467,30 @@ const clubInjury = computed(() => {
 const spadeInjury = computed(() => {
   return modifiers.value?.some((m) => m.type.tag === "ScenarioModifier" && m.type.contents === "spadeInjury") ?? false
 })
+
+/* Every modifier on this investigator, for the pip and for the global
+ * magnifier. The debug panel above keeps its own list -- it can switch effects
+ * off, which the player-facing one must not. */
+const modifierWire = computed(() =>
+  toWireModifiers(presentableModifiers(props.investigator.modifiers), props.game)
+)
+const modifierDisplayRows = computed(() => wireModifierRows(modifierWire.value))
+const wireModifiers = computed(() =>
+  modifierWire.value.length ? JSON.stringify(modifierWire.value) : undefined
+)
+
+/* The four skills, printed beside what a test would use. Same shape the enemy
+ * stat line uses, so one renderer draws both. */
+const statRows = computed(() => investigatorSkillReadings(props.investigator))
+const wireStats = computed(() => (statRows.value.length ? JSON.stringify(statRows.value) : undefined))
+
 </script>
 
 <template>
-  <div v-if="portrait" class="portrait-container">
+  <div v-if="portrait" class="portrait-container" :data-id="investigator.id" v-bind="cardDrop">
     <span v-if="isMobile">
-      <i class="action" v-for="n in investigator.remainingActions" :key="n"></i>
-      <template v-for="action in investigator.additionalActions" :key="action">
+      <i class="action" v-for="n in investigator.remainingActions" :key="n" :class="{ 'action--blocked': n <= blockedActions }" :data-image-id="n <= blockedActions ? blockedActionSources[n - 1] : undefined" :title="n <= blockedActions ? $t('gameUi.actionBlocked') : undefined"></i>
+      <template v-for="(action, actionIndex) in investigator.additionalActions" :key="actionIndex">
         <button @click="useEffectAction(action)" v-if="action.tag === 'EffectAction'" v-tooltip="action.contents[0]" :class="[{ activeButton: isActiveEffectAction(action)}, `${investigatorClass.toLowerCase()}ActionButton`]">
           <i class="action"></i>
         </button>
@@ -456,7 +514,7 @@ const spadeInjury = computed(() => {
       :class="portraitClasses"
       :style="replacementMiniCardStyle"
       :draggable="debug.active"
-      v-tooltip="investigator.name.title"
+      v-tooltip="localizedInvestigatorName(investigator.name.title)"
       @click="clicked"
       @dragstart="startDrag($event)"
       @dragstop="endDrag"
@@ -467,6 +525,19 @@ const spadeInjury = computed(() => {
       {{ replacementMiniCardInitials }}
       <img class="portrait--blob-overlay" :src="imgsrc('extra/the-blob-that-ate-everything/blob-overlay.png')" alt="" aria-hidden="true" />
     </div>
+    <div
+      v-else-if="investigatorPortraitUsesCardArt"
+      class="portrait portrait--card-art"
+      :class="[portraitClasses, { 'portrait--ended-turn': investigator.endedTurn }]"
+      :style="investigatorCardPortraitStyle"
+      :draggable="debug.active"
+      @click="clicked"
+      @dragstart="startDrag($event)"
+      @dragstop="endDrag"
+      @drop="onDrop($event)"
+      @dragover.prevent="dragover($event)"
+      @dragenter.prevent
+    ></div>
     <img
       v-else
       :src="investigatorPortraitImage"
@@ -481,33 +552,56 @@ const spadeInjury = computed(() => {
       @dragenter.prevent
     />
   </div>
-  <div v-else class="player-container">
+  <div v-else class="player-container" v-bind="cardDrop">
     <div class="player-area">
       <div class="player-card">
+        <!-- The number shown is already the modified one; the tinted bar under
+             the cell is what says so. See `driftTitle` for why not a mark. -->
         <div class="stats">
-          <div class="willpower willpower-icon">{{willpower}}</div>
-          <div class="intellect intellect-icon">{{intellect}}</div>
-          <div class="combat combat-icon">{{combat}}</div>
-          <div class="agility agility-icon">{{agility}}</div>
+          <div class="willpower willpower-icon" :class="driftClass(skillDrift.willpower)" v-tooltip="driftTitle('willpower')">
+            {{willpower}}
+          </div>
+          <div class="intellect intellect-icon" :class="driftClass(skillDrift.intellect)" v-tooltip="driftTitle('intellect')">
+            {{intellect}}
+          </div>
+          <div class="combat combat-icon" :class="driftClass(skillDrift.combat)" v-tooltip="driftTitle('combat')">
+            {{combat}}
+          </div>
+          <div class="agility agility-icon" :class="driftClass(skillDrift.agility)" v-tooltip="driftTitle('agility')">
+            {{agility}}
+          </div>
         </div>
-        <div class="investigator-image">
+        <div
+          class="investigator-image"
+          :data-id="investigator.id"
+          @drop="onDrop($event)"
+          @dragover.prevent="dragover($event)"
+          @dragenter.prevent
+        >
           <img
             :class="{ 'investigator--can-interact': investigatorAction !== -1, 'ability-target': isHighlighted || isAttackTarget }"
             class="card card--sideways"
             :src="image"
+            :data-modifiers="wireModifiers"
+            :data-stats="wireStats"
             @click="clicked"
-            @drop="onDrop($event)"
-            @dragover.prevent="dragover($event)"
-            @dragenter.prevent
           />
           <span v-if="isBlanked" class="blanked-badge" :data-image-id="blankedCardCode"><font-awesome-icon icon="ban" /></span>
+          <ModifierPip :rows="modifierDisplayRows" :stats="statRows" />
           <PendingDamageTokens
             v-if="!portrait"
             :game="game"
             :playerId="investigator.playerId"
             class="investigator-pending-tokens"
           />
-          <Token v-for="sealedToken in investigator.sealedChaosTokens" :key="sealedToken.id" :token="sealedToken" :playerId="playerId" :game="game" @choose="choose" class="sealed" />
+          <div v-if="investigator.sealedChaosTokens.length > 0" class="sealed">
+            <SealedChaosTokens
+              :tokens="investigator.sealedChaosTokens"
+              :game="game"
+              :playerId="playerId"
+              @choose="choose"
+            />
+          </div>
         </div>
       </div>
       <div>
@@ -518,8 +612,8 @@ const spadeInjury = computed(() => {
               <i class="heart" v-if="heartInjury"></i>
               <i class="diamond" v-if="diamondInjury"></i>
               <i class="club" v-if="clubInjury"></i>
-              <i class="action" v-for="n in investigator.remainingActions" :key="n"></i>
-              <template v-for="action in investigator.additionalActions" :key="action">
+              <i class="action" v-for="n in investigator.remainingActions" :key="n" :class="{ 'action--blocked': n <= blockedActions }" :data-image-id="n <= blockedActions ? blockedActionSources[n - 1] : undefined" :title="n <= blockedActions ? $t('gameUi.actionBlocked') : undefined"></i>
+              <template v-for="(action, actionIndex) in investigator.additionalActions" :key="actionIndex">
                 <button @click="useEffectAction(action)" v-if="action.tag === 'EffectAction'" v-tooltip="action.contents[0]" :class="[{ activeButton: isActiveEffectAction(action)}, `${investigatorClass.toLowerCase()}ActionButton`]">
                   <i class="action"></i>
                 </button>
@@ -538,10 +632,24 @@ const spadeInjury = computed(() => {
               </span>
             </span>
             <template v-if="debug.active">
-              <button
-                @click.exact="debug.send(game.id, {tag: 'GainActions', contents: [id, {tag: 'TestSource', contents: []}, 1]})"
-                @click.shift="debug.send(game.id, {tag: 'GainActions', contents: [id, {tag: 'TestSource', contents: []}, 5]})"
-              >+</button>
+              <span class="debug-actions-group">
+                <button
+                  v-tooltip="$t('debug.enemy.shiftFive')"
+                  :disabled="investigator.remainingActions === 0"
+                  @click="debugLoseActions"
+                >−</button>
+                <button v-tooltip="$t('debug.enemy.shiftFive')" @click="debugGainActions">+</button>
+              </span>
+              <button @click="debugging = true">{{ $t('enemy.debug') }}</button>
+              <CardDebugWindow
+                v-if="debugging"
+                :game="game"
+                :title="$t('debug.card.investigatorTitle')"
+                :image="image"
+                :sealedTokens="investigator.sealedChaosTokens"
+                :target="{ tag: 'InvestigatorTarget', contents: id }"
+                @close="debugging = false"
+              />
             </template>
             <AbilityButton
               v-for="ability in abilities"
@@ -551,7 +659,7 @@ const spadeInjury = computed(() => {
               @click="$emit('choose', ability.index)"
               />
             <button
-            :class="{ active: endTurnAction !== -1 && investigator.remainingActions === 0 }"
+            :class="{ active: endTurnAction !== -1 && investigator.remainingActions <= blockedActions }"
             :disabled="endTurnAction == -1"
             :data-game-actionable="endTurnAction !== -1 || undefined"
             @click="$emit('choose', endTurnAction)"
@@ -627,6 +735,10 @@ const spadeInjury = computed(() => {
 </template>
 
 <style scoped>
+i.action--blocked {
+  opacity: 0.3;
+}
+
 i.action {
   font-family: 'Arkham';
   font-style: normal;
@@ -812,6 +924,21 @@ i.action {
   width: calc(var(--card-width) * 0.6);
 }
 
+/* A portrait-less custom investigator uses its landscape card without
+ * distorting it: keep the mini's portrait proportions and crop from the left. */
+.portrait--card-art {
+  aspect-ratio: 121 / 186;
+  background-position: 15% bottom;
+  background-repeat: no-repeat;
+  /* Oversize and bottom-align the card so the mini cuts off the title area at
+   * the top rather than squeezing the whole landscape face into view. */
+  background-size: auto 125%;
+}
+
+.portrait--ended-turn {
+  filter: grayscale(1);
+}
+
 .portrait--replacement-marker {
   aspect-ratio: 2 / 3;
   border: 2px dashed color-mix(in srgb, var(--replacement-class-color) 70%, white);
@@ -876,6 +1003,19 @@ i.action {
     bottom: 0;
     width: 1px;
     background: rgba(255, 255, 255, 0.22);
+  }
+
+  /* A modified skill colours its DIGIT instead of wearing a bar: the number is
+     the thing you are reading, so the number is what should say it is not the
+     printed one. One gold for both directions -- it is the only hue that
+     clears 3:1 on all four stat pills, and direction is on hover ("4 -> 6")
+     and in the pip's panel. The old teal/amber bar managed 2.40 and 1.99. */
+  .stat--raised,
+  .stat--lowered {
+    color: var(--stat-modified);
+    text-shadow:
+      0 1px 1px rgba(0, 0, 0, 0.9),
+      0 0 3px rgba(0, 0, 0, 0.55);
   }
 
   @media (max-width: 800px) and (orientation: portrait) {
@@ -1034,6 +1174,16 @@ i.action {
   }
 }
 
+.debug-actions-group {
+  display: flex;
+  gap: 2px;
+
+  > button {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
 .skip-triggers-group {
   display: inline-flex;
   align-items: stretch;
@@ -1163,10 +1313,16 @@ img.card.ability-target {
 }
 
 .sealed {
+  --sealed-token-image-width: 30px;
   position: absolute;
-  width: calc(var(--card-width) / 2);
-  left: 0;
+  left: 4px;
   top: calc(var(--card-width) / 2);
+}
+
+/* The fanned-open group reaches past the card, so lift the image above the
+   buttons and cards that follow it. */
+.investigator-image:has(.sealed-chaos-tokens--expanded) {
+  z-index: var(--z-index-30000);
 }
 
 .captured {

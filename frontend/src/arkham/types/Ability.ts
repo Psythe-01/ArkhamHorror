@@ -155,8 +155,19 @@ export const hauntedDecoder = JsonDecoder.object<Haunted>({
   tag: JsonDecoder.literal("Haunted"),
 }, 'Haunted')
 
+// Haunted for a keyword the core game does not know; `keyword` is an i18n key.
+export type CustomKeywordAbility = {
+  tag: "CustomKeywordAbility"
+  keyword: string
+}
 
-export type AbilityType = ServitorAbility | FastAbility | ReactionAbility | CustomizationReaction | ConstantReaction | ActionAbility | SilentForcedAbility | ForcedAbility | ForcedAbilityWithCost | AbilityEffect | Objective | Haunted | DelayedAbility
+export const customKeywordAbilityDecoder = JsonDecoder.object<CustomKeywordAbility>({
+  tag: JsonDecoder.literal("CustomKeywordAbility"),
+  keyword: JsonDecoder.string(),
+}, 'CustomKeywordAbility')
+
+
+export type AbilityType = ServitorAbility | FastAbility | ReactionAbility | CustomizationReaction | ConstantReaction | ActionAbility | SilentForcedAbility | ForcedAbility | ForcedAbilityWithCost | AbilityEffect | Objective | Haunted | CustomKeywordAbility | DelayedAbility
 
 export type ForcedWhen = {
   tag: "ForcedWhen"
@@ -183,6 +194,7 @@ export const abilityTypeDecoder: JsonDecoder.Decoder<AbilityType> = JsonDecoder.
   objectiveDecoder,
   delayedAbilityDecoder,
   hauntedDecoder,
+  customKeywordAbilityDecoder,
   forcedWhenDecoder.map((fw: ForcedWhen) => fw.abilityType)
 ], 'AbilityType')
 
@@ -196,10 +208,12 @@ export type AbilitySkills =
 export type Ability = {
   type: AbilityType
   source: Source
+  cardCode: string | null
   tooltip: string | null
   displayAs: DisplayAs | null
   index: number
   target: Target | null
+  basic: boolean
 }
 
 const displayAsDecoder = JsonDecoder.oneOf<DisplayAs>([
@@ -211,10 +225,12 @@ export const abilityDecoder = JsonDecoder.object<Ability>(
   {
     type: abilityTypeDecoder,
     source: sourceDecoder,
+    cardCode: JsonDecoder.optional(JsonDecoder.string()).map((v) => v ?? null),
     tooltip: JsonDecoder.nullable(JsonDecoder.string()),
     displayAs: JsonDecoder.nullable(displayAsDecoder),
     index: JsonDecoder.number(),
-    target: JsonDecoder.nullable(targetDecoder)
+    target: JsonDecoder.nullable(targetDecoder),
+    basic: JsonDecoder.optional(JsonDecoder.boolean()).map((v) => v ?? false)
   }, 'Ability')
 
 export type AbilityRef = {

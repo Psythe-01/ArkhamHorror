@@ -1,10 +1,14 @@
 <script lang="ts" setup>
+import { useI18n } from 'vue-i18n'
 import { computed } from 'vue';
 import type { Game } from '@/arkham/types/Game';
 import type { Difficulty } from '@/arkham/types/Difficulty';
 import type { Campaign } from '@/arkham/types/Campaign';
 import type { Scenario } from '@/arkham/types/Scenario';
-import { imgsrc } from '@/arkham/helpers';
+import { imgsrc, campaignBox, scenarioBox } from '@/arkham/helpers';
+import { localizedGameName, localizedScenarioName } from '@/arkham/scenarioNames'
+import campaignCatalog from '@/arkham/data/campaigns.json'
+import { homebrewCampaigns } from '@/arkham/homebrewData'
 
 export interface Props {
   game: Game
@@ -28,15 +32,29 @@ const difficulty = computed<Difficulty>(() => {
 
 const box = computed(() => {
   if (campaign.value) {
-    return `url('${imgsrc(`boxes/${campaign.value.id}.jpg`)}')`
+    return `url('${campaignBox(campaign.value.id)}')`
   }
 
   if (scenario.value) {
-    return `url('${imgsrc(`boxes/${scenario.value.id.replace(/^c/, '')}.jpg`)}')`
+    return `url('${scenarioBox(scenario.value.id)}')`
   }
 
   return null
 })
+const { t, te } = useI18n()
+const gameTitle = computed(() => localizedGameName(props.game, [...campaignCatalog, ...homebrewCampaigns], t, te))
+const scenarioTitle = computed(() => scenario.value
+  ? localizedScenarioName(scenario.value.id, scenario.value.name.title, t, te)
+  : '')
+
+/* The one thing worth saying about a badge: that the Campaign Guide itself
+ * hedged the ending. */
+const outcomeTooltip = computed(() => {
+  const o = props.game.outcome
+  if (o?.certainty !== 'Uncertain') return null
+  return t('gameRow.outcomeUncertain')
+})
+
 </script>
 
 <template>
@@ -49,12 +67,26 @@ const box = computed(() => {
         <div class="campaign-icon-container" v-else-if="scenario">
           <img class="campaign-icon" :src="imgsrc(`sets/${scenario.id.replace('c', '').slice(0,2)}.png`)" />
         </div>
-        <router-link class="title" :to="`/games/${game.id}`">{{game.name}}</router-link>
+        <router-link class="title" :to="`/games/${game.id}`">{{gameTitle}}</router-link>
         <div v-if="scenario" class="scenario-details">
           <img class="scenario-icon" :src="imgsrc(`sets/${scenario.id.replace('c', '')}.png`)" />
-          <span>{{scenario.name.title}}</span>
+          <span>{{scenarioTitle}}</span>
         </div>
-        <div class="game-difficulty">{{difficulty}}</div>
+        <div class="game-difficulty">{{ $t(`create.${difficulty}`) }}</div>
+        <div
+          v-if="game.outcome"
+          class="outcome"
+          :class="game.outcome.result === 'Won' ? 'won' : 'lost'"
+          v-tooltip="outcomeTooltip"
+        >
+          {{
+              game.outcome.result === 'Lost'
+                ? $t('gameRow.lost')
+                : game.outcome.certainty === 'Uncertain'
+                  ? $t('gameRow.wonUncertain')
+                  : $t('gameRow.won')
+            }}
+        </div>
       </div>
       <div class="game-subdetails">
         <slot></slot>
@@ -64,6 +96,30 @@ const box = computed(() => {
 </template>
 
 <style scoped>
+/* A finished row is desaturated, so the badge stays neutral chrome and lets the
+ * word carry the verdict. */
+.outcome {
+  text-transform: uppercase;
+  font-size: 0.75em;
+  padding: 2px 8px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: rgba(255, 255, 255, 0.75);
+}
+
+/* Still the neutral chrome grey, tinted just enough to be read at a glance in a
+   list. The verdict's own color lives on the game-over screen. */
+.outcome.won {
+  background: color-mix(in srgb, var(--outcome-won) 16%, transparent);
+  border-color: color-mix(in srgb, var(--outcome-won) 30%, transparent);
+}
+
+.outcome.lost {
+  background: color-mix(in srgb, var(--outcome-lost) 16%, transparent);
+  border-color: color-mix(in srgb, var(--outcome-lost) 30%, transparent);
+}
+
 h2 {
   color: #6E8644;
   font-size: 2em;

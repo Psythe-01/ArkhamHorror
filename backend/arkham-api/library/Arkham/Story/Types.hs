@@ -124,7 +124,9 @@ storyWith f cardDef g =
             , storyCardsUnderneath = []
             , storyTokens = mempty
             , storySealedChaosTokens = []
-            , storyArt = cdCardCode cardDef
+            , -- A duplicate def (same card, distinct code so two copies can coexist
+              -- in the story map) draws the printed card's art, not its own code.
+              storyArt = CardCode $ cdArt cardDef
             , storyFlippedArt = fromMaybe (flippedCardCode $ cdCardCode cardDef) (cdOtherSide cardDef)
             }
     }
@@ -136,7 +138,7 @@ story
 story f cardDef = storyWith f cardDef id
 
 instance HasCardDef StoryAttrs where
-  toCardDef e = case lookup (unStoryId $ storyId e) allStoryCards of
+  toCardDef e = case lookup (unStoryId $ storyId e) allStoryCards <|> lookupCustomCardDef (unStoryId $ storyId e) of
     Just def -> def
     Nothing -> error $ "missing card def for story " <> show (unStoryId $ storyId e)
 

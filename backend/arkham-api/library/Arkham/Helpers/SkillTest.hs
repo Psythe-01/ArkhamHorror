@@ -1,6 +1,6 @@
 module Arkham.Helpers.SkillTest (module X, module Arkham.Helpers.SkillTest) where
 
-import {-# SOURCE #-} Arkham.GameEnv as X (getSkillTest, getSkillTestId)
+import Arkham.GameEnv as X (getSkillTest, getSkillTestId, getsSkillTest)
 import Arkham.Helpers.SkillTest.Target as X
 
 import Arkham.Ability
@@ -9,6 +9,8 @@ import Arkham.Action qualified as Action
 import Arkham.Asset.Types qualified as Field
 import Arkham.Calculation
 import Arkham.Card
+import Arkham.ChaosBag.Base (chaosBagChaosTokens)
+import Arkham.ChaosBag.RevealStrategy
 import Arkham.ChaosToken
 import Arkham.ClassSymbol
 import Arkham.Classes.HasChaosTokenValue
@@ -19,7 +21,7 @@ import Arkham.Classes.Query qualified as Query
 import Arkham.CommitRestriction
 import Arkham.Constants
 import Arkham.Enemy.Types (Field (..))
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Action
 import Arkham.Helpers.Calculation
 import Arkham.Helpers.Card
@@ -28,12 +30,13 @@ import Arkham.Helpers.Cost
 import Arkham.Helpers.GameValue
 import Arkham.Helpers.Investigator hiding (investigator)
 import Arkham.Helpers.Modifiers
-import Arkham.Helpers.Ref (sourceToCard)
+import Arkham.Helpers.Ref (sourceToCard, sourceToMaybeCard)
+import Arkham.Helpers.Scenario (scenarioFieldMaybe)
 import Arkham.Helpers.Source
 import Arkham.Helpers.Target
 import Arkham.Id
 import Arkham.Investigator.Types (Field (..))
-import Arkham.Keyword (Keyword (Peril))
+import Arkham.Keyword (Keyword (Hidden, Peril))
 import Arkham.Location.Types (Field (..))
 import Arkham.Matcher hiding (IgnoreChaosToken)
 import Arkham.Matcher qualified as Matcher
@@ -46,9 +49,15 @@ import Arkham.Message (
   pattern SkillTestEnds,
  )
 import Arkham.Modifier
+import Arkham.ModifierData (
+  ChaosTokenFaceEffect (..),
+  ChaosTokenValueEntry (..),
+  SkillTestValueBreakdown (..),
+ )
 import Arkham.Name
 import Arkham.Prelude
 import Arkham.Projection
+import Arkham.Scenario.Types (Field (ScenarioChaosBag))
 import Arkham.SkillTest.Base
 import Arkham.SkillTest.Type
 import Arkham.SkillTestResult
@@ -129,9 +138,6 @@ isSkillTestSource source = maybe False (isSource source) <$> getSkillTestSource
 getSkillTestBaseSkillForSkillTest :: HasGame m => InvestigatorId -> SkillTest -> m Int
 getSkillTestBaseSkillForSkillTest iid sTest =
   getBaseValueForSkillTestType iid (skillTestAction sTest) (skillTestType sTest)
-
-getsSkillTest :: HasGame m => (SkillTest -> a) -> m (Maybe a)
-getsSkillTest f = fmap f <$> getSkillTest
 
 getSkillTestAction :: HasGame m => m (Maybe Action)
 getSkillTestAction = join <$> getsSkillTest skillTestAction
@@ -388,6 +394,19 @@ getSkillTestResultWithResultModifiers = runMaybeT do
     apply r _ = r
   pure $ foldl' apply (skillTestResult st) modifiers'
 
+{- | How many times the ST.7 results of the current skill test are resolved.
+Double or Nothing (02026) grants 'DoubleSuccess', which resolves the determined
+results twice; the determination itself (riders registering their options and
+their bonus damage/clue modifiers) still happens exactly once.
+-}
+getSkillTestResolveTimes :: HasGame m => m Int
+getSkillTestResolveTimes =
+  getSkillTest >>= \case
+    Just st | SucceededBy {} <- skillTestResult st -> do
+      modifiers' <- getModifiers (SkillTestTarget st.id)
+      pure $ if DoubleSuccess `elem` modifiers' then 2 else 1
+    _ -> pure 1
+
 getIsPerilous :: HasGame m => SkillTest -> m Bool
 getIsPerilous skillTest = case skillTestSource skillTest of
   TreacherySource tid -> do
@@ -398,27 +417,33 @@ getIsPerilous skillTest = case skillTestSource skillTest of
     pure $ Peril `elem` keywords
   _ -> pure False
 
+-- | Net contribution of committed icons, negated under @SkillIconsSubtract@.
+signedSkillIconCount :: HasGame m => SkillTest -> m Int
+signedSkillIconCount st = do
+  modifiers' <- getModifiers (SkillTestTarget st.id)
+  if any (`elem` modifiers') [CancelSkills, CancelEachCommittedCard]
+    then pure 0
+    else do
+      iconCount <- skillIconCount st
+      subtractIconCount <- subtractSkillIconCount st
+      let sign = if SkillIconsSubtract `elem` modifiers' then negate . abs else id
+      pure $ sign iconCount - subtractIconCount
+
 -- should likely only be used by `calculateSkillTestResultsData`
 getSkillTestModifiedSkillValue :: HasGame m => m Int
 getSkillTestModifiedSkillValue = do
   st <- getJustSkillTest
-  modifiers' <- getModifiers (SkillTestTarget st.id)
-  let cancelSkills = any (`elem` modifiers') [CancelSkills, CancelEachCommittedCard]
   currentSkillValue <- getCurrentSkillValue st
-  iconCount <- if cancelSkills then pure 0 else skillIconCount st
-  subtractIconCount <- if cancelSkills then pure 0 else subtractSkillIconCount st
-  pure $ max 0 (currentSkillValue + iconCount - subtractIconCount)
+  iconValue <- signedSkillIconCount st
+  pure $ max 0 (currentSkillValue + iconValue)
 
 getModifiedSkillValue :: HasGame m => m Int
 getModifiedSkillValue = do
   st <- getJustSkillTest
-  modifiers' <- getModifiers (SkillTestTarget st.id)
-  let cancelSkills = any (`elem` modifiers') [CancelSkills, CancelEachCommittedCard]
   currentSkillValue <- getCurrentSkillValue st
-  iconCount <- if cancelSkills then pure 0 else skillIconCount st
-  subtractIconCount <- if cancelSkills then pure 0 else subtractSkillIconCount st
+  iconValue <- signedSkillIconCount st
   chaosTokenValues <- totalChaosTokenValues st
-  pure $ max 0 (currentSkillValue + iconCount - subtractIconCount + chaosTokenValues)
+  pure $ max 0 (currentSkillValue + iconValue + chaosTokenValues)
 
 getSkillTestDifficulty :: (HasCallStack, HasGame m) => m (Maybe Int)
 getSkillTestDifficulty = do
@@ -447,10 +472,30 @@ totalChaosTokenValues s = do
 calculateSkillTestResultsData :: HasGame m => SkillTest -> m SkillTestResultsData
 calculateSkillTestResultsData s = do
   modifiers' <- getModifiers (SkillTestTarget s.id)
+  results <- calculateRawSkillTestResultsData s
+  let
+    modifiedSkillValue' =
+      max
+        0
+        ( skillTestResultsSkillValue results
+            + skillTestResultsChaosTokensValue results
+            + skillTestResultsIconValue results
+        )
+    succeedByAmount = modifiedSkillValue' - skillTestResultsDifficulty results
+    autoFailThresholds = [t | AutomaticallyFailIfSucceedByAtLeast t <- modifiers']
+  if any (succeedByAmount >=) autoFailThresholds
+    then autoFailSkillTestResultsData s
+    else pure results
+
+{- | The tested values without the @AutomaticallyFailIfSucceedByAtLeast@
+short-circuit. A forced result (@PassSkillTestBy@) reports the real numbers
+it is overriding, so it must not be turned into an auto-fail here.
+-}
+calculateRawSkillTestResultsData :: HasGame m => SkillTest -> m SkillTestResultsData
+calculateRawSkillTestResultsData s = do
+  modifiers' <- getModifiers (SkillTestTarget s.id)
   modifiedSkillTestDifficulty <- getModifiedSkillTestDifficulty s
-  let cancelSkills = any (`elem` modifiers') [CancelSkills, CancelEachCommittedCard]
-  iconCount <- if cancelSkills then pure 0 else skillIconCount s
-  subtractIconCount <- if cancelSkills then pure 0 else subtractSkillIconCount s
+  iconValue <- signedSkillIconCount s
   currentSkillValue <- getCurrentSkillValue s
   chaosTokenValues <- totalChaosTokenValues s
   let
@@ -458,22 +503,17 @@ calculateSkillTestResultsData s = do
     addResultModifier n _ = n
     resultValueModifiers = foldl' addResultModifier 0 modifiers'
     modifiedSkillValue' =
-      max 0 (currentSkillValue + chaosTokenValues + iconCount - subtractIconCount)
+      max 0 (currentSkillValue + chaosTokenValues + iconValue)
     op = if FailTies `elem` modifiers' then (>) else (>=)
     baseSuccess = modifiedSkillValue' `op` modifiedSkillTestDifficulty
-    succeedByAmount = modifiedSkillValue' - modifiedSkillTestDifficulty
-    autoFailThresholds = [t | AutomaticallyFailIfSucceedByAtLeast t <- modifiers']
-  if any (succeedByAmount >=) autoFailThresholds
-    then autoFailSkillTestResultsData s
-    else
-      pure
-        $ SkillTestResultsData
-          currentSkillValue
-          ((if SkillIconsSubtract `elem` modifiers' then negate . abs else id) iconCount - subtractIconCount)
-          chaosTokenValues
-          modifiedSkillTestDifficulty
-          (resultValueModifiers <$ guard (resultValueModifiers /= 0))
-          baseSuccess
+  pure
+    $ SkillTestResultsData
+      currentSkillValue
+      iconValue
+      chaosTokenValues
+      modifiedSkillTestDifficulty
+      (resultValueModifiers <$ guard (resultValueModifiers /= 0))
+      baseSuccess
 
 autoFailSkillTestResultsData :: HasGame m => SkillTest -> m SkillTestResultsData
 autoFailSkillTestResultsData s = do
@@ -516,14 +556,18 @@ skillIconCount SkillTest {..} = do
     addedIcons = foldMap (Sum . toValue) . filter matches $ flip concatMap mods \case
       AddSkillIcons icons -> icons
       _ -> []
-  cardIcons <- flip foldMapM (mapToList skillTestCommittedCards) \(iid, cards) -> do
-    flip foldMapM cards \card -> do
+  cardIcons <- flip concatMapM (mapToList skillTestCommittedCards) \(iid, cards) -> do
+    imods <- getModifiers iid
+    let less = sum [n | FewerMatchingIconsPerCard n <- imods]
+    flip concatMapM cards \card -> do
       icons <- sort . map toValue . filter matches <$> iconsForCard card
-      imods <- getModifiers iid
-      let less = sum [n | FewerMatchingIconsPerCard n <- imods]
-      pure $ foldMap Sum $ drop less icons
+      pure $ drop less icons
 
-  let totalIcons = getSum (cardIcons <> addedIcons)
+  -- "Ignore the first skill icon committed to all skill tests you perform" is
+  -- reckoned once over the whole test, so it reads the performer's modifiers.
+  performerMods <- getModifiers skillTestInvestigator
+  let ignored = sum [n | FewerMatchingIcons n <- performerMods]
+  let totalIcons = getSum (foldMap Sum (drop ignored (sort cardIcons)) <> addedIcons)
 
   case skillTestType of
     SkillSkillTest sType -> do
@@ -554,18 +598,23 @@ getAlternateSkill st sType = do
   applyModifier _ a = a
 
 getModifiedSkillTestDifficulty :: (HasCallStack, HasGame m) => SkillTest -> m Int
-getModifiedSkillTestDifficulty s = do
-  -- difficulty can be on the investigator, see: @Despoiled@
-  let
-    forSkillTest = \case
-      Difficulty {} -> True
-      _ -> False
-  imods <- filter forSkillTest <$> getModifiers s.investigator
-  modifiers' <- (imods <>) <$> getModifiers (SkillTestTarget s.id)
-  baseDifficulty <- getBaseSkillTestDifficulty s
-  let preModifiedDifficulty = foldr applyPreModifier baseDifficulty modifiers'
-  let doubledDifficulty = foldr applyDoubler preModifiedDifficulty modifiers'
-  max 0 <$> foldrM applyModifier doubledDifficulty modifiers'
+getModifiedSkillTestDifficulty s = case skillTestResult s of
+  -- RR "Automatic Failure/Success": the total difficulty of an automatically
+  -- successful test is 0. Zeroing the base in @Do PassSkillTest@ is not enough,
+  -- a SetDifficulty modifier (Unearth the Ancients, Sixth Sense) replaces it.
+  SucceededBy Automatic _ -> pure 0
+  _ -> do
+    -- difficulty can be on the investigator, see: @Despoiled@
+    let
+      forSkillTest = \case
+        Difficulty {} -> True
+        _ -> False
+    imods <- filter forSkillTest <$> getModifiers s.investigator
+    modifiers' <- (imods <>) <$> getModifiers (SkillTestTarget s.id)
+    baseDifficulty <- getBaseSkillTestDifficulty s
+    let preModifiedDifficulty = foldr applyPreModifier baseDifficulty modifiers' + s.difficultyIncrease
+    let doubledDifficulty = foldr applyDoubler preModifiedDifficulty modifiers'
+    max 0 <$> foldrM applyModifier doubledDifficulty modifiers'
  where
   applyModifier (Difficulty m) n = pure $ n + m
   applyModifier (CalculatedDifficulty calc) n = do
@@ -627,12 +676,22 @@ getIsCommittable a c = runValidT do
     onlyCardComittedToTestCommitted = any onlyCardCommittedToTest allCommittedCards
   let cannotCommitCards = CannotCommitCards AnyCard `elem` modifiers'
   guard $ not $ c `elem` allCommittedCards || cannotCommitCards || onlyCardComittedToTestCommitted
+  -- A hidden card "cannot leave your hand by any means except those described on the
+  -- card", so committing it is out unless its own text allows it (Possession
+  -- (Traitorous)). Watcher from Another Dimension handed a wild icon by Friends in Low
+  -- Places (Bolstering) is otherwise committable on icons alone.
+  let cdef = toCardDef c
+  let isHidden = Hidden `elem` cdKeywords cdef
+  let committableByOwnText = CommittableTreachery `elem` cdCommitRestrictions cdef
+  guard $ not isHidden || committableByOwnText
   case c of
     PlayerCard card -> do
       let
         committedCardTitles = map toTitle allCommittedCards
         passesCommitRestriction = \case
-          OnlySkillTestSource matcher -> sourceMatches skillTest.source matcher
+          -- "you control" on a commit restriction is the committing investigator, not
+          -- the active one; every player is asked at once during the commit step (#5862)
+          OnlySkillTestSource matcher -> sourceMatches skillTest.source (replaceYouMatcher a matcher)
           OnlySkillTest matcher -> skillTestMatches iid skillTest.source skillTest (replaceYouMatcher iid matcher)
           CommittableTreachery -> error "unhandled"
           AnyCommitRestriction cs -> anyM passesCommitRestriction cs
@@ -659,13 +718,7 @@ getIsCommittable a c = runValidT do
             x <- getSkillTestDifficultyDifferenceFromBaseValue a skillTest
             pure $ x >= n
           CanCommitAfterRevealingTokens -> pure True
-        prevented = flip any modifiers' $ \case
-          -- Weaknesses do not interact with the class system (FAQ 1.35)
-          CanOnlyUseCardsInRole role ->
-            isNothing (cdCardSubType $ toCardDef card)
-              && null (intersect (cdClassSymbols $ toCardDef card) (setFromList [Mythos, Neutral, role]))
-          CannotCommitCards matcher -> cardMatch card matcher
-          _ -> False
+        prevented = any (preventsCommit c) modifiers'
 
       guard $ not prevented
 
@@ -682,13 +735,67 @@ getIsCommittable a c = runValidT do
           pure $ fold [cst | AdditionalCostToCommit iid' cst <- mods, iid' == a]
       cmods <- getModifiers (CardIdTarget $ toCardId c)
       let costToCommit = fold [cst | AdditionalCostToCommit iid' cst <- cmods, iid' == a]
-      liftGuardM $ getCanAffordCost a (toSource a) [] [] (costToCommit <> otherAdditionalCosts)
+      -- The card's own additional cost (e.g. Justify the Means (3)'s curse tokens) is
+      -- only reachable via the card def here; the skill entity that carries it isn't
+      -- created until CommitCard, by which point failing to pay is a hard error. Only a
+      -- skill pays it on commit, for an asset or event it is a cost of playing the card.
+      let ownAdditionalCost =
+            if NoAdditionalCosts `elem` cmods || toCardType card /= SkillType
+              then mempty
+              else fold (cdAdditionalCost $ toCardDef card)
+      liftGuardM
+        $ getCanAffordCost a (toSource a) [] [] (costToCommit <> otherAdditionalCosts <> ownAdditionalCost)
       liftGuardM $ allM passesCommitRestriction (cdCommitRestrictions $ toCardDef card)
     EncounterCard card -> guard $ CommittableTreachery `elem` cdCommitRestrictions (toCardDef card)
     VengeanceCard _ -> error "vengeance card"
 
 getMustBeCommittableCards :: HasGame m => InvestigatorId -> m [Card]
 getMustBeCommittableCards = filterM (`hasModifier` MustBeCommitted) <=< getCommittableCards
+
+{- | Whether a modifier forbids committing a card outright, leaving icons,
+commit restrictions and cost alone.
+
+The prohibition half of 'getIsCommittable', and the only part of committability
+that is a flat ban rather than a thing that depends on the test in front of you.
+'getCommitProhibitions' hands it to the client as "you cannot commit this, and
+here is what is stopping you", off this same predicate, so the badge cannot
+disagree with whether the card is offered.
+-}
+preventsCommit :: Card -> ModifierType -> Bool
+preventsCommit c = \case
+  -- Weaknesses do not interact with the class system (FAQ 1.35)
+  CanOnlyUseCardsInRole role ->
+    isNothing (cdCardSubType def)
+      && null (cdClassSymbols def `intersect` setFromList [Mythos, Neutral, role])
+  CannotCommitCards matcher -> cardMatch c matcher
+  _ -> False
+ where
+  def = toCardDef c
+
+{- | For each card the investigator could be asked to commit -- their hand, plus
+whatever an effect lets them commit from elsewhere -- the modifiers that forbid
+committing it, in full, so a caller can say which effect is responsible.
+
+A whole zone at a time, because the modifiers are read once rather than per
+card. Empty with no test running: nothing can be committed then, so there is
+nothing to explain, which is also where 'getIsCommittable' starts.
+
+Player cards only: an encounter card is uncommittable unless its own text says
+otherwise, which is not something an effect did.
+-}
+getCommitProhibitions :: HasGame m => InvestigatorId -> m [(Card, [Modifier])]
+getCommitProhibitions iid =
+  getSkillTest >>= \case
+    Nothing -> pure []
+    Just _ -> do
+      hand <- field InvestigatorHand iid
+      asIfInHand <- getAsIfInHandCardsFor NotForPlay iid
+      mods <- getFullModifiers iid
+      pure [(c, prohibiting mods c) | c <- nub (hand <> asIfInHand)]
+ where
+  prohibiting mods = \case
+    c@(PlayerCard _) -> filter (preventsCommit c . modifierType) mods
+    _ -> []
 
 getCommittableCards :: HasGame m => InvestigatorId -> m [Card]
 getCommittableCards iid = do
@@ -768,6 +875,15 @@ skillTestMatches iid source st mtchr = case Matcher.replaceYouMatcher iid mtchr 
   Matcher.NotSkillTest matcher ->
     not <$> skillTestMatches iid source st matcher
   Matcher.AnySkillTest -> pure True
+  Matcher.SkillTestWithResult resultMatcher -> do
+    result <- fromMaybe (skillTestResult st) <$> getSkillTestResultWithResultModifiers
+    case (result, resultMatcher) of
+      (SucceededBy _ n, Matcher.SuccessResult vm) -> gameValueMatches n vm
+      (FailedBy _ n, Matcher.FailureResult vm) -> gameValueMatches n vm
+      (_, Matcher.AnyResult) -> pure True
+      (_, Matcher.ResultOneOf ms) ->
+        anyM (skillTestMatches iid source st . Matcher.SkillTestWithResult) ms
+      _ -> pure False
   Matcher.SkillTestWasFailed -> pure $ case skillTestResult st of
     FailedBy _ _ -> True
     _ -> False
@@ -791,6 +907,9 @@ skillTestMatches iid source st mtchr = case Matcher.replaceYouMatcher iid mtchr 
     pure $ null $ skillTestRevealedChaosTokens st
   Matcher.SkillTestWithCommittedCards cardListMatcher ->
     cardListMatches (concat $ Map.elems $ skillTestCommittedCards st) cardListMatcher
+  Matcher.SkillTestWithCommittedIcons icons valueMatcher -> do
+    committed <- concatMapM iconsForCard (concat $ Map.elems $ skillTestCommittedCards st)
+    gameValueMatches (count (`elem` icons) committed) valueMatcher
   Matcher.SkillTestWithRevealedChaosToken matcher ->
     anyM (`Query.matches` Matcher.IncludeSealed matcher)
       $ skillTestRevealedChaosTokens st
@@ -800,8 +919,20 @@ skillTestMatches iid source st mtchr = case Matcher.replaceYouMatcher iid mtchr 
       <$> countM
         (`Query.matches` Matcher.IncludeSealed matcher)
         (skillTestRevealedChaosTokens st <> skillTestAdditionalRevealedChaosTokens st)
-  Matcher.SkillTestOnCardWithTrait t -> elem t <$> sourceTraits (skillTestSource st)
-  Matcher.SkillTestOnCard match -> (`cardMatch` match) <$> sourceToCard (skillTestSource st)
+  -- The source may leave play mid-test (an event that shuffles itself back, for
+  -- example), so fall back to the card id captured when the test began.
+  Matcher.SkillTestOnCardWithTrait t
+    | isBasicAbilitySource (skillTestSource st) -> pure False
+    | otherwise -> do
+        traits <- sourceTraits (skillTestSource st)
+        if t `elem` traits
+          then pure True
+          else case st.sourceCard of
+            Nothing -> pure False
+            Just cid -> maybe False (`cardMatch` Matcher.CardWithTrait t) <$> getCardMaybe cid
+  Matcher.SkillTestOnCard match
+    | isBasicAbilitySource (skillTestSource st) -> pure False
+    | otherwise -> (`cardMatch` match) <$> sourceToCard (skillTestSource st)
   Matcher.SkillTestOnLocation match -> case skillTestSource st of
     AbilitySource s n | n < 100 -> case s.location of
       Just lid -> lid <=~> match
@@ -876,14 +1007,18 @@ skillTestMatches iid source st mtchr = case Matcher.replaceYouMatcher iid mtchr 
         , Matcher.SkillTestOfInvestigator $ mapOneOf InvestigatorWithModifier $ AddSkillValue sType
             : map (AddSkillToOtherSkill sType) (skillTestSkillTypes st)
         ]
+  -- N.B. purely a location predicate. It used to also require
+  -- 'CannotAffectOtherPlayersWithPlayerEffectsExceptDamage' to be absent, which silenced cards
+  -- whose effect never touches the performing investigator: Self-Centered in Luke's threat area
+  -- hid Control Variable ("discover 1 clue at your location") on another investigator's test
+  -- (#5738). Cards that really do affect the performer carry
+  -- @SkillTestOfInvestigator (affectsOthers Anyone)@ alongside this.
   Matcher.SkillTestAtYourLocation -> do
-    canAffectOthers <- withoutModifier iid CannotAffectOtherPlayersWithPlayerEffectsExceptDamage
     mlid1 <- field InvestigatorLocation iid
     mlid2 <- field InvestigatorLocation st.investigator
-    case (mlid1, mlid2) of
-      (Just lid1, Just lid2) ->
-        pure $ lid1 == lid2 && (canAffectOthers || iid == st.investigator)
-      _ -> pure False
+    pure $ case (mlid1, mlid2) of
+      (Just lid1, Just lid2) -> lid1 == lid2
+      _ -> False
   Matcher.SkillTestAt locationMatcher -> targetMatches st.target (Matcher.TargetAtLocation locationMatcher)
   Matcher.SkillTestOfInvestigator whoMatcher -> st.investigator <=~> whoMatcher
   Matcher.SkillTestMatches ms -> allM (skillTestMatches iid source st) ms
@@ -1001,6 +1136,163 @@ getModifiedChaosTokenValue s t = do
   applyModifier (ChaosTokenValueModifier m) (ChaosTokenValue token (NegativeModifier n)) =
     ChaosTokenValue token (NegativeModifier (max 0 (n - m)))
   applyModifier _ currentChaosTokenValue = currentChaosTokenValue
+
+{- | How a card is named in the skill test window. Total: a source with no card
+behind it (the scenario, the game) is reported nameless rather than guessed at.
+-}
+chaosTokenEffectAttribution :: HasGame m => Source -> m (Maybe Text, Maybe CardCode)
+chaosTokenEffectAttribution source = do
+  mcard <- sourceToMaybeCard source
+  pure (toTitle <$> mcard, toCardCode <$> mcard)
+
+{- | Every card effect on a chaos token face that the investigator taking the
+test would feel, paired with the face it is on.
+
+Two origins, which look the same to a player:
+
+  * an 'AddChaosTokenValue' modifier already on the test. The engine really will
+    add it ('getAdditionalChaosTokenValues' reads the same modifiers), so it is
+    reported @applied@ and its value belongs in the face's total.
+  * an ability that declared the effect with 'affectsChaosTokens' and has not
+    resolved. Nothing is added yet, but it will be when that face is revealed,
+    so the breakdown reports it as the prediction it is.
+
+INVARIANT: a card is listed at most once per face. When a card has both -- the
+usual shape, since the declaring ability is what pushes the modifier -- the
+applied modifier wins and inherits the declaration's prose, so resolving the
+ability never double counts the value.
+
+Declaration scope is the rule the ability DSL already uses for "on your
+location": an ability declares for the investigator taking the test if it sits
+on that investigator or on their location, matcher-source proxies included
+(@getGameAbilities@ resolves those before matching).
+-}
+getChaosTokenFaceEffects
+  :: HasGame m => SkillTest -> [Modifier] -> m [(ChaosTokenFace, ChaosTokenFaceEffect)]
+getChaosTokenFaceEffects s testModifiers = do
+  mlid <- selectOne $ locationWithInvestigator s.investigator
+  abilities <-
+    select
+      $ AbilityOneOf
+      $ AbilityOnInvestigator (InvestigatorWithId s.investigator)
+      : [AbilityOnLocation (LocationWithId lid) | lid <- maybeToList mlid]
+  declared <- concatMapM declaredBy $ filter (notNull . abilityChaosTokenEffects) abilities
+  applied <- for appliedValues \(source, ChaosTokenValue face modifier) -> do
+    (name, code) <- chaosTokenEffectAttribution source
+    value <- chaosTokenModifierToInt modifier
+    pure
+      ( face
+      , ChaosTokenFaceEffect
+          { ctfeName = name
+          , ctfeCardCode = code
+          , ctfeValue = value
+          , ctfeText =
+              listToMaybe [t | (f, e) <- declared, f == face, e.ctfeCardCode == code, Just t <- [e.ctfeText]]
+          , ctfeApplied = True
+          }
+      )
+  let appliedKeys = [(face, e.ctfeCardCode) | (face, e) <- applied]
+  pure $ applied <> [d | d@(face, e) <- declared, (face, e.ctfeCardCode) `notElem` appliedKeys]
+ where
+  appliedValues = [(m.source, v) | m <- testModifiers, AddChaosTokenValue v <- [m.kind]]
+  declaredBy ab = do
+    (name, code) <- chaosTokenEffectAttribution ab.source
+    for (abilityChaosTokenEffects ab) \(ChaosTokenValue face modifier) -> do
+      {- A declaration with no numeric part means "this card acts on the face, but
+      what it is worth is only known when it resolves" -- Grand Ballroom's "-1 for
+      every 2 revealed Manor locations" is computed. That is not the same as an
+      applied 0, which really does contribute nothing, so it is reported as no
+      value rather than as zero. -}
+      value <- case modifier of
+        NoModifier -> pure Nothing
+        _ -> chaosTokenModifierToInt modifier
+      pure
+        ( face
+        , ChaosTokenFaceEffect
+            { ctfeName = name
+            , ctfeCardCode = code
+            , ctfeValue = value
+            , ctfeText = abilityTooltip ab
+            , ctfeApplied = False
+            }
+        )
+
+{- | The per-face value table the skill test window draws.
+
+INVARIANT: @ctveValue@ is everything the test gains when that face is revealed
+-- the token's own modified value plus every 'ChaosTokenFaceEffect' value on it.
+Before this, an 'AddChaosTokenValue' reached the test total but no row, so a
+@[skull]@ worth -2 was still displayed as -1.
+-}
+getSkillTestValueBreakdown :: HasGame m => SkillTest -> m (Maybe SkillTestValueBreakdown)
+getSkillTestValueBreakdown s = do
+  mBag <- scenarioFieldMaybe ScenarioChaosBag
+  for mBag \bag -> do
+    -- the attributed form, so the breakdown can name the card behind each modifier
+    fullModifiers <- getFullModifiers (SkillTestTarget s.id)
+    faceEffects <- getChaosTokenFaceEffects s fullModifiers
+    let modifiers' = map modifierType fullModifiers
+    let tokens = chaosBagChaosTokens bag
+    {- A revealed token has left the bag, but the window still draws a band for its
+    face, so that face gets an entry of its own -- counted 0, since it is no longer
+    drawable, which leaves the odds untouched. -}
+    let revealed = skillTestResolvedChaosTokens s <> s.revealedChaosTokens
+    let drawn = uniqueTokenFaces [t | t <- revealed, t.face `notElem` map (.face) tokens]
+    entries <- for (tokens.uniqueByFace <> drawn) \tok -> do
+      value <- getModifiedChaosTokenValue s tok
+      ChaosTokenValue _ tokenModifier <- getChaosTokenValue s.investigator tok.face ()
+      faceModifiers <- getModifiers (ChaosTokenFaceTarget tok.face)
+      -- TODO: need some way for homebrew to  hook into these
+      let autoFail = tokenModifier == AutoFailModifier
+          autoSuccess = tokenModifier == AutoSuccessModifier
+          revealsAnother = tok.face `elem` [#curse, #bless, #frost]
+          printed = [e | (face, e) <- faceEffects, face == tok.face]
+          gained = [f | GainsChaosTokenEffectsOf f <- faceModifiers]
+          effects =
+            printed <> [e | (face, e) <- faceEffects, face `elem` gained, e `notElem` printed]
+          effectValue = sum $ mapMaybe ctfeValue effects
+      pure
+        $ ChaosTokenValueEntry
+          { ctveFace = tok.face
+          , ctveCount = count ((== tok.face) . (.face)) tokens
+          , ctveValue = (value + effectValue) <$ guard (not $ autoFail || autoSuccess)
+          , ctveAutoFail = autoFail
+          , ctveAutoSuccess = autoSuccess
+          , ctveRevealsAnother = revealsAnother
+          , ctveEffects = effects
+          }
+
+    skillValue <- getSkillTestModifiedSkillValue
+    difficulty <- getModifiedSkillTestDifficulty s
+    pure
+      $ SkillTestValueBreakdown
+        { stvbTokens = entries
+        , stvbSkillValue = skillValue
+        , stvbDifficulty = difficulty
+        , stvbFailTies = FailTies `elem` modifiers'
+        , stvbAutoFailIfSucceedByAtLeast = [n | AutomaticallyFailIfSucceedByAtLeast n <- modifiers']
+        }
+
+{- | The reveal strategy the test would use right now, folded from the same
+modifiers 'TriggerSkillTest' reads. Read before the reveal step it is a
+prediction; after it, it is what was used.
+-}
+getSkillTestRevealStrategy :: HasGame m => SkillTest -> m RevealStrategy
+getSkillTestRevealStrategy s = do
+  investigatorModifiers <- getModifiers s.investigator
+  testModifiers <- getModifiers (SkillTestTarget s.id)
+  pure $ foldl' applyRevealStrategyModifier (Reveal 1) (investigatorModifiers <> testModifiers)
+ where
+  applyRevealStrategyModifier (MultiReveal _ b) (ChangeRevealStrategy n) = MultiReveal n b
+  applyRevealStrategyModifier _ (ChangeRevealStrategy n) = n
+  applyRevealStrategyModifier n RevealAnotherChaosToken = MultiReveal n (Reveal 1)
+  applyRevealStrategyModifier n (DrawAdditionalChaosTokens m reveals) = case (n, reveals) of
+    (Reveal x, ResolveEach) -> Reveal (x + m)
+    (Reveal x, ResolveOne) -> RevealAndChoose (x + m) 1
+    (RevealAndChoose x z, ResolveEach) -> RevealAndChoose (x + m) (z + m)
+    (RevealAndChoose x z, ResolveOne) -> RevealAndChoose (x + m) z
+    (other, _) -> other
+  applyRevealStrategyModifier n _ = n
 
 getAdditionalChaosTokenValues :: HasGame m => SkillTest -> m Int
 getAdditionalChaosTokenValues s = do

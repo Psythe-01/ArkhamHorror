@@ -1,5 +1,44 @@
 {
+  "difficulty": {
+    "Easy": "I want to go to the Moon",
+    "Standard": "I want to go to Mars",
+    "Hard": "I want interstellar travel",
+    "Expert": "I want to go where no one has ever gone before"
+  },
   "name": "Dark Matter",
+  "about": {
+    "sections": [
+      {
+        "rows": [
+          {
+            "role": "Designed by",
+            "names": "Axolotl"
+          },
+          {
+            "role": "Special thanks (in no particular order)",
+            "names": "MJ Grenier, bluehg (Pat), Ekthelion, Jaxtraxi, Eole, Syndicateassassin, The Beard, Zow Martinez, Spencer Wilkinson, Goober, Knot_I, Serpentine, DerBK, Dr. Jack Science, ZinjanthrOpus, LordHypnos, toastsushi, HarrisonF, Tofu Mushroom (who played the WIP version over 10 times!), CuddlyZombie, dantrolene, zyloemm, Gold, Curtis, Thoth, Tranman, lados_Kairon, zzorba, Pax Cecilia, SpiritReacher, Jam, Lew, ArtemisHarp and their stream on twitch, Kodab Games and their stream on twitch, PlayingBoardGames and their youtube channel, the MythosBusters, the SCED developers, Jefferson, bigstupidgrin, TerranChef, Serendipigans, Pugtato, brandonglee 123, mnBroncos, AnJoPeC, Argus, hunterSa, socraticmethod, TheBudiez, Bires, Sycopath, Antimarkovnikov, PuertoMateo, BMac, ElseWhere (check out the Strength in Numbers blog!), LuChu, etc. (Hope I didn’t forget anyone.)"
+          }
+        ],
+        "text": [
+          "Thanks to those mentioned above for unspeakable help, whether intentionally or through discussion, without them this campaign would not have been possible.",
+          "Thanks to the amazing design framework created by MJ Newman, Nate French and everyone involved in Arkham Horror: The Card Game at FFG."
+        ]
+      },
+      {
+        "title": "Design Notes",
+        "spoiler": true,
+        "text": [
+          "Hope you enjoyed this campaign! Creating it was quite a journey! This campaign originally began as a 3-part campaign, consisting of The Tatterdemalion, Electric Nightmare and Starfall, but I quickly realized, along with a few playtesters, that the setting and story was too interesting to leave so quickly.",
+          "The framework of Arkham Horror LCG is really a medium to tell stories in — and I knew that deep space sci-fi horror is a genre deeply connected to Lovecraftian themes and would have to be explored by custom scenarios eventually. I originally did not want to make it because it would have been very simple for a sci-fi themed campaign to stray in tone from the Arkham Files universe, but when I finally figured out a way to bring the investigators into the future that wasn’t too ridiculous, and how to incorporate the mythos in a way that fits the universe without being too obvious, I just had to create the campaign. The King in Yellow is my favourite Ancient One, with the way it plays with psychological horror and perception of reality, with a certain theatrical flare, and the Path to Carcosa is my favourite campaign released so far, so it was only natural for a virtual reality-bending memory-involved campaign to become a loose sequel to the Path to Carcosa. Hastur is not the Ancient One most would associate with deep space, which is precisely why it fits so well.",
+          "I hope this campaign satisfies the need for a deep space sci-fi campaign. I tried to incorporate as many sci-fi tropes that are to be expected from a “sci-fi” campaign organically as possible while keeping the tone and writing style of FFG’s stories. I do hope more people will explore the story space of sci-fi with the Arkham framework, perhaps even further in the future than I have, maybe something closer to a space-opera? Or even a pure adaptation of the Alien series. But for now, that will be it from me in this grim future setting.",
+          "Anyways, I do hope you all enjoyed this campaign. Alas, it’s time to work on the next one, whenever I have free time, in these dark ages."
+        ]
+      }
+    ],
+    "notes": [
+      "This campaign is an unofficial fan creation and in no way endorsed by Fantasy Flight Games. All rights to artwork belong to the relevant artists."
+    ]
+  },
   "xp": {
     "heirToCarcosa": "Heir to Carcosa"
   },
@@ -32,6 +71,12 @@
     "body": "<p>You turn over the folded program in your hand, reading it for what seems like the hundredth time. “Miskatonic Playhouse presents: The King in Yellow,” it reads. “A special one-night engagement at Arkham’s very own Ward Theatre. An irresistible drama in two acts. Production staged and directed by Nigel Engram.” The cast is a small ensemble, with one unattributed credit at the end: “The Stranger.”</p><p>To have such a highly anticipated play come to Arkham all the way from Paris is a noteworthy event, even if it is just for one night. For weeks leading up to the show, it was the talk of the town. It seemed so unassuming… and yet, you have evidence something sinister is at work. It started with the disappearance of one of the stagehands at the theatre—a boy of only seventeen who missed rehearsal one night and was never seen again. Then, less than two weeks before the performance, there was the musician whose corpse was found with a gun in its mouth. Perhaps most chilling was the crazed man the coppers had picked up in Independence Square who had been ranting and raving about the “King’s return.” He was brought to Arkham Asylum, and you were surprised to discover that he was not alone in his delusions.</p><p>Finding these events suspicious, you and your companions have delved deeper into the matter. Although no connection can be proven, these weren’t the only strange events surrounding the up-and-coming play. Instances of suicide and madness have followed in its wake, and you are determined to discover why.</p><p>The lights in the auditorium dim, and a spotlight shines on the stage. What unfolds is not quite what you expected. Slow-paced and monotonous, the first act of <i>The King in Yellow</i> is a tedious bore. The setting and characters are compelling, but the meandering and nonsensical story does little to entertain or inform. You begin to wonder whether the dreadful events surrounding <i>The King in Yellow</i> aren’t connected, after all. Perhaps it was just your overactive imagination; how could such a trivial and unassuming show cause such pandemonium? You are surprised when the first act closes without any rising action or revelation. The lights rise for the intermission, and you consider leaving early, stifling a yawn. Before you are able to decide, however, you find yourself drifting… drifting… to sleep.</p><p class='basic right'>Proceed to <b>Scenario I: The Tatterdemalion</b>.</p>"
   },
   "label": {
+    "alienAid": {
+      "readyAndMoveMiGoScientist": "Ready Mi-Go Scientist and move it to any location"
+    },
+    "arrivalOfTheKing": {
+      "memoriesToCrossOut": "Cross out any amount of tally marks next to your “Memories”"
+    },
     "biologyLab": {
       "healDamage": "Heal 1 damage from each investigator at your location",
       "healHorror": "Heal 1 horror from each investigator at your location"
@@ -52,11 +97,6 @@
       "traumaAndExile": "Suffer 1 mental trauma and add 1 tally mark next to your “Memories”, then exile this card",
       "returnToDeck": "If your deck has 5 or more cards in it, shuffle this card back into your deck. Otherwise, discard it"
     },
-    "erwinSimmons": {
-      "fight": "Fight",
-      "evade": "Evade",
-      "investigate": "Investigate"
-    },
     "evaSuit": {
       "doNotPutIntoPlay": "Do not put EVA Suit into play"
     },
@@ -68,6 +108,11 @@
       "damageNearestBrain": "Deal 1 damage to the nearest Brain story asset",
       "damageMiGoScientist": "Deal 2 damage to Mi-Go Scientist",
       "take2DirectDamage": "Take 2 direct damage"
+    },
+    "internationalCollaboration": {
+      "gainResources": "Gain those resources instead",
+      "drawCards": "Draw those cards instead",
+      "decline": "Decline"
     },
     "jv7Hyades": {
       "trefoil": "Scan for the clover icon",
@@ -93,9 +138,16 @@
     "radiationTablets": {
       "doNotPutIntoPlay": "Do not put Radiation Tablets into play"
     },
+    "scan": {
+      "atYourLocation": "Scan at your own location"
+    },
     "sceneShifting": {
       "placeDoom": "Place 1 doom on the current agenda",
       "moveEnemies": "Move each enemy 1 location toward you. Each enemy at your location immediately attacks you"
+    },
+    "scienceExpansion": {
+      "purchase": "Purchase a Researched Science story asset",
+      "donePurchasing": "Do not purchase anything"
     },
     "solarEclipse": {
       "take1Horror": "Take 1 horror",
@@ -153,5 +205,21 @@
     "hasturAndTassildaAreImprisonedInCarcosaOnceMore": "Hastur and Tassilda are imprisoned in Carcosa once more, and the universe vanquished the inevitable… For now.",
     "impendingDoom": "Impending Doom",
     "memories": "Memories"
+  },
+  "electricNightmare": {
+    "label": {
+      "noInvestigatorAddsK2": "No investigator adds it to their deck"
+    }
+  },
+  "scienceExpansion": {
+    "title": "Science Expansion",
+    "description": "Include the Dark Matter Science Expansion: ten purchasable “Researched” Science story assets, buyable between any scenario for experience and “Memories”, and five extra scanning cards shuffled into Starfall's scanning deck. Kate Winthrop is not included.",
+    "purchase": "Purchase Science Cards",
+    "shuffleIn": "Shuffle the 5 Science Expansion scanning cards into the scanning deck",
+    "instructions": "Purchase a Researched Science story asset, or stop. Each one costs the experience and “Memories” printed on its face.",
+    "waiting": "Waiting for {investigator} to purchase Science cards…",
+    "experienceRemaining": "Experience: {count}",
+    "memoriesRemaining": "“Memories”: {count}",
+    "donePurchasing": "Done purchasing"
   }
 }

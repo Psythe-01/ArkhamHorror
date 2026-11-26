@@ -9,6 +9,7 @@ import Arkham.Ability.Type
 import Arkham.Action
 import Arkham.Card.CardCode
 import {-# SOURCE #-} Arkham.Card.EncounterCard
+import Arkham.ChaosToken.Types (ChaosTokenValue)
 import Arkham.Cost
 import Arkham.Criteria (Criterion (NoRestriction))
 import Arkham.Criteria.Override (CriteriaOverride)
@@ -37,6 +38,11 @@ data Ability = Ability
   , abilityCriteria :: Criterion
   , abilityDoesNotProvokeAttacksOfOpportunity :: Maybe EnemyMatcher
   , abilityTooltip :: Maybe Text
+  , abilityResultLabel :: Maybe Text
+  {- ^ A complete i18n key naming what this ability's success does, for the choice that
+  resolves it. The default label assumes clue discovery, which an ability that does
+  something else instead needs to override. See 'withI18nResultLabel'.
+  -}
   , abilityCanBeCancelled :: Bool
   , abilityDisplayAs :: Maybe AbilityDisplayAs
   , abilityDelayAdditionalCosts :: Maybe AdditionalCostDelay
@@ -51,6 +57,32 @@ data Ability = Ability
   , abilityIgnoreAllCosts :: Bool
   , abilityFightCriteriaOverride :: Maybe CriteriaOverride
   , abilityEvadeCriteriaOverride :: Maybe CriteriaOverride
+  , abilityNonBlocking :: Bool
+  {- ^ A reaction that must never be the reason a window stops for input. It rides along
+  with whatever else that window offers and is dropped as soon as the window is
+  answered, so it never produces a lone prompt needing a Skip Triggers press.
+  See 'runWindow' in "Arkham.Investigator.Runner".
+  -}
+  , abilityBlocksIn :: Maybe WindowMatcher
+  {- ^ Windows in which a non-blocking reaction blocks anyway, so it still gets one
+  deliberate prompt of its own there. Safeguard (2) uses the start of a turn: that is the
+  only point at which arming it can still matter, and nothing else is ever on offer in the
+  windows that follow.
+  -}
+  , abilityChaosTokenEffects :: [ChaosTokenValue]
+  {- ^ "I affect these chaos token faces."
+
+  A declaration, not a behaviour: it changes nothing about how the ability
+  resolves, and the ability still has to do the work itself. It exists so
+  'getSkillTestValueBreakdown' can list the effect -- attributed to this card --
+  /before/ a token is revealed, which no modifier can do for an effect that only
+  becomes a modifier once the ability resolves.
+
+  Each entry pairs a face with the value this ability adds to a test when that
+  face is revealed, in the same payload 'AddChaosTokenValue' carries; use
+  'NoModifier' for an effect with no numeric part. 'abilityTooltip' supplies the
+  prose half. Set it with 'affectsChaosToken' / 'affectsChaosTokens'.
+  -}
   }
   deriving stock (Show, Ord, Data)
 
@@ -82,6 +114,7 @@ buildAbility source idx abilityType =
     , abilityCriteria = NoRestriction
     , abilityDoesNotProvokeAttacksOfOpportunity = Nothing
     , abilityTooltip = Nothing
+    , abilityResultLabel = Nothing
     , abilityCanBeCancelled = True
     , abilityDisplayAs = Nothing
     , abilityDelayAdditionalCosts = Nothing
@@ -96,6 +129,9 @@ buildAbility source idx abilityType =
     , abilityIgnoreAllCosts = False
     , abilityFightCriteriaOverride = Nothing
     , abilityEvadeCriteriaOverride = Nothing
+    , abilityNonBlocking = False
+    , abilityBlocksIn = Nothing
+    , abilityChaosTokenEffects = []
     }
 
 withHighlight :: Targetable target => target -> Ability -> Ability
@@ -119,14 +155,26 @@ instance HasCost Ability where
 instance HasField "skipForAll" Ability Bool where
   getField = abilitySkipForAll
 
+instance HasField "nonBlocking" Ability Bool where
+  getField = abilityNonBlocking
+
+instance HasField "blocksIn" Ability (Maybe WindowMatcher) where
+  getField = abilityBlocksIn
+
 instance HasField "wantsSkillTest" Ability (Maybe SkillTestMatcher) where
   getField = abilityWantsSkillTest
+
+instance HasField "resultLabel" Ability (Maybe Text) where
+  getField = abilityResultLabel
 
 instance HasField "limitType" Ability (Maybe AbilityLimitType) where
   getField = abilityLimitType . abilityLimit
 
 instance HasField "window" Ability WindowMatcher where
   getField = abilityWindow
+
+instance HasField "chaosTokenEffects" Ability [ChaosTokenValue] where
+  getField = abilityChaosTokenEffects
 
 instance HasField "criteria" Ability Criterion where
   getField = abilityCriteria
@@ -195,6 +243,12 @@ abilityMetadataL = lens abilityMetadata $ \m x -> m {abilityMetadata = x}
 abilityTooltipL :: Lens' Ability (Maybe Text)
 abilityTooltipL = lens abilityTooltip $ \m x -> m {abilityTooltip = x}
 
+abilityChaosTokenEffectsL :: Lens' Ability [ChaosTokenValue]
+abilityChaosTokenEffectsL = lens abilityChaosTokenEffects $ \m x -> m {abilityChaosTokenEffects = x}
+
+abilityResultLabelL :: Lens' Ability (Maybe Text)
+abilityResultLabelL = lens abilityResultLabel $ \m x -> m {abilityResultLabel = x}
+
 abilityCriteriaL :: Lens' Ability Criterion
 abilityCriteriaL = lens abilityCriteria $ \m x -> m {abilityCriteria = x}
 
@@ -239,6 +293,7 @@ instance FromJSON Ability where
         boolVal <- o .: "doesNotProvokeAttacksOfOpportunity"
         pure $ if boolVal then Just AnyEnemy else Nothing
     abilityTooltip <- o .:? "tooltip"
+    abilityResultLabel <- o .:? "resultLabel"
     abilityCanBeCancelled <- o .: "canBeCancelled"
     abilityDisplayAsAction <- o .:? "displayAsAction" .!= False
     abilityDisplayAs <-
@@ -258,6 +313,9 @@ instance FromJSON Ability where
     abilityIgnoreAllCosts <- o .:? "ignoreAllCosts" .!= False
     abilityFightCriteriaOverride <- o .:? "fightCriteriaOverride"
     abilityEvadeCriteriaOverride <- o .:? "evadeCriteriaOverride"
+    abilityNonBlocking <- o .:? "nonBlocking" .!= False
+    abilityBlocksIn <- o .:? "blocksIn"
+    abilityChaosTokenEffects <- o .:? "chaosTokenEffects" .!= []
 
     pure Ability {..}
 

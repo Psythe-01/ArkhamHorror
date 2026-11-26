@@ -1,10 +1,12 @@
 <script lang="ts" setup>
 import { useDbCardStore } from '@/stores/dbCards'
-import { chaosTokenImage } from '@/arkham/types/ChaosToken';
+import { chaosTokenImage, type ChaosToken } from '@/arkham/types/ChaosToken';
 import { useI18n } from 'vue-i18n';
-import { useDebouncedRef } from '@/composable/debouncedRef';
-import { handleEmbeddedI18n } from '@/arkham/i18n';
+import { localizedInvestigatorName } from '@/arkham/investigatorName'
+import { handleEmbeddedI18n, parseInput } from '@/arkham/i18n';
+import { localizeEngineText } from '@/arkham/engineText';
 import { formatCost } from '@/arkham/cost';
+import { abilityNeedsGhostModal } from '@/arkham/ghostAbility';
 import { choiceRequiresModal, MessageType, CardLabel, ChaosTokenLabel, type Message, type TargetLabel } from '@/arkham/types/Message';
 import { computed, inject, ref, watch, onMounted } from 'vue';
 import { imgsrc, formatContent } from '@/arkham/helpers';
@@ -12,6 +14,7 @@ import { cardArt, cardImage as cardCodeImage, investigatorPortrait } from '@/ark
 import { AmountChoice, QuestionType, amountTargetUnmet } from '@/arkham/types/Question';
 import Card from '@/arkham/components/Card.vue';
 import * as ArkhamGame from '@/arkham/types/Game';
+import { pendingDraws } from '@/arkham/pendingDraws';
 import { tarotCardImage } from '@/arkham/types/TarotCard';
 import { cardImage, toCardContents, type Card as ArkhamCard, type CardContents } from '@/arkham/types/Card';
 import DropDown from '@/components/DropDown.vue';
@@ -22,6 +25,11 @@ import ChaosBagChoice from '@/arkham/components/ChaosBagChoice.vue';
 import FormattedEntry from '@/arkham/components/FormattedEntry.vue';
 import QuestionChoices from '@/arkham/components/QuestionChoices.vue';
 import CardImage from '@/arkham/components/CardImage.vue';
+import CardPoolPicker from '@/arkham/components/CardPoolPicker.vue';
+import CardChoicePicker from '@/arkham/components/CardChoicePicker.vue';
+import { cardPoolForLabelKey } from '@/arkham/cardPools';
+import { putBackInAnyOrderPicks } from '@/arkham/putBackInAnyOrder';
+import PutBackInAnyOrder from '@/arkham/components/PutBackInAnyOrder.vue';
 
 export interface Props {
   game: Game
@@ -164,7 +172,7 @@ const cardOwner = (card: ArkhamCard): string | null => toCardContents(card).owne
 
 function ownerName(owner: string): string {
   const inv = props.game.investigators[owner] ?? props.game.otherInvestigators[owner]
-  return inv?.name.title ?? owner
+  return inv ? localizedInvestigatorName(inv.name.title) : owner
 }
 
 function ownerZoneLabel(owner: string, zone: string): string {
@@ -250,7 +258,14 @@ const focusedCards = computed(() => {
   const searchedCardIds = new Set(
     searchedCards.value.flatMap((group) => group.cards.map((card) => toCardContents(card).id)),
   )
-  return props.game.focusedCards.filter((card) => !searchedCardIds.has(toCardContents(card).id))
+  // A card still being drawn is rendered in the player's play area instead --
+  // see Player.vue's `drawnCards` -- so it must not also appear here.
+  const drawnCardIds = new Set(
+    pendingDraws(props.game, props.playerId).map(({ card }) => toCardContents(card).id),
+  )
+  return props.game.focusedCards.filter(
+    (card) => !searchedCardIds.has(toCardContents(card).id) && !drawnCardIds.has(toCardContents(card).id),
+  )
 })
 
 function zoneTag(zone: unknown): string | null {
@@ -329,6 +344,50 @@ const isSummitDeckView = computed(() =>
     && question.value.label.includes('searchTheSpires.')
 )
 
+// Setup questions that build a set-aside pool from your own deck (Joe Diamond's
+// hunch deck, Underworld Market, Stick to the Plan) get their own panel so the
+// destination -- and how much of it is left -- is obvious.
+const cardPoolPick = computed(() => {
+  const q = question.value
+  if (q?.tag !== QuestionType.QUESTION_LABEL || !q.label.startsWith('$')) return null
+  const { key, params } = parseInput(q.label)
+  const pool = cardPoolForLabelKey(key)
+  if (!pool) return null
+
+  // ChooseN re-asks with the count decremented, so it is its own progress
+  // counter. One-at-a-time picks (ChooseUpToN) carry `remaining` on the label.
+  const remaining = q.question.tag === QuestionType.CHOOSE_N
+    ? q.question.amount
+    : typeof params.remaining === 'number' ? params.remaining : null
+  if (remaining === null) return null
+
+  return { pool, remaining, chosen: pool.chosen(props.game, props.playerId) }
+})
+
+// The cards the pool question is actually offering. Taking them from the
+// choices rather than from every revealed card keeps a deck-wide search (Stick
+// to the Plan) from showing cards that cannot be picked.
+const cardPoolCandidates = computed(() => {
+  const byId = new Map<string, ArkhamCard>()
+  for (const card of [...focusedCards.value, ...searchedCards.value.flatMap((g) => g.cards)]) {
+    byId.set(toCardContents(card).id, card)
+  }
+
+  return choices.value.flatMap((choice) => {
+    if (choice.tag !== MessageType.TARGET_LABEL) return []
+    const { target } = choice
+    if (target.tag !== 'CardIdTarget' || typeof target.contents !== 'string') return []
+    const card = byId.get(target.contents)
+    return card ? [card] : []
+  })
+})
+
+const cardPoolActive = computed(() => cardPoolPick.value !== null && cardPoolCandidates.value.length > 0)
+
+// The put-back panel owns its own state and styles; this only decides whether it
+// is what the modal should be showing.
+const putBackActive = computed(() => putBackInAnyOrderPicks(props.game, props.playerId) !== null)
+
 const focusedCardGroups = computed<SearchedCardGroup[]>(() => {
   if (focusedCardsForGroups.value.length === 0) return []
 
@@ -339,14 +398,14 @@ const focusedCardGroups = computed<SearchedCardGroup[]>(() => {
     return [{
       key: 'focused-summit-deck',
       zone: 'SummitDeck',
-      label: t('cards'),
+      label: t('gameUi.cards'),
       cards: focusedCardsForGroups.value,
     }]
   }
 
   const grouped = new Map<string, ArkhamCard[]>()
   for (const card of focusedCardsForGroups.value) {
-    const label = focusedCardSourceLabel(toCardContents(card).id) ?? t('cards')
+    const label = focusedCardSourceLabel(toCardContents(card).id) ?? t('gameUi.cards')
     grouped.set(label, [...(grouped.get(label) ?? []), card])
   }
 
@@ -358,16 +417,91 @@ const focusedCardGroups = computed<SearchedCardGroup[]>(() => {
   }))
 })
 
-const visibleCardIds = computed(() => new Set([
-  ...(investigator.value?.hand ?? []).map((card) => toCardContents(card).id),
-  ...focusedCards.value.map((card) => toCardContents(card).id),
-  ...searchedCards.value.flatMap((group) => group.cards.map((card) => toCardContents(card).id)),
-  ...(props.game.scenario?.victoryDisplay ?? []).map((card) => toCardContents(card).id),
-  ...Object.values(props.game.assets).flatMap((asset) => asset.cardsUnderneath.map((card) => toCardContents(card).id)),
-  // Committed cards are rendered (and clickable) by CommittedSkills, so a
-  // CardIdTarget on one must not also fall through to a generic Continue button.
-  ...(props.game.skillTest?.committedCards ?? []).map((card) => toCardContents(card).id),
-]))
+const cardIds = (cards: ArkhamCard[]) => cards.map((card) => toCardContents(card).id)
+
+/* The dream zones, every seat's: `DreamZone.vue` renders each one inside its
+ * investigator's play area, and a click there answers the choice. Collected
+ * separately because `DreamingCardTarget` is routed by it on its own. */
+const dreamingCardIds = computed(() => new Set(
+  Object.values(props.game.investigators)
+    .flatMap((i) => i.dreamingCards ?? [])
+    .map((dreamingCard) => dreamingCard.cardId)
+))
+
+const cardChoiceHandledElsewhereIds = computed(() => {
+  const scenario = props.game.scenario
+
+  return new Set([
+    ...dreamingCardIds.value,
+    ...(investigator.value?.hand ?? []).map((card) => toCardContents(card).id),
+    ...Object.values(props.game.investigators).flatMap((i) => [
+      ...i.discard.map((card) => card.id),
+      ...cardIds(i.cardsUnderneath),
+    ]),
+    ...focusedCards.value.map((card) => toCardContents(card).id),
+    // A card mid-draw left the focused list above, but it is still rendered --
+    // and still clickable, through Card.vue -- in the play area.
+    ...pendingDraws(props.game, props.playerId).map(({ card }) => toCardContents(card).id),
+    ...searchedCards.value.flatMap((group) => cardIds(group.cards)),
+    ...cardIds(props.game.removedFromPlay),
+    ...Object.values(props.game.assets).flatMap((asset) => cardIds(asset.cardsUnderneath)),
+    ...Object.values(props.game.events).flatMap((event) => cardIds(event.cardsUnderneath)),
+    ...Object.values(props.game.locations).flatMap((location) => cardIds(location.cardsUnderneath)),
+    ...Object.values(props.game.acts).flatMap((act) => cardIds(act.cardsUnderneath)),
+    ...(scenario ? [
+      ...scenario.discard.map((card) => card.id),
+      ...cardIds(scenario.victoryDisplay),
+      ...cardIds(scenario.setAsideCards),
+      ...cardIds(scenario.cardsUnderScenarioReference),
+      ...cardIds(scenario.cardsUnderAgendaDeck),
+      ...cardIds(scenario.cardsUnderActDeck),
+      ...cardIds(scenario.cardsNextToAgendaDeck),
+      ...cardIds(scenario.cardsNextToActDeck),
+      ...scenario.deckDiscards.flatMap(([, cards]) => cardIds(cards)),
+    ] : []),
+    // Committed cards are rendered (and clickable) by CommittedSkills, so a
+    // CardIdTarget on one must not also fall through to a generic Continue button.
+    ...(props.game.skillTest?.committedCards ?? []).map((card) => toCardContents(card).id),
+  ])
+})
+
+// Scarlet keys draw their own ability buttons next to the key art. Collect the
+// keys that are actually on screen, so a key with no anchor still falls through
+// to the generic button list instead of losing its ability entirely.
+const renderedScarletKeyIds = computed(() => {
+  const ids = new Set<string>()
+  const add = (keys?: string[]) => keys?.forEach((id) => ids.add(id))
+
+  Object.values(props.game.investigators).forEach((i) => add(i.scarletKeys))
+  Object.values(props.game.enemies).forEach((e) => add(e.scarletKeys))
+  Object.values(props.game.assets).forEach((a) => add(a.scarletKeys))
+  Object.values(props.game.locations).forEach((l) =>
+    l.scarletKeys?.forEach((id) => {
+      if (props.game.scarletKeys[id]?.placement.tag === 'AttachedToLocation') ids.add(id)
+    })
+  )
+  Object.values(props.game.scarletKeys).forEach((k) => {
+    if (k.placement.tag === 'NextToAct') ids.add(k.id)
+  })
+
+  return ids
+})
+
+// Skills draw their own ability buttons on the skill card, wherever it is shown:
+// a player's play area, an enemy it is attached to, or the committed-cards row
+// of the skill test (matched there by card id).
+const renderedSkillIds = computed(() => {
+  const ids = new Set<string>()
+  Object.values(props.game.investigators).forEach((i) => i.skills.forEach((id) => ids.add(id)))
+  Object.values(props.game.enemies).forEach((e) => e.skills.forEach((id) => ids.add(id)))
+
+  const committed = new Set((props.game.skillTest?.committedCards ?? []).map((c) => toCardContents(c).id))
+  Object.values(props.game.skills).forEach((s) => {
+    if (committed.has(s.cardId)) ids.add(s.id)
+  })
+
+  return ids
+})
 
 function abilityLabelHandledElsewhere(choice: Message) {
   if (choice.tag !== MessageType.ABILITY_LABEL) return false
@@ -392,12 +526,32 @@ function abilitySourceHandledElsewhere(source: any) {
     case 'TreacherySource': return source.contents in props.game.treacheries
     case 'ActSource': return source.contents in props.game.acts
     case 'AgendaSource': return source.contents in props.game.agendas
-    case 'EventSource': return source.contents in props.game.events || visibleCardIds.value.has(source.contents)
+    case 'EventSource': return source.contents in props.game.events || cardChoiceHandledElsewhereIds.value.has(source.contents)
     case 'StorySource': return source.contents in props.game.stories
     case 'InvestigatorSource': return source.contents in props.game.investigators || source.contents in props.game.otherInvestigators
+    case 'ScarletKeySource': return renderedScarletKeyIds.value.has(source.contents)
+    case 'SkillSource': return renderedSkillIds.value.has(source.contents)
     default: return false
   }
 }
+
+// Chaos tokens that already have a clickable representation on the board: everything
+// SealedChaosTokens mounts (investigators, assets, enemies, locations). Token.vue turns
+// those into active tokens for a matching TargetLabel, so the modal needs no button.
+const boardChaosTokenIds = computed(() => {
+  const ids = new Set<string>()
+  const add = (tokens: ChaosToken[] | undefined) => tokens?.forEach((token) => ids.add(token.id))
+
+  Object.values(props.game.investigators).forEach((i) => add(i.sealedChaosTokens))
+  Object.values(props.game.assets).forEach((a) => add(a.sealedChaosTokens))
+  Object.values(props.game.enemies).forEach((e) => add(e.sealedChaosTokens))
+  Object.values(props.game.locations).forEach((l) => {
+    add(l.sealedChaosTokens)
+    add(l.placedChaosTokens)
+  })
+
+  return ids
+})
 
 function targetLabelHandledElsewhere(choice: TargetLabel) {
   const target = choice.target
@@ -421,14 +575,16 @@ function targetLabelHandledElsewhere(choice: TargetLabel) {
       case 'ScarletKeyTarget': return contents in props.game.scarletKeys
       case 'ConcealedCardTarget':
       case 'ConcealedTarget': return contents in props.game.concealed
-      case 'CardIdTarget': return visibleCardIds.value.has(contents)
+      case 'DreamingCardTarget': return dreamingCardIds.value.has(contents)
+      case 'CardIdTarget': return cardChoiceHandledElsewhereIds.value.has(contents)
       case 'ChaosTokenFaceTarget': return props.game.focusedChaosTokens.some((token) => token.face === contents)
       default: return false
     }
   }
 
   if (target.tag === 'ChaosTokenTarget' && typeof contents === 'object' && contents !== null && 'id' in contents) {
-    return props.game.focusedChaosTokens.some((token) => token.id === contents.id)
+    const id = contents.id as string
+    return props.game.focusedChaosTokens.some((token) => token.id === id) || boardChaosTokenIds.value.has(id)
   }
 
   return false
@@ -441,6 +597,12 @@ const showChoices = computed(() => {
     return false
   }
   if (choices.value.some(choiceRequiresModal)) {
+    return true
+  }
+  // An ability whose source card has left play has no card to carry its button, so the
+  // modal (with its ghost card) is the only place it can render -- Caught in the
+  // Crossfire's later initiations resolve after it discards itself. #5743
+  if (choices.value.some((c) => abilityNeedsGhostModal(props.game, c))) {
     return true
   }
   return props.game.focusedChaosTokens.length > 0 || focusedCards.value.length > 0 || searchedCards.value.length > 0 || paymentAmountsLabel.value || amountsLabel.value
@@ -530,12 +692,22 @@ const doneLabel = computed(() => {
 
 const doneIsFooter = computed(() => !questionChoices.value.some(([c]) => c.tag === MessageType.DONE))
 
+/* Amount rows are titled by the engine in English: a fixed phrase ("Charges"),
+ * or the name of the investigator, asset or enemy the amount is for. */
+const localizeAmountTitle = (text: string): string => {
+  const phrase = localizeEngineText(text)
+  if (phrase !== text) return phrase
+  const investigator = localizedInvestigatorName(text)
+  if (investigator !== text) return investigator
+  return (localStorage.getItem('language') || 'en') === 'en' ? text : useDbCardStore().getCardName(text)
+}
+
 const paymentChoiceLabel = function(text: string): string {
   if (text.startsWith("$")) {
     return label(`$choice.${text.slice(1)}`)
   }
 
-  return formatContent(text)
+  return formatContent(localizeAmountTitle(text))
 }
 
 const traumaKind = (text: string) => {
@@ -563,7 +735,7 @@ const traumaIconStyle = (text: string) => {
 }
 
 const hasInnerContent = computed(() => {
-  return questionImage.value
+  return hasQuestionImage.value
     || (focusedCardGroups.value.length > 0 && choices.value.length > 0)
     || (searchedCards.value.length > 0 && choices.value.length > 0)
     || paymentAmountsLabel.value
@@ -621,21 +793,20 @@ const submitAmounts = async () => {
 
 const cardLabelImage = (cardCode: string) => cardCodeImage(cardCode)
 
-const questionImage = computed(() => {
-  if (!question.value) {
-    return null
-  }
-
-  if (question.value.tag !== 'QuestionLabel') {
-    return null
-  }
-
-  if(question.value.card) {
-    return cardLabelImage(question.value.card)
-  }
-
-  return null
+// The cards as defs, so they can be rendered flippably. A prompt about a
+// double-sided card (Ravenous Brood's two faces) is unanswerable until the player
+// can read the side they are not being shown. CardImage drops its own flip button
+// when the back art 404s, so a single-sided card here is unchanged.
+//
+// A prompt can be about more than one card: taking Aforgomon's Blade means taking
+// the Gaze of Aforgomon with it, and the player cannot weigh that from one image.
+const questionCards = computed(() => {
+  const q = question.value
+  if (q?.tag !== 'QuestionLabel') return []
+  return q.cards.map(flippableCard)
 })
+
+const hasQuestionImage = computed(() => questionCards.value.length > 0)
 
 const cardIdImage = (cardId: string) => {
   const card = props.game.cards[cardId]
@@ -718,19 +889,16 @@ const flippableCard = (cardCode: string) => {
   }
 }
 
-const cardFilter = useDebouncedRef('')
 const store = useDbCardStore()
-
-const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
-  const q = cardFilter.value.trim().toLowerCase()
-  if (q === '') return cardLabels.value
-
-  return cardLabels.value.filter(({ choice }) => {
-    const card = store.getDbCard(cardArt(choice.cardCode))
-    if (!card) return false
-    return card.name.toLowerCase().includes(q)
-  })
+const isCollectionQuestion = computed(() => {
+  let q: typeof question.value | undefined = question.value
+  while (q) {
+    if (q.tag === 'ChooseFromCollection' || q.label === '$questionFilter.collectionTitle') return true
+    q = q.question
+  }
+  return false
 })
+const useCardPicker = computed(() => cardLabels.value.every(({ choice }) => !choice.flippable) && (cardLabels.value.length > 10 || isCollectionQuestion.value))
 
 </script>
 
@@ -763,11 +931,9 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
       </div>
     </div>
 
-    <div v-if="cardLabels.length > 0" class="cardLabels">
-      <div v-if="cardLabels.length > 10" class="filter">
-        <input v-model="cardFilter" @keydown.stop :placeholder="$t('questionFilter.filter')" />
-      </div>
-      <template v-for="{choice, index} in filteredCards" :key="index">
+    <CardChoicePicker v-if="useCardPicker" :entries="cardLabels" :collection="isCollectionQuestion" @choose="choose" />
+    <div v-else-if="cardLabels.length > 0" class="cardLabels">
+      <template v-for="{choice, index} in cardLabels" :key="index">
         <CardImage v-if="choice.flippable" :card="flippableCard(choice.cardCode)" />
         <img v-else class="card" :src="cardLabelImage(choice.cardCode)" @click="choose(index)" />
       </template>
@@ -806,8 +972,8 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
 
 
     <div class="question-label dropdown" v-if="question && question.tag === 'DropDown'">
-      <div class="question-image" v-if="questionImage">
-        <img :src="questionImage" class="card" />
+      <div class="question-image" v-if="hasQuestionImage" :style="{ '--question-card-count': questionCards.length }">
+        <CardImage v-for="c in questionCards" :key="c.cardCode" :card="c" class="card" />
       </div>
 
       <DropDown @choose="choose" :options="question.options" />
@@ -826,16 +992,16 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
     </template>
 
     <div class="question-label dropdown" v-if="question && question.tag === 'QuestionLabel' && question.question.tag === 'DropDown'">
-      <div class="question-image" v-if="questionImage">
-        <img :src="questionImage" class="card" />
+      <div class="question-image" v-if="hasQuestionImage" :style="{ '--question-card-count': questionCards.length }">
+        <CardImage v-for="c in questionCards" :key="c.cardCode" :card="c" class="card" />
       </div>
 
       <DropDown @choose="choose" :options="question.question.options" />
     </div>
 
     <div class="question-label dropdown" v-if="question && question.tag === 'PayCostQuestion' && question.question.tag === 'DropDown'">
-      <div class="question-image" v-if="questionImage">
-        <img :src="questionImage" class="card" />
+      <div class="question-image" v-if="hasQuestionImage" :style="{ '--question-card-count': questionCards.length }">
+        <CardImage v-for="c in questionCards" :key="c.cardCode" :card="c" class="card" />
       </div>
 
       <legend>{{ payCostLabel(question.cost) }}</legend>
@@ -843,8 +1009,8 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
     </div>
 
     <div v-if="!isSkillTest && !inSkillTest && focusedChaosTokens.length > 0" class="tokens">
-      <div class="question-image" v-if="questionImage">
-        <img :src="questionImage" class="card" />
+      <div class="question-image" v-if="hasQuestionImage" :style="{ '--question-card-count': questionCards.length }">
+        <CardImage v-for="c in questionCards" :key="c.cardCode" :card="c" class="card" />
       </div>
 
       <Token
@@ -860,12 +1026,29 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
 
     <div v-if="showChoices && (hasInnerContent || questionChoices.length > 0)" class="choices">
       <div v-if="hasInnerContent" class="question-label">
-        <div class="question-image" v-if="questionImage">
-          <img :src="questionImage" class="card" />
+        <div class="question-image" v-if="hasQuestionImage" :style="{ '--question-card-count': questionCards.length }">
+          <CardImage v-for="c in questionCards" :key="c.cardCode" :card="c" class="card" />
         </div>
 
         <div class='question-content'>
-          <div v-if="focusedCardGroups.length > 0 && choices.length > 0" class="modal">
+          <CardPoolPicker
+            v-if="cardPoolActive && cardPoolPick"
+            :game="game"
+            :playerId="playerId"
+            :cards="cardPoolCandidates"
+            :chosen="cardPoolPick.chosen"
+            :remaining="cardPoolPick.remaining"
+            :titleKey="cardPoolPick.pool.titleKey"
+            :candidatesKey="cardPoolPick.pool.candidatesKey"
+            :accent="cardPoolPick.pool.accent"
+            @choose="$emit('choose', $event)"
+          />
+          <PutBackInAnyOrder
+            v-else-if="putBackActive"
+            :game="game"
+            :playerId="playerId"
+          />
+          <div v-else-if="focusedCardGroups.length > 0 && choices.length > 0" class="modal">
             <div class="modal-contents searched-cards focused-cards">
               <div v-for="group in focusedCardGroups" :key="group.key" class="group">
                 <h2>{{ group.label }}</h2>
@@ -887,7 +1070,7 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
               </div>
             </div>
           </div>
-          <div v-if="searchedCards.length > 0 && choices.length > 0" class="modal">
+          <div v-if="searchedCards.length > 0 && choices.length > 0 && !cardPoolActive && !putBackActive" class="modal">
             <div class="modal-contents searched-cards">
               <div v-for="group in searchedCards" :key="group.key" class="group">
                 <h2>{{ group.label }}</h2>
@@ -919,26 +1102,28 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
                 <legend v-html="paymentAmountsLabel"></legend>
                 <div class="amount-choice-list">
                   <template v-for="amountChoice in paymentAmountsChoices" :key="amountChoice.choiceId">
-                    <div v-if="amountChoice.maxBound !== 0" class="amount-choice">
-                      <label :for="`payment-choice-${amountChoice.choiceId}`">{{ amountChoice.title }}</label>
-                      <span class="amount-input-wrapper">
+                    <div
+                      v-if="amountChoice.maxBound !== 0"
+                      class="amount-choice"
+                      :class="traumaKind(amountChoice.title) ? `amount-choice--${traumaKind(amountChoice.title)}` : null"
+                    >
+                      <label :for="`payment-choice-${amountChoice.choiceId}`">
                         <span
                           v-if="traumaIcon(amountChoice.title)"
-                          class="amount-input-icon"
-                          :class="`amount-input-icon--${traumaKind(amountChoice.title)}`"
+                          class="amount-choice-icon"
                           :style="traumaIconStyle(amountChoice.title)"
                         ></span>
-                        <input
-                          :id="`payment-choice-${amountChoice.choiceId}`"
-                          class="amount-input"
-                          :class="{ 'with-icon': traumaIcon(amountChoice.title) }"
-                          type="number"
-                          :min="amountChoice.minBound"
-                          :max="amountChoice.maxBound"
-                          v-model.number="amountSelections[amountChoice.choiceId]"
-                          onclick="this.select()"
-                        />
-                      </span>
+                        <span>{{ localizeAmountTitle(amountChoice.title) }}</span>
+                      </label>
+                      <input
+                        :id="`payment-choice-${amountChoice.choiceId}`"
+                        class="amount-input"
+                        type="number"
+                        :min="amountChoice.minBound"
+                        :max="amountChoice.maxBound"
+                        v-model.number="amountSelections[amountChoice.choiceId]"
+                        onclick="this.select()"
+                      />
                     </div>
                   </template>
                 </div>
@@ -971,27 +1156,29 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
                 <legend v-html="amountsLabel"></legend>
                 <div class="amount-choice-list">
                   <template v-for="paymentChoice in chooseAmountsChoices" :key="paymentChoice.choiceId">
-                    <div v-if="paymentChoice.maxBound !== 0" class="amount-choice">
-                      <label :for="`choice-${paymentChoice.choiceId}`" v-html="paymentChoiceLabel(paymentChoice.label)"></label>
-                      <span class="amount-input-wrapper">
+                    <div
+                      v-if="paymentChoice.maxBound !== 0"
+                      class="amount-choice"
+                      :class="traumaKind(paymentChoice.label) ? `amount-choice--${traumaKind(paymentChoice.label)}` : null"
+                    >
+                      <label :for="`choice-${paymentChoice.choiceId}`">
                         <span
                           v-if="traumaIcon(paymentChoice.label)"
-                          class="amount-input-icon"
-                          :class="`amount-input-icon--${traumaKind(paymentChoice.label)}`"
+                          class="amount-choice-icon"
                           :style="traumaIconStyle(paymentChoice.label)"
                         ></span>
-                        <input
-                          :id="`choice-${paymentChoice.choiceId}`"
-                          class="amount-input"
-                          :class="{ 'with-icon': traumaIcon(paymentChoice.label) }"
-                          type="number"
-                          :min="paymentChoice.minBound"
-                          :max="paymentChoice.maxBound"
-                          v-model.number="amountSelections[paymentChoice.choiceId]"
-                          :name="`choice-${paymentChoice.choiceId}`"
-                          onclick="this.select()"
-                        />
-                      </span>
+                        <span v-html="paymentChoiceLabel(paymentChoice.label)"></span>
+                      </label>
+                      <input
+                        :id="`choice-${paymentChoice.choiceId}`"
+                        class="amount-input"
+                        type="number"
+                        :min="paymentChoice.minBound"
+                        :max="paymentChoice.maxBound"
+                        v-model.number="amountSelections[paymentChoice.choiceId]"
+                        :name="`choice-${paymentChoice.choiceId}`"
+                        onclick="this.select()"
+                      />
                     </div>
                   </template>
                 </div>
@@ -1010,19 +1197,19 @@ const filteredCards = computed<{ choice: CardLabel; index: number }[]>(() => {
             </template>
           </div>
 
-          <div v-if="questionImage && questionChoices.length > 0" class="choices-wrapper">
+          <div v-if="hasQuestionImage && questionChoices.length > 0" class="choices-wrapper">
             <QuestionChoices :choices="questionChoices" :game="game" :playerId="playerId" @choose="choose" />
           </div>
         </div>
       </div>
-      <QuestionChoices v-if="!questionImage" :choices="questionChoices" :game="game" :playerId="playerId" @choose="choose" />
+      <QuestionChoices v-if="!hasQuestionImage" :choices="questionChoices" :game="game" :playerId="playerId" @choose="choose" />
     </div>
     <template v-else-if="question && question.tag === 'QuestionLabel' && question.question.tag !== 'DropDown'">
-      <div v-if="questionImage" class="question-image">
-        <img :src="questionImage" class="card" />
+      <div v-if="hasQuestionImage" class="question-image" :style="{ '--question-card-count': questionCards.length }">
+        <CardImage v-for="c in questionCards" :key="c.cardCode" :card="c" class="card" />
       </div>
     </template>
-    <div v-if="doneLabel && doneIsFooter">
+    <div v-if="doneLabel && doneIsFooter" class="done-choice">
       <button class="done" @click="$emit('choose', doneLabel.index)" v-html="label(doneLabel.label)"></button>
     </div>
   </div>
@@ -1156,6 +1343,7 @@ section {
       content: "";
       filter: blur(0.25em);
       z-index: var(--z-index-1);
+      pointer-events: none;
     }
     h1 {
       color: #19214F;
@@ -1551,7 +1739,23 @@ h2 {
   max-width: 100%;
 }
 
+/* Two side by side leaves the label about 45px once the number field has taken
+   its 5.5rem, which clips "Physical" down to its first letter. Stack them. */
+@media (max-width: 700px) {
+  .amount-choice {
+    flex-basis: 100%;
+    max-width: 100%;
+  }
+
+  .amount-input {
+    padding: 0.75em 0.65em;
+  }
+}
+
 .amount-choice label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: #f6edf8;
   font-size: 1.05em;
   font-weight: 700;
@@ -1559,34 +1763,46 @@ h2 {
   text-align: left;
 }
 
-.amount-input-wrapper {
-  position: relative;
-  display: block;
-  min-width: 0;
+/* Physical and mental trauma are the same shape of question but not the same
+   decision, so each field carries its own colour rather than an icon tucked
+   inside a shared input. */
+.amount-choice--health {
+  background: rgba(174, 66, 54, 0.18);
+  border-color: rgba(232, 139, 128, 0.38);
 }
 
-.amount-input-icon {
-  position: absolute;
-  top: 50%;
-  left: 0.55em;
-  width: 1.1em;
-  height: 1.1em;
-  transform: translateY(-50%);
-  pointer-events: none;
+.amount-choice--horror {
+  background: rgba(44, 127, 192, 0.18);
+  border-color: rgba(124, 192, 240, 0.38);
+}
+
+.amount-choice--health label {
+  color: #f3c3bd;
+}
+
+.amount-choice--horror label {
+  color: #bcdff7;
+}
+
+.amount-choice--health .amount-input {
+  background: #f4ece9;
+}
+
+.amount-choice--horror .amount-input {
+  background: #e9eef4;
+}
+
+.amount-choice-icon {
+  flex-shrink: 0;
+  width: 1.15em;
+  height: 1.15em;
+  background-color: currentColor;
   mask-repeat: no-repeat;
   mask-position: center;
   mask-size: contain;
   -webkit-mask-repeat: no-repeat;
   -webkit-mask-position: center;
   -webkit-mask-size: contain;
-}
-
-.amount-input-icon--health {
-  background-color: #d44;
-}
-
-.amount-input-icon--horror {
-  background-color: #1f6fbf;
 }
 
 .amount-input {
@@ -1601,10 +1817,6 @@ h2 {
   font-weight: 800;
   text-align: center;
   box-sizing: border-box;
-}
-
-.amount-input.with-icon {
-  padding-left: 2em;
 }
 
 .amount-input::-webkit-inner-spin-button,
@@ -1726,6 +1938,13 @@ h2 {
   border-color: rgba(214, 205, 174, 0.7);
 }
 
+/* Keep focus rings inside clipped panels without changing button spacing. */
+.done:focus-visible,
+:deep(.question-choices button:focus-visible),
+:deep(.question-choices a.button:focus-visible) {
+  outline-offset: -4px;
+}
+
 .done {
   width: 100%;
   border: 0;
@@ -1746,6 +1965,8 @@ h2 {
 
 .tokens {
   display: flex;
+  align-items: center;
+  justify-content: center;
   flex-direction: row;
   flex-wrap: wrap;
   padding: 10px;
@@ -1934,6 +2155,7 @@ h2 {
       content: "";
       filter: blur(0.25em);
       z-index: var(--z-index-1);
+      pointer-events: none;
     }
     h1 {
       color: #19214F;
@@ -1969,6 +2191,7 @@ h2 {
 .question-image {
   display: flex;
   justify-content: center;
+  gap: 10px;
 }
 
 .card {
@@ -2005,8 +2228,9 @@ h2 {
   }
   > .question-image {
     justify-content: flex-start;
+    width: calc(var(--card-width) * 4);
     img  {
-      width: calc(var(--card-width) * 4);
+      width: 100%;
       flex-basis: unset;
       flex-shrink: unset;
       height: auto;
@@ -2081,8 +2305,13 @@ h2 {
   gap: 10px;
 }
 
-.question-wrapper:has(.haunted) {
+.question-wrapper:has(.haunted, .token-reveal) {
   gap: 0;
+
+  :deep(button:active:not(:disabled)),
+  :deep(a.button:active) {
+    transform: none !important;
+  }
 
   :deep(.question-choices) {
     gap: 0;
@@ -2094,6 +2323,9 @@ h2 {
     padding: 0;
   }
 
+}
+
+.question-wrapper:has(.haunted) {
   .done,
   :deep(.question-choices button),
   :deep(.question-choices a.button) {
@@ -2119,7 +2351,7 @@ h2 {
 }
 
 .question-wrapper:has(> .question-image) .question-image{
-  width: var(--card-width);
+  width: calc(var(--card-width) * var(--question-card-count, 1));
   align-self: center;
   justify-self: center;
   img {
@@ -2129,6 +2361,20 @@ h2 {
   }
 }
 
+/* CardImage sizes itself for a grid of cards; here they are the cards the prompt
+   is about, so let them share the wrapper the plain <img> used to fill. */
+.question-image :deep(.card-container) {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: none;
+  margin: 0;
+}
+
+.question-image :deep(.card-container img) {
+  width: 100%;
+  height: auto;
+}
+
 .filter {
   padding-bottom: 10px;
   width: 100%;
@@ -2136,4 +2382,5 @@ h2 {
     width: 100%;
   }
 }
+
 </style>

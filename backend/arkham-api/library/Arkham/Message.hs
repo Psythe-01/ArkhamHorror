@@ -28,6 +28,7 @@ import Arkham.Question as X
 import Arkham.SimultaneousAsk as X
 import Arkham.SkillTest.Option as X
 import Arkham.Strategy as X
+import Arkham.Taboo.Types (TabooList)
 import Arkham.Text as X
 
 import Arkham.Ability.Types
@@ -48,6 +49,7 @@ import Arkham.Campaigns.TheForgottenAge.Supply
 import Arkham.Campaigns.TheScarletKeys.Concealed.Types
 import Arkham.Campaigns.TheScarletKeys.Key.Id
 import Arkham.Card
+import Arkham.Card.CardOption
 import Arkham.Card.Settings
 import Arkham.ChaosBag.RevealStrategy
 import Arkham.ChaosBagStepState
@@ -56,8 +58,11 @@ import Arkham.Choose
 import Arkham.ClassSymbol
 import Arkham.Classes.HasQueue (QueueWrapper (..))
 import Arkham.Cost
+import Arkham.Custom.Overlay (DeckOverlay)
 import Arkham.Customization
 import Arkham.DamageEffect
+import Arkham.Debug.CardDestination
+import Arkham.Debug.SkillTest
 import Arkham.Deck
 import Arkham.DeckBuilding.Adjustment
 import Arkham.Decklist.Type
@@ -78,6 +83,7 @@ import Arkham.Exception
 import Arkham.Exhaust
 import Arkham.Field
 import Arkham.Fight.Types
+import Arkham.Game.Outcome (Verdict)
 import Arkham.Game.Settings (AsIfRuling)
 import Arkham.Game.State
 import Arkham.Helpers
@@ -90,6 +96,7 @@ import Arkham.Key
 import Arkham.Layout
 import Arkham.Location.FloodLevel
 import Arkham.Location.Grid
+import Arkham.Location.Group (GroupMembership)
 import {-# SOURCE #-} Arkham.Location.Types
 import Arkham.Matcher hiding (
   AssetDefeated,
@@ -110,9 +117,9 @@ import Arkham.Resolution
 import Arkham.Scenario.Deck
 import Arkham.Scenario.Options
 import Arkham.ScenarioLogKey
-import Arkham.Scenarios.BeforeTheBlackThrone.Cosmos.Types
+import Arkham.Scenarios.TheCircleUndone.BeforeTheBlackThrone.Cosmos.Types
 import Arkham.Search
-import {-# SOURCE #-} Arkham.SkillTest.Base
+import Arkham.SkillTest.Base
 import Arkham.SkillTest.Type
 import Arkham.SkillTestResult qualified as SkillTest
 import Arkham.SkillType
@@ -122,6 +129,7 @@ import Arkham.Spawn
 import Arkham.Target
 import Arkham.Tarot
 import Arkham.Token qualified as Token
+import Arkham.TokenBag (CustomChaosBag)
 import Arkham.Trait
 import Arkham.Window (Window, WindowType)
 import Arkham.Xp
@@ -133,6 +141,7 @@ import Data.Aeson.Types
 import Data.UUID (fromWords64, nil)
 import Data.UUID qualified as UUID
 import GHC.OverloadedLabels
+import GHC.Records
 
 messageType :: Message -> Maybe MessageType
 messageType (PerformEnemyAttack _) = Just AttackMessage
@@ -182,6 +191,33 @@ instance QueueWrapper Message where
   stripQueueWrappers (Priority msg) = stripQueueWrappers msg
   stripQueueWrappers (Retain msg) = stripQueueWrappers msg
   stripQueueWrappers msg = msg
+
+  queueGroup (Simultaneously msgs) = Just (msgs, Simultaneously)
+  queueGroup (Run msgs) = Just (msgs, Run)
+  queueGroup _ = Nothing
+
+{- | Rewrite a queued message through every transport it can be travelling in,
+including the ones no 'QueueWrapper' primitive sees.
+
+A @When@ window's responder always runs with the effect the window stands in front of
+already wrapped in 'MoveWithSkillTest': @handleDoUseAbility@ wraps it in place, and
+@releaseInitiationEffects@ hands a materialised initiation's held effects back wrapped.
+That wrapper is deliberately not stripped and is not a 'queueGroup', so a cancel or
+reduction written as a flat scan silently no-ops (Sylvester Blake's "cancel that damage"
+let a fight's 2 damage through). Every in-flight rewrite of a pending effect goes
+through here.
+-}
+rewriteQueuedM :: Applicative f => (Message -> f [Message]) -> Message -> f [Message]
+rewriteQueuedM f = go
+ where
+  go = \case
+    Priority inner -> map Priority <$> go inner
+    Retain inner -> map Retain <$> go inner
+    MoveWithSkillTest inner -> map MoveWithSkillTest <$> go inner
+    MovedWithSkillTest sid inner -> map (MovedWithSkillTest sid) <$> go inner
+    Simultaneously inner -> (\xs -> [Simultaneously (concat xs)]) <$> traverse go inner
+    Run inner -> (\xs -> [Run (concat xs)]) <$> traverse go inner
+    other -> f other
 
 resolve :: Message -> [Message]
 resolve msg = [When msg, msg, After msg]
@@ -449,6 +485,34 @@ data ShuffleIn = ShuffleIn | DoNotShuffleIn
   deriving stock (Show, Ord, Eq, Generic, Data)
   deriving anyclass (ToJSON, FromJSON)
 
+data AddChaosTokenDetails = AddChaosTokenDetails
+  { addChaosTokenFace :: ChaosTokenFace
+  , addChaosTokenToCampaign :: Bool
+  {- ^ Tokens added to the campaign stay in 'campaignChaosBag' for the rest of
+  the campaign; the rest are gone when the scenario ends.
+  -}
+  }
+  deriving stock (Show, Ord, Eq, Generic, Data)
+  deriving anyclass (ToJSON, FromJSON)
+
+instance HasField "face" AddChaosTokenDetails ChaosTokenFace where
+  getField = addChaosTokenFace
+
+instance HasField "toCampaign" AddChaosTokenDetails Bool where
+  getField = addChaosTokenToCampaign
+
+{- | Add a token to the chaos bag for the remainder of the campaign. Matches an
+add of either lifetime, so anything that cares must match 'AddChaosTokenWith'.
+-}
+pattern AddChaosToken :: ChaosTokenFace -> Message
+pattern AddChaosToken face <- AddChaosTokenWith (AddChaosTokenDetails face _)
+  where
+    AddChaosToken face = AddChaosTokenWith (AddChaosTokenDetails face True)
+
+-- | Add a token for this game only, leaving the campaign's bag alone.
+pattern AddChaosTokenForGame :: ChaosTokenFace -> Message
+pattern AddChaosTokenForGame face = AddChaosTokenWith (AddChaosTokenDetails face False)
+
 data InitDeckAttrs = InitDeckAttrs
   { initDeckInvestigator :: InvestigatorId
   , initDeckUrl :: Maybe Text
@@ -488,7 +552,21 @@ data TokenLoss = AllLost | AllLostBut Int | Lose Int
 
 data Message
   = UseAbility InvestigatorId Ability [Window]
+  | {- | The rest of a materialised forced-initiation queue: one entry per initiation,
+    with the windows that initiation covers and the pending effect messages it holds
+    back (a When window's Damaged/CheckDefeated wait for their own initiation to
+    resolve). Carried as data and rebuilt into an ask one round at a time: nesting
+    pre-built follow-up asks instead encodes every permutation of the set, #5743.
+    -}
+    ResolveWindowInitiations InvestigatorId [Window] [(Ability, [Window], [Message])]
   | ResolvedAbility Ability -- INTERNAL, See Arbiter of Fates
+  | {- | A window matched an ability the investigator is forbidden to trigger
+    ('CannotTriggerAbilityMatching'), carrying the source of the modifier that
+    forbids it. NARRATION ONLY -- no handler, no game effect. Without it the
+    suppression is invisible: a player holding Infernal Machinery took the last
+    clue out of a Glyph location and nothing happened, with nothing said (#5821).
+    -}
+    AbilityPrevented InvestigatorId Ability Source
   | SkillTestMessage SkillTestMessage
   | ChaosBagMessage ChaosBagMessage
   | SearchMessage SearchMessage
@@ -496,6 +574,14 @@ data Message
   | ClearAbilityUse AbilityRef
   | UpdateGlobalSetting InvestigatorId SetGlobalSetting
   | UpdateCardSetting InvestigatorId CardCode SetCardSetting
+  | -- | Set one option a card declares in @cdOptions@ for this investigator
+    SetCardOption InvestigatorId CardCode Text OptionValue
+  | {- | Silence a card for this investigator: stop offering its non-forced
+    window triggers. Set from the hidden-cards stack.
+    -}
+    SetCardSilenced InvestigatorId CardCode Bool
+  | SetCustomRandomWeaknessPool Bool [Text]
+  | SetPlayerCustomRandomWeaknessPool PlayerId Bool [Text]
   | SetAsIfRuling AsIfRuling
   | SetUltimatumsAndBoonsEnabled Bool
   | -- | Ultimatum of The Scream: ban this ally for the rest of the campaign
@@ -504,17 +590,35 @@ data Message
     toasted by the API layer (the engine only announces it).
     -}
     EarnAchievement Achievement
+  | {- | Like 'EarnAchievement', but credited to a single investigator's player
+    rather than the whole table -- for achievements whose text is about one
+    investigator ("Seal 3 {blood} tokens on your investigator...").
+    -}
+    EarnAchievementBy InvestigatorId Achievement
   | {- | Checklist items completed toward a cross-playthrough achievement
     (see 'achievementChecklist'); the API layer merges them into the
     per-user progress row and awards the earn when the list is complete.
     -}
     AchievementProgress Achievement [Text]
+  | {- | Like 'AchievementProgress', but credited to a single investigator's
+    player -- for checklists whose items are about who was played.
+    -}
+    AchievementProgressBy InvestigatorId Achievement [Text]
   | SetLocationOffset LocationId Double Double
   | ResetLocationOffsets
   | SetAsIfAtIgnored InvestigatorId Bool
   | SetGameRunWindows Bool
   | SetGameState GameState
   | SetGlobal Target Aeson.Key Value
+  | {- | Add to a numeric global. The arithmetic happens when the message is
+    processed, not when it is pushed, so the bump survives a 'Simultaneously'
+    block (each branch runs with a cleared queue, but shares game state).
+    -}
+    IncrementGlobal Target Aeson.Key Int
+  | {- | Insert into a list global, most-recent first, nubbing. Same
+    processing-time rationale as 'IncrementGlobal'.
+    -}
+    InsertGlobal Target Aeson.Key Value
   | MoveWithSkillTest Message
   | MovedWithSkillTest SkillTestId Message
   | ClearInvestigators
@@ -523,6 +627,8 @@ data Message
   | IncreaseFloodLevel LocationId
   | DecreaseFloodLevel LocationId
   | SetFloodLevel LocationId FloodLevel
+  | -- | The write at the end of the flood pipeline; see 'Arkham.Location.Runner'.
+    ApplyFloodLevel LocationId FloodLevel
   | -- Skill Test Specific
     AddSubscriber Target
   | StoryMessage StoryMessage
@@ -551,7 +657,9 @@ data Message
   | AdvanceAgendaIfThresholdSatisfied
   | AdvanceAgendaDeck Int Source
   | AdvanceCurrentAgenda
-  | ReplaceLocation LocationId Card ReplaceStrategy
+  | -- The trailing investigator is the one responsible for the replacement, as
+    -- on 'PlaceLocation'; 'Nothing' is a group placement.
+    ReplaceLocation LocationId Card ReplaceStrategy (Maybe InvestigatorId)
   | ReplaceEnemy EnemyId Card ReplaceStrategy
   | ReplaceAgenda AgendaId Card
   | RevertAgenda AgendaId
@@ -602,7 +710,7 @@ data Message
   | -- Victory
     AddToVictory (Maybe InvestigatorId) Target
   | -- Tokens
-    AddChaosToken ChaosTokenFace
+    AddChaosTokenWith AddChaosTokenDetails
   | -- Asset Uses
     AddUses Source AssetId UseType Int
   | -- Asks
@@ -662,6 +770,21 @@ data Message
   | BeginRound
   | BeginTrade InvestigatorId Source Target [InvestigatorId]
   | BeginTurn InvestigatorId
+  | {- | Something a player typed into the log's chat box.
+
+    Carried as a message rather than written straight to the log so it travels
+    the normal action path: it is persisted with a step, broadcast to the room,
+    and undoable like anything else. It also gives the rules a seam -- Carcosa's
+    HASTUR recorder reads it (@Arkham.UltimatumsAndBoons@) -- which a log write
+    outside the engine could never have.
+
+    The middle field is who said it, by account name. Filled in by the API from
+    the authenticated user (@putApiV1ArkhamGameRawR@), never by the client, so
+    nobody can sign a line with somebody else's name; the engine has no concept
+    of a user account, which is why it arrives this way rather than being looked
+    up. 'Nothing' falls back to the investigator.
+    -}
+    ChatMessage InvestigatorId (Maybe Text) Text
   | Blanked Message
   | HandleOption CampaignOption
   | RemoveOption CampaignOption
@@ -672,9 +795,11 @@ data Message
   | CancelDamage InvestigatorId Int
   | CancelAssetDamage AssetId Source Int
   | CheckAttackOfOpportunity InvestigatorId Bool (Maybe EnemyMatcher)
-  | AssignDamage Target
+  | -- The source rides along only so the log can say what hurt you; nothing in
+    -- the engine branches on it.
+    AssignDamage Target Source
   | CancelAssignedDamage Target Int Int
-  | AssignedDamage Target Int Int
+  | AssignedDamage Target Source Int Int
   | AssignedHealing Target
   | CheckHandSize InvestigatorId
   | CheckWindows [Window]
@@ -687,6 +812,8 @@ data Message
   | EngageMessage EngageMessage
   | SpawnMessage SpawnMessage
   | HuntMessage HuntMessage
+  | -- | Enemy phase 3.2b: each predator enemy damages weaker prey at its location
+    PredatorsAttack
   | ClueMessage ClueMessage
   | DoomMessage DoomMessage
   | TokenMessage TokenMessage
@@ -696,6 +823,18 @@ data Message
   | PreScenarioSetup
   | StandaloneSetup
   | ChoosePlayer InvestigatorId ChoosePlayerChoice
+  | {- | Offer the next investigator's turn in the investigation phase. The one
+    place that decision is made: the phase pushes it for the first turn and the
+    queue-drain fallback in "Arkham.Game" pushes it for every turn after, so a
+    modifier that reorders turns ('Arkham.Modifier.ResumesSuspendedTurn') has a
+    single place to be honored.
+
+    Deferred rather than a pre-built @ChooseOne@ because the phase builds its
+    steps before the "when the investigation phase begins" window runs, and a
+    card in that window (/Ritual Circle: A Harnessed Future/) is what decides
+    who may take the first turn.
+    -}
+    ChooseTurnPlayer
   | SetPlayerOrder
   | ChoosePlayerOrder InvestigatorId [InvestigatorId] [InvestigatorId]
   | ChooseRandomLocation Target [LocationId]
@@ -711,6 +850,7 @@ data Message
     PayForAbility Ability [Window]
   | CreatedCost ActiveCostId
   | CancelCost ActiveCostId
+  | CancelCostPayment ActiveCostId
   | SetCost ActiveCostId Cost
   | SetActiveCostChosenAction ActiveCostId Action
   | PaySealCost InvestigatorId CardId Cost
@@ -823,6 +963,11 @@ data Message
   | SetXP InvestigatorId Int
   | SpendXP InvestigatorId Int
   | GameOver
+  | {- | The game ends and the ending says what it was. Use this wherever the
+    printed ending states a verdict; bare 'GameOver' leaves the outcome to be
+    inferred (see "Arkham.Game.Outcome").
+    -}
+    GameOverWith Verdict
   | HandlePointOfFailure InvestigatorId Target Int -- Really do x n times, does not have to be failure
   | ApplyHealing Source
   | ReportXp XpBreakdown
@@ -839,12 +984,38 @@ data Message
   | InDiscard InvestigatorId Message -- Nothing uses this yet
   | InSearch Message
   | InHand InvestigatorId Message
+  | -- | Dispatched to the committed-card entities of that investigator; see 'CommittedEffect'.
+    Committed InvestigatorId Message
   | InitDeck InitDeckAttrs -- used to initialize the deck for the campaign
   | LoadSideDeck InvestigatorId [PlayerCard] -- used to initialize the side deck for the campaign
   | LoadDecklist PlayerId ArkhamDBDecklist
+  | -- Between-scenarios roster changes. LeaveCampaign is the ask's message: the
+    -- campaign decides whether this investigator has anything worth keeping and
+    -- resolves it as one of the two below.
+    LeaveCampaign InvestigatorId
+  | -- Set the investigator aside whole (see gameRetiredInvestigators) so
+    -- UnretireInvestigator can restore their xp and trauma.
+    RetireInvestigator InvestigatorId
+  | -- Drop an investigator who never played, campaign decks and all, so nothing
+    -- remembers them and their investigator is free to be chosen again.
+    RemoveInvestigatorFromCampaign InvestigatorId
+  | UnretireInvestigator InvestigatorId
+  | JoinCampaign PlayerId
   | ReplaceInvestigator InvestigatorId ArkhamDBDecklist
   | UpgradeDeck InvestigatorId (Maybe Text) (Deck PlayerCard) -- used to upgrade deck during campaign
   | UpgradeDecklist InvestigatorId ArkhamDBDecklist
+  | {- | Lay custom cards over an investigator's campaign deck between scenarios.
+    Not an upgrade: nothing is purchased, so no trauma is charged and no xp
+    is initialised for what it adds.
+    -}
+    ApplyDeckOverlay InvestigatorId DeckOverlay
+  | {- | Change which List of Taboos an investigator's deck is played under,
+    from the campaign roster between scenarios. Re-stamps the saved deck, so
+    a mutated card reads the way the chosen list says it does. The next deck
+    upgrade reads @taboo_id@ off the submitted decklist again and overwrites
+    this, which is why nothing here touches the stored deck.
+    -}
+    SetTaboo InvestigatorId (Maybe TabooList)
   | FinishedUpgradingDecks
   | Flip InvestigatorId Source Target
   | Flipped Source Card
@@ -868,11 +1039,30 @@ data Message
   | -- Maybe Target is handler for success
     Investigate Investigate
   | UpdateEventMeta EventId Value
+  | UpdateEventTarget EventId (Maybe Target)
+  | {- | A target the player picked while an event was resolving. Recorded as
+    that event's target (first choice wins) so "targets an X" matchers work.
+    -}
+    ChoseTarget Target
   | LoadDeck InvestigatorId (Deck PlayerCard) -- used to reset the deck of the investigator
   | LookAtRevealed InvestigatorId Source Target
   | LookAtTopOfDeck InvestigatorId Target Int
   | LoseActions InvestigatorId Source Int
   | LoseResources InvestigatorId Source Int
+  | {- | Like 'LoseActions', but only unrestricted actions can be taken away:
+    the investigator's remaining actions and any additional action without a
+    limitation on its use (see 'isUnrestrictedAdditionalAction') -- what Ages
+    Unwound calls a "standard action", which is not the core rules' sense of
+    the word.
+
+    This is NOT what "lose N actions" means. Losing follows the core rule --
+    remaining actions go first, and an investigator left with only additional
+    actions loses those, whatever their limitation (FAQ 1.10) -- which is plain
+    'LoseActions'. Use this only for /spending/ actions on an ability a
+    restricted additional action could not be used on, where Ages Unwound's
+    "spend X actions" wording lands.
+    -}
+    LoseUnrestrictedActions InvestigatorId Source Int
   | LoseTokens InvestigatorId Source Token TokenLoss
   | SpendActions InvestigatorId Source [Action] Int
   | -- | Handles complex movement for a target, triggers Moves windows, and uses MoveFrom, MoveTo messages
@@ -906,11 +1096,17 @@ data Message
   | PayCardCost InvestigatorId Card [Window]
   | PaidForCardCost InvestigatorId Card Payment
   | PayForCardAbility InvestigatorId Source [Window] Int Payment
-  | PlaceDoomOnAgenda Int CanAdvance
+  | PlaceDoomOnAgenda Source Int CanAdvance
   | PlaceEnemyOutOfPlay OutOfPlayZone EnemyId
   | PlaceEnemy EnemyId Placement
-  | PlaceLocation LocationId Card
-  | PlaceLocationWith LocationId Card (Update Location)
+  | {- | Place a location into play. The trailing investigator is the one
+    responsible for the placement, when exactly one is: an 'Explore' is an
+    action a single investigator performs, so only that investigator put the
+    location into play. 'Nothing' means a group placement -- see
+    'PlacedLocation'.
+    -}
+    PlaceLocation LocationId Card (Maybe InvestigatorId)
+  | PlaceLocationWith LocationId Card (Update Location) (Maybe InvestigatorId)
   | PlaceLocationMatching CardMatcher
   | PlaceEnemyLocation LocationId Card
   | FlipToEnemyLocation LocationId Card
@@ -918,11 +1114,27 @@ data Message
   | RemoveEnemyLocation LocationId
   | PlaceUnderneath Target [Card]
   | PlacedUnderneath Target Card
+  | RemoveFromUnderneath Target [Card]
   | PlaceNextTo Target [Card]
-  | PlacedLocation Name CardCode LocationId
+  | {- | A location has entered play. The trailing investigator is whoever put
+    it there, when exactly one did (an 'Explore'); 'Nothing' means nobody in
+    particular did, i.e. an act, agenda or other scenario card placed it, and
+    "because acts and agendas are advanced by the players, as a group, each
+    investigator is considered to have put the location(s) into play" (FAQ v2.5
+    Q&A 088). 'Arkham.Location.Runner' turns the two cases into
+    'Arkham.Window.PutLocationIntoPlay' and
+    'Arkham.Window.PutLocationIntoPlayByGroup' respectively.
+    -}
+    PlacedLocation Name CardCode LocationId (Maybe InvestigatorId)
   | PlacedLocationDirection LocationId Direction LocationId
   | LocationMoved LocationId
   | PlayCard InvestigatorId Card (Maybe Target) Payment [Window] Bool
+  | {- | A card play has begun and its costs are about to be paid. Nothing else
+    reports that moment with the card in hand, and an effect waiting for "the
+    next card you play" needs it to bind itself to that card.
+    -}
+    NextCardPlayed InvestigatorId Card
+  | RescuedCard InvestigatorId Card
   | CardEnteredPlay InvestigatorId Card
   | CardIsEnteringPlay InvestigatorId Card
   | ResolvedCard InvestigatorId Card
@@ -937,6 +1149,11 @@ data Message
   | PutCardOnBottomOfDeck InvestigatorId DeckSignifier Card
   | PutOnBottomOfDeck InvestigatorId DeckSignifier Target
   | Record CampaignLogKey
+  | {- | Forget a key entirely: recorded, crossed out, counted and as a set.
+    No card does this yet; the game crosses entries out instead.
+    -}
+    ForgetRecord CampaignLogKey
+  | ForgetRecordForInvestigator InvestigatorId CampaignLogKey
   | RecordForInvestigator InvestigatorId CampaignLogKey
   | {- | Adjust a per-investigator tally in that investigator's own campaign log
     (e.g. Dark Matter "Memories"). Negative values cross off tallies; the
@@ -949,6 +1166,8 @@ data Message
   | RecordSetInsert CampaignLogKey [SomeRecorded]
   | RecordSetReplace CampaignLogKey SomeRecorded SomeRecorded
   | CrossOutRecordSetEntries CampaignLogKey [SomeRecorded]
+  | -- | Debug-only: drop entries from a recorded set. No card un-records one.
+    RemoveRecordSetEntries CampaignLogKey [SomeRecorded]
   | RefillSlots InvestigatorId [AssetId]
   | Remember ScenarioLogKey
   | Forget ScenarioLogKey
@@ -1003,6 +1222,18 @@ data Message
   | RevelationSkipped InvestigatorId Source
   | RevelationChoice InvestigatorId Source Int
   | ResolveRevelation InvestigatorId Card
+  | {- | The drawn player cards whose revelations are parked behind
+    'EndSkillTestWindow' (FAQ 2.25). One of these sits in the queue per skill test
+    and carries its own payload: a later deferral in the same test rewrites it in
+    place rather than queueing a second one, so the collector never has to read the
+    queue back.
+
+    Weakness and encounter cards resolve first (FAQ 2.25), then the drawing
+    investigator orders the /Dilemmas/, each re-checking its own card limits as it
+    resolves so that "Max 2 Dilemma per round" counts the uses the earlier ones
+    recorded.
+    -}
+    ResolveDeferredRevelations [(InvestigatorId, Card)]
   | Run [Message]
   | RemoveFromBearersDeckOrDiscard PlayerCard
   | SetActions InvestigatorId Source Int
@@ -1010,6 +1241,8 @@ data Message
   | SetLayout [GridTemplateRow]
   | SetDecksLayout [GridTemplateRow]
   | SetLocationLabel LocationId Text
+  | -- | Put a location in a group's box, at a fixed index inside it.
+    SetLocationGroup LocationId GroupMembership
   | SetActiveInvestigator InvestigatorId
   | SetActivePlayer PlayerId
   | Setup
@@ -1022,6 +1255,14 @@ data Message
   | ShuffleAllInEncounterDiscardBackIn CardCode
   | ShuffleBackIntoEncounterDeck Source Target
   | ShuffleCardsIntoDeck DeckSignifier [Card]
+  | {- | A shuffle the rules refuse. FAQ 1.13 bars a single card from an empty
+    player or encounter deck, and 'CannotShuffleDeck' bars the act outright. The
+    lifted helpers drop such a shuffle silently, so without this the card sits
+    where it already was with nothing said: Pushed to the Limit told a player to
+    shuffle Lupara into an empty deck, correctly left it in the discard, and the
+    log was silent either way (#6046). NARRATION ONLY -- no handler, no effect.
+    -}
+    CannotShuffleIntoDeck DeckSignifier [Card]
   | ShuffleDiscardBackIn InvestigatorId
   | ShuffleEncounterDiscardBackIn
   | ShuffleEncounterDiscardBackInByKey ScenarioEncounterDeckKey
@@ -1076,8 +1317,34 @@ data Message
   | Would BatchId [Message]
   | CancelBatch BatchId
   | IgnoreBatch BatchId
+  | {- | Narration only: a card charged an additional cost, and this says which
+    card and how much.
+
+    Pushed where the surcharge is computed, because the condition that produced
+    it does not survive the action being recorded -- Frozen in Fear's
+    @FirstOneOfPerformed@ is false the moment the move it charged for goes into
+    @InvestigatorActionsPerformed@, so nothing downstream can work out who
+    charged what. Nothing in the engine reads this; it exists so the log can
+    say "+1 action from Frozen in Fear" instead of leaving the player to
+    wonder where their action went.
+    -}
+    AdditionalCostPaid InvestigatorId Source Cost
+  | {- | Log only: open a block, so everything narrated until it closes is filed
+    under it rather than scattered beside it.
+
+    For an action that resolves in several steps and asks in between -- Against
+    the Wendigo's Navigate -- where neither the narrator nor a skill test can
+    hold the context. See 'Arkham.Game.Base.gameLogBlockStack'. Nothing in the
+    engine reads either of these.
+    -}
+    OpenLogBlock Text
+  | CloseLogBlock Text
   | WhenWillEnterLocation InvestigatorId LocationId
-  | EnterLocation InvestigatorId LocationId
+  | {- | Carries the 'Movement' that caused it, when there was one, so the log
+    can tell a move the investigator chose from one a card forced on them.
+    'Nothing' for the synthesised entries: vehicles and @PlaceInvestigator@.
+    -}
+    EnterLocation InvestigatorId LocationId (Maybe Movement)
   | Will Message
   | -- must be called on instance directly
     SetOriginalCardCode CardCode
@@ -1096,6 +1363,8 @@ data Message
   | BecomeHomunculus InvestigatorId
   | BecomeShatteredSelf InvestigatorId
   | SetScenarioMeta Value
+  | SetCustomChaosBag Text CustomChaosBag
+  | RemoveCustomChaosBag Text
   | ScenarioSpecific Text Value
   | CampaignSpecific Text Value
   | SetCampaignMeta Value
@@ -1170,29 +1439,102 @@ data Message
   | RemoveAllConcealed
   | SetLocationOutOfGame LocationId
   | ReturnLocationToGame LocationId
+  | {- | Dream a card into the investigator's dream zone, facedown, with @n@
+    dreams on it. The CREATION point, and one of the two pushers of
+    @Do (CheckDreamingCard ..)@ -- a dreaming value of 0 flips immediately.
+
+    A hard cap (3, plus 'AdditionalDreamingCard'): at the cap this does nothing,
+    which is narrated rather than silent.
+    -}
+    PlaceDreamingCard InvestigatorId Card Int
+  | {- | Flip an in-play asset facedown into its controller's dream zone with @n@
+    dreams on it. The asset LEAVES PLAY ('RemoveFromPlay'), so damage, uses and
+    attachments go with it and its slot frees.
+    -}
+    FlipAssetFacedown InvestigatorId AssetId Int
+  | -- | Remove the dream record and put the card into play / resolve it as if played from hand.
+    FlipDreamingCardFaceup InvestigatorId CardId
+  | {- | Idempotent: flips the named dreaming card faceup iff the record still
+    exists and holds 0 dreams. Pushed from the single dream-removal point and
+    from 'PlaceDreamingCard'; deliberately NOT from @BeginTurn@, since dreams
+    come off mid-turn too.
+    -}
+    CheckDreamingCard InvestigatorId CardId
+  | {- | "At the start of your turn, you remove 1 dream from each dreaming card you
+    control." Carries the investigator explicitly: @BeginTurn@ runs before
+    @activeInvestigatorIdL@ is set, so reading the active investigator here
+    sweeps the wrong seat.
+    -}
+    RemoveDreamsAtTurnStart InvestigatorId
+  | {- | Narration only: an effect asked for a card in hand with a given dreaming
+    value and the hand held none at that value. Nothing in the engine reads it.
+
+    Pushed where the refusal happens because nothing downstream can work it out:
+    the value is named by a cost that is already paid -- Dalkura spends 1-5
+    resources and only then reads the hand -- so the ability cannot gate on it,
+    and an empty choice is skipped without pushing anything at all (#6017).
+    -}
+    NoCardInHandWithDreaming InvestigatorId Int
   | -- Commit
     Do Message
   | DoBatch BatchId Message
   | -- UI
     ClearUI
   | Priority Message
-  | -- | Wraps the 'Ask' / 'AskMap' publishing a question whose seats must survive
-    -- another seat's answer. Every accepted answer pushes 'ClearUI', which wipes
-    -- the whole published question map, and 'Entity.Answer' only re-parks the
-    -- seats it knows are durable. A multi-seat ask that is neither rebuilt by the
-    -- queue nor barriered has to say so, or its other seats are silently dropped
-    -- along with their baked messages (#4787).
+  | {- | Wraps the 'Ask' / 'AskMap' publishing a question whose seats must survive
+    another seat's answer. Every accepted answer pushes 'ClearUI', which wipes
+    the whole published question map, and 'Entity.Answer' only re-parks the
+    seats it knows are durable. A multi-seat ask that is neither rebuilt by the
+    queue nor barriered has to say so, or its other seats are silently dropped
+    along with their baked messages (#4787).
+    -}
     Retain Message
   | Simultaneously [Message]
+  | {- | Run these custom-card steps later, for the card the target names.
+
+    The step language is otherwise read the moment a card's messages are pushed,
+    which is too early for anything that has to look at the board again: an "in
+    any order" prompt has to re-check what is still possible after each choice.
+    This carries the bindings and the steps through the queue, so they are read
+    when they run rather than when they were written. The two values are the
+    step environment and the steps, both as the author wrote them.
+    -}
+    RunCustomSteps Target Value Value
   | -- Debug
     ClearQueue
   | SetCardOwner CardId InvestigatorId
   | DebugAddToHand InvestigatorId CardId
+  | DebugAddToEncounterDeck DeckSignifier CardId
+  | -- Debug: move a card to another zone from wherever it currently sits. Always
+    -- obtains the card first, so it leaves the victory display, set-aside pile or
+    -- deck it came from rather than being duplicated into the destination.
+    DebugMoveCard CardId DebugCardDestination
+  | {- | Debug: seal a token from the chaos bag onto a card. Named by id rather
+    than by value so the sealed copy keeps the real token's face, and so a token
+    that is no longer in the bag is a no-op instead of a fabricated seal.
+    -}
+    DebugSealChaosToken ChaosTokenId Target
+  | -- Debug: start a real skill test with no card behind it.
+    DebugBeginSkillTest DebugSkillTestSpec
   | DebugCustomize InvestigatorId CardId
   | DebugIncreaseCustomization InvestigatorId CardCode Customization [CustomizationChoice]
   | SetScenarioDifficulty Difficulty
   | SetCampaignStep CampaignStep
   | CreateCard CardId CardCode
+  | -- Debug: register a runtime-authored card (see "Arkham.Card.CustomCard") on
+    -- the game, so its def resolves for every player and survives a reload.
+    DebugRegisterCustomCard CustomCard
+  | -- Open a fixed collection pool and snapshot its custom definitions once.
+    AskCollection InvestigatorId Source [CardCode]
+  | DebugRemoveCustomCard CardCode
+  | -- Debug: resolve an already-created card the way drawing it would --
+    -- spawn an enemy, reveal a treachery, put a location on the board, deal a
+    -- player card to a hand. Dispatches on the card's type.
+    DebugPlaceCard InvestigatorId CardId
+  | -- Debug: earn a card for the rest of the campaign -- into the deck now, and
+    -- into the campaign's story cards so it comes back in later scenarios.
+    -- Player cards only; nothing else survives deck loading.
+    DebugAddToCampaignDeck InvestigatorId CardId
   | -- Epic Multiplayer: mutate a shared counter on the owning event. These are
     -- captured (not dispatched to a game entity) by the run loop when the game
     -- belongs to an event; otherwise they are inert no-ops. See "Arkham.Epic".
@@ -1278,6 +1620,9 @@ pattern CollectSkillTestOptions = SkillTestMessage CollectSkillTestOptions_
 
 pattern NextSkillTest :: SkillTestId -> Message
 pattern NextSkillTest sid = SkillTestMessage (NextSkillTest_ sid)
+
+pattern RestoreSkillTestForWindow :: Maybe SkillTest -> Message
+pattern RestoreSkillTestForWindow mst = SkillTestMessage (RestoreSkillTestForWindow_ mst)
 
 pattern BeforeSkillTest :: SkillTestId -> Message
 pattern BeforeSkillTest sid = SkillTestMessage (BeforeSkillTest_ sid)
@@ -1372,6 +1717,9 @@ pattern RecalculateSkillTestResultsCanChangeAutomatic :: Bool -> Message
 pattern RecalculateSkillTestResultsCanChangeAutomatic b =
   SkillTestMessage (RecalculateSkillTestResultsCanChangeAutomatic_ b)
 
+pattern ResolveHauntedAbilities :: InvestigatorId -> LocationId -> Message
+pattern ResolveHauntedAbilities iid lid = SkillTestMessage (ResolveHauntedAbilities_ iid lid)
+
 pattern SkillTestApplyResults :: Message
 pattern SkillTestApplyResults = SkillTestMessage SkillTestApplyResults_
 
@@ -1402,11 +1750,23 @@ pattern SkillTestUncommitCard iid c = SkillTestMessage (SkillTestUncommitCard_ i
 pattern AfterSkillTestQuiet :: [Message] -> Message
 pattern AfterSkillTestQuiet ms = SkillTestMessage (AfterSkillTestQuiet_ ms)
 
+pattern NotifyResultAgain :: Target -> Message
+pattern NotifyResultAgain t = SkillTestMessage (NotifyResultAgain_ t)
+
 pattern AfterSkillTestOption :: InvestigatorId -> Text -> [Message] -> Message
 pattern AfterSkillTestOption iid t ms = SkillTestMessage (AfterSkillTestOption_ iid t ms)
 
 pattern EndSkillTestWindow :: Message
 pattern EndSkillTestWindow = SkillTestMessage EndSkillTestWindow_
+
+{- | The one 'ResolveDeferredRevelations' a skill test can have queued. Looked up so
+a second deferral in the same test extends its payload instead of parking a message
+of its own.
+-}
+isDeferredRevelations :: Message -> Bool
+isDeferredRevelations = \case
+  ResolveDeferredRevelations {} -> True
+  _ -> False
 
 pattern ReturnSkillTestRevealedChaosTokens :: Message
 pattern ReturnSkillTestRevealedChaosTokens = SkillTestMessage ReturnSkillTestRevealedChaosTokens_
@@ -1504,6 +1864,15 @@ pattern ForceChaosTokenDraw f = ChaosBagMessage (ForceChaosTokenDraw_ f)
 pattern ForceChaosTokenDrawToken :: ChaosToken -> Message
 pattern ForceChaosTokenDrawToken t = ChaosBagMessage (ForceChaosTokenDrawToken_ t)
 
+pattern DebugSetForcedChaosTokenDraws :: [ChaosTokenFace] -> Message
+pattern DebugSetForcedChaosTokenDraws fs = ChaosBagMessage (DebugSetForcedChaosTokenDraws_ fs)
+
+pattern DebugRevealChaosTokens :: InvestigatorId -> Int -> Message
+pattern DebugRevealChaosTokens iid n = ChaosBagMessage (DebugRevealChaosTokens_ iid n)
+
+pattern DebugReturnChaosTokens :: Message
+pattern DebugReturnChaosTokens = ChaosBagMessage DebugReturnChaosTokens_
+
 pattern SetChaosTokens :: [ChaosTokenFace] -> Message
 pattern SetChaosTokens fs = ChaosBagMessage (SetChaosTokens_ fs)
 
@@ -1580,6 +1949,13 @@ pattern InvestigatorDefeated src iid = InvestigatorMessage (InvestigatorDefeated
 pattern InvestigatorIsDefeated :: Source -> InvestigatorId -> Message
 pattern InvestigatorIsDefeated src iid = InvestigatorMessage (InvestigatorIsDefeated_ src iid)
 
+{- | Clear an investigator's defeated state without undoing the defeat itself:
+they keep the trauma they suffered, but resume playing. Circus Ex Mortis' Blood
+on the Line revives investigators frozen beneath it when the act advances.
+-}
+pattern InvestigatorNoLongerDefeated :: InvestigatorId -> Message
+pattern InvestigatorNoLongerDefeated iid = InvestigatorMessage (InvestigatorNoLongerDefeated_ iid)
+
 pattern InvestigatorDirectDamage :: InvestigatorId -> Source -> Int -> Int -> Message
 pattern InvestigatorDirectDamage iid src d h = InvestigatorMessage (InvestigatorDirectDamage_ iid src d h)
 
@@ -1611,9 +1987,9 @@ pattern InvestigatorDrewEncounterCardFrom iid c mds =
   InvestigatorMessage (InvestigatorDrewEncounterCardFrom_ iid c mds)
 
 pattern InvestigatorDrewPlayerCardFrom
-  :: InvestigatorId -> PlayerCard -> Maybe DeckSignifier -> Message
-pattern InvestigatorDrewPlayerCardFrom iid c mds =
-  InvestigatorMessage (InvestigatorDrewPlayerCardFrom_ iid c mds)
+  :: InvestigatorId -> PlayerCard -> Maybe DeckSignifier -> Maybe Source -> Message
+pattern InvestigatorDrewPlayerCardFrom iid c mds msrc =
+  InvestigatorMessage (InvestigatorDrewPlayerCardFrom_ iid c mds msrc)
 
 pattern InvestigatorEliminated :: InvestigatorId -> Message
 pattern InvestigatorEliminated iid = InvestigatorMessage (InvestigatorEliminated_ iid)
@@ -1720,6 +2096,10 @@ pattern RemoveLocation lid = Remove (LocationTarget lid)
 pattern EnemiesAttack :: Message
 pattern EnemiesAttack = EnemyAttackMessage EnemiesAttack_
 
+-- | Enemy phase, after 3.3: relentless enemies ready and attack again.
+pattern RelentlessEnemiesAttack :: Message
+pattern RelentlessEnemiesAttack = EnemyAttackMessage RelentlessEnemiesAttack_
+
 pattern EnemyWillAttack :: EnemyAttackDetails -> Message
 pattern EnemyWillAttack d = EnemyAttackMessage (EnemyWillAttack_ d)
 
@@ -1743,6 +2123,10 @@ pattern EnemyAttackIfEngaged eid miid = EnemyAttackMessage (EnemyAttackIfEngaged
 
 pattern EnemyAttacks :: [Message] -> Message
 pattern EnemyAttacks msgs = EnemyAttackMessage (EnemyAttacks_ msgs)
+
+-- | The entire attack batch has resolved, including attacks that were skipped.
+pattern FinishedEnemyAttacks :: [EnemyId] -> Message
+pattern FinishedEnemyAttacks eids = EnemyAttackMessage (FinishedEnemyAttacks_ eids)
 
 pattern ChangeEnemyAttackTarget :: EnemyId -> Target -> Message
 pattern ChangeEnemyAttackTarget eid t = EnemyAttackMessage (ChangeEnemyAttackTarget_ eid t)
@@ -1863,6 +2247,9 @@ pattern PatrolMove eid m = HuntMessage (PatrolMove_ eid m)
 pattern MoveToward :: Target -> LocationMatcher -> Message
 pattern MoveToward t m = HuntMessage (MoveToward_ t m)
 
+pattern ForcedMoveToward :: Target -> LocationMatcher -> Message
+pattern ForcedMoveToward t m = HuntMessage (ForcedMoveToward_ t m)
+
 pattern MoveUntil :: LocationId -> Target -> Message
 pattern MoveUntil lid t = HuntMessage (MoveUntil_ lid t)
 
@@ -1972,6 +2359,19 @@ mconcat
           t :: Text <- o .: "tag"
           case t of
             "KonamiCode" -> KonamiCode <$> (o .:? "contents" .!= PlayerId UUID.nil)
+            "PlaceDoomOnAgenda" -> do
+              -- Two shapes: the current one, and the one from before the placing
+              -- source was threaded through. A save that predates the source gets
+              -- GameSource, which reproduces the old sourceless placement -- not a
+              -- card effect, so a queue already in flight is not suddenly
+              -- redirected by The Onslaught.
+              econtents <-
+                (Right <$> o .: "contents")
+                  <|> (Left <$> o .: "contents")
+                  <|> fail ("Invalid PlaceDoomOnAgenda: " <> show o)
+              pure $ case econtents of
+                Right (src, n, canAdvance) -> PlaceDoomOnAgenda src n canAdvance
+                Left (n, canAdvance) -> PlaceDoomOnAgenda GameSource n canAdvance
             "SkillTestResultOption" -> do
               econtents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
               pure $ case econtents of
@@ -1982,6 +2382,7 @@ mconcat
                       { option = Label a b
                       , kind = OriginalOptionKind
                       , criteria = Nothing
+                      , whenUnmet = Nothing
                       }
             "SkillTestResultOptions" -> do
               econtents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
@@ -1993,6 +2394,7 @@ mconcat
                       { option = a
                       , kind = OriginalOptionKind
                       , criteria = Nothing
+                      , whenUnmet = Nothing
                       }
             "LoseAll" -> do
               (iid, source, tkn) <- o .: "contents"
@@ -2031,10 +2433,25 @@ mconcat
                 Right (a, b) -> pure $ StartScenario a b
                 Left a -> pure $ StartScenario a Nothing
             "AssignedDamage" -> do
+              -- Three shapes across the archive: the current one, the one before
+              -- the source was added, and a bare target from before the amounts
+              -- were. A save that predates the source gets GameSource, which is
+              -- only ever read by the log.
+              contents <-
+                (Left <$> o .: "contents")
+                  <|> (Right . Left <$> o .: "contents")
+                  <|> (Right . Right <$> o .: "contents")
+              case contents of
+                Right (Right (a, b, c, d)) -> pure $ AssignedDamage a b c d
+                Right (Left (a, b, c)) -> pure $ AssignedDamage a GameSource b c
+                Left a -> pure $ AssignedDamage a GameSource 0 0
+            "AssignDamage" -> do
+              -- Likewise: a save written before the source was threaded through
+              -- carries the bare target.
               contents <- (Left <$> o .: "contents") <|> (Right <$> o .: "contents")
               case contents of
-                Right (a, b, c) -> pure $ AssignedDamage a b c
-                Left a -> pure $ AssignedDamage a 0 0
+                Right (a, b) -> pure $ AssignDamage a b
+                Left a -> pure $ AssignDamage a GameSource
             "RemoveCampaignCard" -> RemoveCampaignCardFromDeck "00000" <$> o .: "contents"
             "ResolvedMovement" -> do
               contents <- (Left <$> o .: "contents") <|> (Right <$> o .: "contents")
@@ -2288,7 +2705,7 @@ mconcat
               pure $ DealAssetDamageWithCheck a b c d e
             "InvestigatorDrewPlayerCard" -> do
               (a, b) <- o .: "contents"
-              pure $ InvestigatorDrewPlayerCardFrom a b Nothing
+              pure $ InvestigatorDrewPlayerCardFrom a b Nothing Nothing
             "ReportXp" -> do
               ReportXp <$> (o .: "contents" <|> (snd @ScenarioId <$> o .: "contents"))
             "ReadStoryWithPlacement" -> do
@@ -2300,9 +2717,15 @@ mconcat
             "ResolveStory" -> do
               (a, b, c) <- o .: "contents"
               pure $ StoryMessage $ ResolveStory a b c
+            -- Used to carry only the mode and the story; the resolving investigator
+            -- was added so the story resolution window can name a "you". A message
+            -- queued before that has no one to name, and no card of that era could
+            -- have been watching the window, so the placeholder id is inert.
             "ResolvedStory" -> do
-              (a, b) <- o .: "contents"
-              pure $ StoryMessage $ ResolvedStory a b
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              case contents of
+                Right (a, b, c) -> pure $ StoryMessage $ ResolvedStory a b c
+                Left (b, c) -> pure $ StoryMessage $ ResolvedStory (InvestigatorId "00000") b c
             "PlaceStory" -> do
               (a, b) <- o .: "contents"
               pure $ StoryMessage $ PlaceStory a b
@@ -2342,6 +2765,37 @@ mconcat
               pure $ case contents of
                 Right (a, b, c, d, s) -> FindEncounterCard a b c d s
                 Left (a, b, c, d) -> FindEncounterCard a b c d LeadChooses
+            -- The four placement messages below gained a trailing investigator
+            -- when the explorer started being credited for the placement they
+            -- cause (#6013). A queue persisted before that has the shorter
+            -- shape, and decodes to the group placement it used to be.
+            "PlaceLocation" -> do
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              pure $ case contents of
+                Right (a, b, miid) -> PlaceLocation a b miid
+                Left (a, b) -> PlaceLocation a b Nothing
+            "PlaceLocationWith" -> do
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              pure $ case contents of
+                Right (a, b, c, miid) -> PlaceLocationWith a b c miid
+                Left (a, b, c) -> PlaceLocationWith a b c Nothing
+            "PlacedLocation" -> do
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              pure $ case contents of
+                Right (a, b, c, miid) -> PlacedLocation a b c miid
+                Left (a, b, c) -> PlacedLocation a b c Nothing
+            "ReplaceLocation" -> do
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              pure $ case contents of
+                Right (a, b, c, miid) -> ReplaceLocation a b c miid
+                Left (a, b, c) -> ReplaceLocation a b c Nothing
+            -- Renamed from LoseStandardActions: "standard action" is the base
+            -- three in the core rules, not what this message counts.
+            "LoseStandardActions" -> do
+              (iid, source, n) <- o .: "contents"
+              pure $ LoseUnrestrictedActions iid source n
+            -- Legacy: saves written before the details object stored the bare face
+            "AddChaosToken" -> AddChaosToken <$> o .: "contents"
             -- Legacy: pre-Message-refactor saves tagged entity-specific removals
             -- with these names; they are now pattern synonyms over `Remove Target`.
             "RemoveAsset" -> Remove . AssetTarget <$> o .: "contents"
@@ -2683,9 +3137,9 @@ uiToRun = \case
   TooltipLabel _ _ msgs -> Run msgs
   CardLabel _ _ msgs -> Run msgs
   ChaosTokenLabel _ msgs -> Run msgs
-  PortraitLabel _ msgs -> Run msgs
+  PortraitLabel iid msgs -> Run (ChoseTarget (InvestigatorTarget iid) : msgs)
   KeyLabel _ msgs -> Run msgs
-  TargetLabel _ msgs -> Run msgs
+  TargetLabel t msgs -> Run (ChoseTarget t : msgs)
   GridLabel _ msgs -> Run msgs
   ConnectionLabel _ msgs -> Run msgs
   TarotLabel _ msgs -> Run msgs
@@ -2714,10 +3168,13 @@ chooseOrRunOne _ [x] = uiToRun x
 chooseOrRunOne pid msgs = chooseOne pid msgs
 
 questionLabel :: Text -> PlayerId -> Question Message -> Message
-questionLabel lbl pid q = Ask pid (QuestionLabel lbl Nothing q)
+questionLabel lbl pid q = Ask pid (QuestionLabel lbl [] q)
 
 questionLabelWithCard :: Text -> CardCode -> PlayerId -> Question Message -> Message
-questionLabelWithCard lbl cCode pid q = Ask pid (QuestionLabel lbl (Just cCode) q)
+questionLabelWithCard lbl cCode pid q = questionLabelWithCards lbl [cCode] pid q
+
+questionLabelWithCards :: Text -> [CardCode] -> PlayerId -> Question Message -> Message
+questionLabelWithCards lbl cCodes pid q = Ask pid (QuestionLabel lbl cCodes q)
 
 questionWithSource :: Source -> PlayerId -> Question Message -> Message
 questionWithSource s pid q = Ask pid (QuestionWithSource s Nothing q)
@@ -2754,7 +3211,7 @@ chooseOrRunOneAtATime pid msgs = Ask pid (ChooseOneAtATime msgs)
 chooseOrRunOneAtATimeWithLabel :: Text -> PlayerId -> [UI Message] -> Message
 chooseOrRunOneAtATimeWithLabel _ _ [] = throw $ InvalidState "No messages for chooseOneAtATime"
 chooseOrRunOneAtATimeWithLabel _ _ [x] = uiToRun x
-chooseOrRunOneAtATimeWithLabel lbl pid msgs = Ask pid (QuestionLabel lbl Nothing $ ChooseOneAtATime msgs)
+chooseOrRunOneAtATimeWithLabel lbl pid msgs = Ask pid (QuestionLabel lbl [] $ ChooseOneAtATime msgs)
 
 {- | 'chooseOrRunOneAtATimeWithLabel' plus a single "resolve everything still
 listed, in the order shown" choice rendered with @autoLbl@.
@@ -2771,7 +3228,7 @@ chooseOrRunOneAtATimeWithAutoLabel :: Text -> Text -> PlayerId -> [UI Message] -
 chooseOrRunOneAtATimeWithAutoLabel _ _ _ [] = throw $ InvalidState "No messages for chooseOneAtATime"
 chooseOrRunOneAtATimeWithAutoLabel _ _ _ [x] = uiToRun x
 chooseOrRunOneAtATimeWithAutoLabel lbl autoLbl pid msgs =
-  Ask pid (QuestionLabel lbl Nothing $ ChooseOneAtATimeWithAuto autoLbl msgs)
+  Ask pid (QuestionLabel lbl [] $ ChooseOneAtATimeWithAuto autoLbl msgs)
 
 chooseSome :: PlayerId -> Text -> [UI Message] -> Message
 chooseSome _ _ [] = throw $ InvalidState "No messages for chooseSome"
@@ -2821,7 +3278,7 @@ chooseAmountsLabeled
   -> m Message
 chooseAmountsLabeled pid title label total choiceMap (toTarget -> target) = do
   rs <- getRandoms
-  pure $ Ask pid (QuestionLabel title Nothing $ ChooseAmounts label total (amountChoices rs) target)
+  pure $ Ask pid (QuestionLabel title [] $ ChooseAmounts label total (amountChoices rs) target)
  where
   amountChoices rs = zipWith (curry toAmountChoice) rs choiceMap
   toAmountChoice (choiceId, (l, (m, n))) = AmountChoice choiceId l m n
@@ -2847,6 +3304,25 @@ deck setup -- the tail that used to sit in the queue behind the ask, after
 continuation, so the state flip is likewise driven by the barrier releasing rather
 than by the queue draining to the right position.
 -}
+
+{- | Open deck selection for a single seat joining a campaign already in progress.
+
+Unlike 'chooseDecks' this must not emit 'ChoosingDecks': that clears every
+investigator, which is right for setup and would wipe the table mid-campaign.
+@used@ is the investigators already played this campaign, which the new player
+may not choose.
+-}
+chooseJoinDeck :: BatchId -> PlayerId -> [InvestigatorId] -> [Message] -> Message
+chooseJoinDeck batchId pid used continuation =
+  Run
+    [ SetGameState (IsChooseDecks [pid])
+    , BeginSimultaneousAsk
+        batchId
+        JoinAll
+        (singletonMap pid (ChooseJoinDeck used))
+        (DoneChoosingDecks : continuation)
+    ]
+
 chooseDecks :: BatchId -> [PlayerId] -> [Message] -> Message
 chooseDecks batchId pids continuation =
   Run

@@ -9,7 +9,7 @@ import Arkham.Classes.HasGame
 import Arkham.Classes.Query
 import Arkham.Distance
 import Arkham.Enemy.Types (Enemy, Field (EnemyLocation))
-import {-# SOURCE #-} Arkham.GameEnv (getCard, getDistance)
+import Arkham.GameEnv (getCard, getDistance)
 import Arkham.Helpers.Agenda
 import Arkham.Helpers.Card (getModifiedCardCost)
 import Arkham.Helpers.Doom
@@ -17,6 +17,7 @@ import Arkham.Helpers.GameValue
 import Arkham.Helpers.Investigator
 import Arkham.Helpers.Log
 import Arkham.Helpers.Scenario
+import {-# SOURCE #-} Arkham.Helpers.SkillTest (getSkillTestDifficulty)
 import Arkham.Helpers.SkillTest.Target
 import Arkham.Helpers.Slot
 import Arkham.Id
@@ -50,6 +51,7 @@ calculate = go
     SubtractCalculation d1 d2 -> (-) <$> go d1 <*> go d2
     MultiplyCalculation d1 d2 -> (*) <$> go d1 <*> go d2
     RecordedCount key -> getRecordCount key
+    HasRecordCalculation key -> bool 0 1 <$> getHasRecord key
     ScenarioCount key -> scenarioCount key
     CountActs m -> selectCount m
     CountAgendas m -> selectCount m
@@ -107,6 +109,7 @@ calculate = go
     AssetTokenCountCalculation aid token -> fieldMap AssetTokens (countTokens token) aid
     GameValueCalculation gv -> getGameValue gv
     DoomCountCalculation -> getDoomCount
+    CurrentAgendaDoomCountCalculation -> getDoomOnAgenda
     DistanceFromCalculation iid matcher -> do
       l1 <- getMaybeLocation iid
       l2 <- selectOne matcher
@@ -130,6 +133,7 @@ calculate = go
     DuringEventCalculation c1 c2 -> do
       inEvent <- selectAny ActiveEvent
       go $ if inEvent then c1 else c2
+    SkillTestDifficultyCalculation -> fromMaybe 0 <$> getSkillTestDifficulty
     VengeanceCalculation -> do
       -- getVengeanceInVictoryDisplay
       victoryDisplay <- field ScenarioVictoryDisplay =<< selectJust TheScenario

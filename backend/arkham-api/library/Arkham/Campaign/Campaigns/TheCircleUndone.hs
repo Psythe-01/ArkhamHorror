@@ -12,21 +12,21 @@ import Arkham.Campaigns.TheCircleUndone.Memento.Helpers
 import Arkham.Card
 import Arkham.Card.PlayerCard (lookupPlayerCard)
 import Arkham.ChaosToken
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Campaign (getOwner)
 import Arkham.Helpers.FlavorText
 import Arkham.Helpers.Query
-import Arkham.Helpers.Xp (XpBonus (WithBonus), toBonus)
+import Arkham.Helpers.Xp (toBonus)
 import Arkham.I18n
 import Arkham.Investigator.Types qualified as Investigator
 import Arkham.Matcher
 import Arkham.Message.Lifted.Choose
 import Arkham.Message.Lifted.Log
 import Arkham.Modifier
-import Arkham.PlayerCard (allPlayerCards)
 import Arkham.Projection
 import Arkham.Question (Question (..))
 import Arkham.Source
+import Arkham.Target (Target (CardCodeTarget))
 import Arkham.Trait (Trait (Curse, Omen, Pact, SilverTwilight))
 
 newtype TheCircleUndone = TheCircleUndone CampaignAttrs
@@ -98,9 +98,9 @@ instance RunMessage TheCircleUndone where
         showThePriceOfProgress5 = mInterludeKey == Just ThePriceOfProgress5
         showThePriceOfProgress6 = mInterludeKey == Just ThePriceOfProgress6
         lodgeChoices = do
-          labeled' "refuse" $ interludeStepPart 2 mInterludeKey 7
-          labeled' "agree" $ interludeStepPart 2 mInterludeKey 8
-          labeled' "lie" $ interludeStepPart 2 mInterludeKey 9
+          labeled "refuse" $ interludeStepPart 2 mInterludeKey 7
+          labeled "agree" $ interludeStepPart 2 mInterludeKey 8
+          labeled "lie" $ interludeStepPart 2 mInterludeKey 9
 
       flavor $ setTitle "title" >> p "instructions"
       flavor
@@ -118,12 +118,12 @@ instance RunMessage TheCircleUndone where
 
       when showThePriceOfProgress5 do
         record TheInvestigatorsRescuedJosef
-        interludeXpAll (WithBonus "Gained insight into the inner workings of the Silver Twilight Lodge" 2)
-        storyWithChooseOneM' (setTitle "title" >> p "thePriceOfProgress5") lodgeChoices
+        interludeXpAll (toBonus "insight" 2)
+        storyWithChooseOneM (setTitle "title" >> p "thePriceOfProgress5") lodgeChoices
 
       when showThePriceOfProgress6 do
         record JosefIsAliveAndWell
-        storyWithChooseOneM' (setTitle "title" >> p "thePriceOfProgress6") lodgeChoices
+        storyWithChooseOneM (setTitle "title" >> p "thePriceOfProgress6") lodgeChoices
       pure c
     CampaignStep (InterludeStepPart 2 _ 7) -> scope "interlude2" do
       flavor $ setTitle "title" >> p "thePriceOfProgress7"
@@ -150,9 +150,9 @@ instance RunMessage TheCircleUndone where
       nextCampaignStep
       pure c
     CampaignStep (InterludeStep 3 mInterludeKey) -> scope "interlude3" do
-      storyWithChooseOneM' (setTitle "title" >> p "theInnerCircle1") do
-        labeled' "truth" $ interludeStepPart 3 mInterludeKey 2
-        labeled' "lie" $ interludeStepPart 3 mInterludeKey 3
+      storyWithChooseOneM (setTitle "title" >> p "theInnerCircle1") do
+        labeled "truth" $ interludeStepPart 3 mInterludeKey 2
+        labeled "lie" $ interludeStepPart 3 mInterludeKey 3
       pure c
     CampaignStep (InterludeStepPart 3 mInterludeKey 2) -> scope "interlude3" do
       rescuedJosef <- getHasRecord TheInvestigatorsRescuedJosef
@@ -171,19 +171,19 @@ instance RunMessage TheCircleUndone where
     CampaignStep (InterludeStepPart 3 mInterludeKey 4) -> scope "interlude3" do
       survived <- getHasRecord TheInvestigatorsSurvivedTheWatchersEmbrace
       storyWithChooseUpToNM' 3 "done" (setTitle "title" >> p "theInnerCircle4") do
-        labeled' "whatIsTheCreature" $ flavor $ p.green "whatIsTheCreature"
-        labeled' "whatDoYouWantWithTheCreature" $ flavor $ p.green "whatDoYouWantWithTheCreature"
-        labeled' "whatDoTheWitchesWantWithTheCreature"
+        labeled "whatIsTheCreature" $ flavor $ p.green "whatIsTheCreature"
+        labeled "whatDoYouWantWithTheCreature" $ flavor $ p.green "whatDoYouWantWithTheCreature"
+        labeled "whatDoTheWitchesWantWithTheCreature"
           $ flavor
           $ p.green "whatDoTheWitchesWantWithTheCreature"
-        labeled' "didYouKnowAboutTheCreature"
+        labeled "didYouKnowAboutTheCreature"
           $ flavor
           $ p.green "didYouKnowAboutTheCreatureBeforeTheCharityGala"
-        labeled' "whereAreTheFourMissingPeople"
+        labeled "whereAreTheFourMissingPeople"
           $ flavor
           $ p.green "whereAreTheFourMissingPeopleFromTheCharityGala"
         when survived
-          $ labeled' "whyAreYouLookingAtMeLikeThat"
+          $ labeled "whyAreYouLookingAtMeLikeThat"
           $ flavor
           $ p.green "whyAreYouLookingAtMeLikeThat"
       interludeStepPart 3 mInterludeKey 6
@@ -279,11 +279,11 @@ instance RunMessage TheCircleUndone where
               if playerCount < 2
                 then notElem MultiplayerOnly . cdDeckRestrictions . toCardDef
                 else const True
-          let collection = map (`lookupPlayerCard` nullCardId) (toList allPlayerCards)
+          collection <- map (`lookupPlayerCard` nullCardId) <$> collectionCardDefs
           for_ investigators \iid -> do
             chooseOneM iid do
-              campaignI18n $ scope "returnTo" $ questionLabeled' "anetteTaughtYouTheSpellsOfOld"
-              withI18n $ labeled' "yes" do
+              campaignI18n $ scope "returnTo" $ questionLabeled "anetteTaughtYouTheSpellsOfOld"
+              withI18n $ labeled "yes" do
                 campaignI18n $ scope "returnTo" $ interludeXp iid $ toBonus "bonus" 4
                 investigatorClass <- field Investigator.InvestigatorClass iid
 
@@ -302,10 +302,9 @@ instance RunMessage TheCircleUndone where
                           )
                         ]
                   cards = filter cardFilter collection
-                chooseOneM iid do
-                  cardsLabeled cards $ addCampaignCardToDeck iid DoNotShuffleIn
+                chooseCollectionCards iid CampaignSource (map toCardDef cards)
 
-              withI18n $ labeled' "no" nothing
+              withI18n $ labeled "no" nothing
 
       flavor $ setTitle "title" >> p "twistOfFate2"
       nextCampaignStep
@@ -322,7 +321,7 @@ instance RunMessage TheCircleUndone where
         flavor $ setTitle "title" >> p.green "signedTheBlackBook"
       whenHasRecord YouAreBeingHunted do
         flavor $ setTitle "title" >> p "youAreBeingHunted"
-      gameOver
+      gameOverWon
 
       pure c
     HandleOption option -> do
@@ -332,5 +331,8 @@ instance RunMessage TheCircleUndone where
         TakePuzzleBox -> forceAddCampaignCardToDeckChoice investigators ShuffleIn Assets.puzzleBox
         ProceedToInterlude3 -> pure ()
         _ -> error $ "Unhandled option: " <> show option
+      pure c
+    HandleTargetChoice iid CampaignSource (CardCodeTarget code) -> do
+      for_ (lookupCardDef code) $ addCampaignCardToDeck iid DoNotShuffleIn
       pure c
     _ -> lift $ defaultCampaignRunner msg c

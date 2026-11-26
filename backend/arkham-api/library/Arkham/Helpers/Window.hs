@@ -14,13 +14,15 @@ import Arkham.ChaosToken.Types
 import Arkham.Classes.HasGame
 import Arkham.Classes.HasQueue
 import Arkham.Classes.Query
+import Arkham.Constants
 import Arkham.Cost.Status
+import Arkham.Draw.Types (cardDrawSource)
 import Arkham.Effect.Types (Field (..))
 import Arkham.Enemy.Types (Field (EnemyAttacking))
 import Arkham.Event.Types qualified as Field
 import {-# SOURCE #-} Arkham.Game (abilityMatches)
 import Arkham.Game.Settings (settingsStrictAsIfAt)
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Act (actMatches)
 import {-# SOURCE #-} Arkham.Helpers.Action (actionMatches)
 import Arkham.Helpers.Card (cardListMatches, extendedCardMatch)
@@ -31,8 +33,8 @@ import Arkham.Helpers.Deck (deckMatch)
 import Arkham.Helpers.Defeat (defeatedByMatches)
 import {-# SOURCE #-} Arkham.Helpers.Enemy (enemyAttackMatches)
 import Arkham.Helpers.GameValue (gameValueMatches)
-import {-# SOURCE #-} Arkham.Helpers.Investigator (matchWho)
-import Arkham.Helpers.Location (locationMatches)
+import Arkham.Helpers.Investigator (matchWho)
+import Arkham.Helpers.Location (locationMatches, placementLocation)
 import Arkham.Helpers.Phase (matchPhase)
 import {-# SOURCE #-} Arkham.Helpers.Playable (getIsPlayable)
 import Arkham.Helpers.Ref (sourceToMaybeCard)
@@ -49,8 +51,8 @@ import Arkham.Investigator.Types (Field (..))
 import Arkham.Matcher
 import Arkham.Matcher qualified as Matcher
 import Arkham.Message
+import Arkham.Placement (Placement)
 import Arkham.Prelude
-import Data.Data (cast, gmapQ)
 import Arkham.Projection
 import Arkham.Search (searchSource)
 import Arkham.Skill.Types qualified as Field
@@ -64,9 +66,22 @@ import Arkham.Token
 import Arkham.Treachery.Types (Field (..))
 import Arkham.Window
 import Arkham.Window qualified as Window
-import Control.Lens (over, transform)
+import Control.Lens (over, toListOf, transform)
 import Control.Monad.Trans.Class
+import Data.Data (cast, gmapQ)
 import Data.Data.Lens (biplate)
+
+-- An investigator's basic Fight/Evade/Engage/Investigate/Move is an ability *on* the
+-- enemy card, so its source unwraps to an EnemySource -- but the enemy is not the one
+-- doing it. #5714
+isBasicActionSource :: Source -> Bool
+isBasicActionSource = \case
+  UseAbilitySource _ _ idx -> idx >= AbilityAttack && idx <= AbilityMove
+  AbilitySource _ idx -> idx >= AbilityAttack && idx <= AbilityMove
+  IndexedSource _ s -> isBasicActionSource s
+  ProxySource s s' -> isBasicActionSource s || isBasicActionSource s'
+  PaymentSource s -> isBasicActionSource s
+  _ -> False
 
 checkWindow :: HasGame m => Window -> m Message
 checkWindow = checkWindows . pure
@@ -86,6 +101,49 @@ checkWindows windows' = do
   mBatchId <- getCurrentBatchId
   pure $ CheckWindows $ map (\w -> w {windowBatchId = windowBatchId w <|> mBatchId}) windows'
 
+{- | Like 'checkWindows', but pins the tick at which the triggering condition
+initiated. Use it when the window is built ahead of the point at which it is
+checked (e.g. an attack's after-window, built when the attack starts) so that a
+card entering play in between can't react to a condition it wasn't around for.
+-}
+checkWindowsAt :: HasGame m => Int -> [Window] -> m Message
+checkWindowsAt tick windows' = checkWindows (map (setWindowConditionTick tick) windows')
+
+{- | The queued messages a still-open @When@ window is standing in front of.
+
+A "when X" window resolves between an effect being determined and it applying, so its
+pending effect sits behind the window check in the queue. An initiation that resolves
+asynchronously (a nested skill test) needs those messages glued to its resolution --
+'Arkham.Helpers.Message.handleSkillTestNesting' moves anything in 'MoveWithSkillTest'
+along with a deferred test -- or the window would close and the effect apply first.
+
+Only windows listed here suspend anything; extend as further "when" windows grow
+asynchronous responders. For enemy damage the defeat check must ride along too: it is
+what applies the damage tokens ('Arkham.Enemy.Runner', delayed damage has no check of
+its own, the source queues one behind the batch).
+-}
+pendingWindowEffect :: Window -> Message -> Bool
+pendingWindowEffect window = case (windowTiming window, windowType window) of
+  (Timing.When, Window.WouldTakeDamage _ target _ _) -> damageFor target
+  (Timing.When, Window.DealtDamage _ _ target _) -> damageFor target
+  (Timing.When, Window.TakeDamage _ _ target _) -> damageFor target
+  _ -> const False
+ where
+  damageFor target = \case
+    Damaged target' _ -> target == target'
+    CheckDefeated _ target' -> target == target'
+    _ -> False
+
+{- | The investigator a window is about, for a per-investigator limit.
+
+Read off the shape rather than enumerated: a window that names a seat carries
+it as its first 'InvestigatorId', and there are far too many window types for a
+hand-written list to stay true as new ones arrive. A window that names none has
+no per-investigator bucket, which is the honest answer for it.
+-}
+windowInvestigator :: WindowType -> Maybe InvestigatorId
+windowInvestigator = listToMaybe . toListOf biplate
+
 windows :: [WindowType] -> [Message]
 windows windows' = [CheckWindows $ map (mkWindow timing) windows' | timing <- [#when, #at, #after]]
 
@@ -100,7 +158,7 @@ wouldWindows window = do
   batchId <- getRandom
   pure
     ( batchId
-    , [ CheckWindows [Window timing window (Just batchId)]
+    , [ CheckWindows [Window timing window (Just batchId) Nothing]
       | timing <- [Timing.When, Timing.AtIf, Timing.After]
       ]
     )
@@ -138,10 +196,35 @@ pushBatched :: HasQueue Message m => BatchId -> [Message] -> m ()
 pushBatched batchId msgs = push $ Would batchId msgs
 
 wouldDo :: (MonadRandom m, HasQueue Message m) => Message -> WindowType -> WindowType -> m ()
-wouldDo msg wouldWindow window = do
-  (batchId, wouldWindowsMsgs) <- wouldWindows wouldWindow
-  let framed = doBatch batchId msg window
-  push $ Would batchId $ wouldWindowsMsgs <> framed
+wouldDo msg wouldWindow window = wouldDoAny msg [wouldWindow] window
+
+{- | 'wouldDo' for a message that answers to more than one "would" trigger at
+once -- searching the encounter deck is both a search of a deck and a dig
+through the encounter deck for a card. The windows share the batch, so
+cancelling from either one cancels the message.
+-}
+wouldDoAny
+  :: (MonadRandom m, HasQueue Message m) => Message -> [WindowType] -> WindowType -> m ()
+wouldDoAny msg wouldWindows' window = do
+  batchId <- getRandom
+  push $ Would batchId $ wouldChecks batchId wouldWindows' <> doBatch batchId msg window
+
+{- | Frame a message in a cancellable batch with would-windows but no window
+after it, for a message whose completion raises nothing of its own. An empty
+list is still a batch, just one nothing can trigger off.
+-}
+wouldOnly :: (MonadRandom m, HasQueue Message m) => Message -> [WindowType] -> m ()
+wouldOnly msg wouldWindows' = do
+  batchId <- getRandom
+  push $ Would batchId $ wouldChecks batchId wouldWindows' <> [DoBatch batchId msg]
+
+-- | The @when@/@atIf@/@after@ checks that open a would-batch, all sharing it.
+wouldChecks :: BatchId -> [WindowType] -> [Message]
+wouldChecks batchId ws =
+  [ CheckWindows [Window timing w (Just batchId) Nothing | w <- ws]
+  | not (null ws)
+  , timing <- [Timing.When, Timing.AtIf, Timing.After]
+  ]
 
 {- | Take a message which would operate on some value n and instead expand the
 windows to add a single one at a time
@@ -327,30 +410,35 @@ replaceWindow f wf = do
       Do (CheckWindows ws) -> [Do (CheckWindows $ map (\w -> if f w then wf w else w) ws)]
       _ -> error "replaceWindow: impossible"
 
+{- | Rewrite the open windows wherever the queue still holds them.
+
+'CheckWindows' is not the only carrier: the materialised forced-initiation set
+('ResolveWindowInitiations', #5743) keeps its own copy of the window list, and by the time
+an ability resolving out of it runs, that marker is sitting behind a 'MoveWithSkillTest' --
+which 'QueueWrapper Message' deliberately neither strips nor groups. Rewriting only
+'CheckWindows' desyncs the pending set from 'rewriteUsedAbilityWindows', and a PerWindow
+limit intersects the two, so it can never bite: Diving Suit reassigned the same damage onto
+itself forever. #5769
+-}
 replaceWindowMany
-  :: (HasCallStack, HasQueue Message m) => (WindowType -> Bool) -> (WindowType -> [WindowType]) -> m ()
-replaceWindowMany f wf = do
-  replaceAllMessagesMatching
-    \case
-      CheckWindows ws -> any (f . windowType) ws
-      Do (CheckWindows ws) -> any (f . windowType) ws
-      _ -> False
-    \case
-      CheckWindows ws ->
-        [ CheckWindows
-            $ concatMap
-              (\w -> if f w.kind then map (`replaceWindowType` w) (wf w.kind) else [w])
-              ws
-        ]
-      Do (CheckWindows ws) ->
-        [ Do
-            ( CheckWindows
-                $ concatMap
-                  (\w -> if f w.kind then map (`replaceWindowType` w) (wf w.kind) else [w])
-                  ws
-            )
-        ]
-      _ -> error "replaceWindowMany: impossible"
+  :: HasQueue Message m => (WindowType -> Bool) -> (WindowType -> [WindowType]) -> m ()
+replaceWindowMany f wf = mapQueue go
+ where
+  rewrite = concatMap \w -> if f w.kind then map (`replaceWindowType` w) (wf w.kind) else [w]
+  go = \case
+    CheckWindows ws -> CheckWindows (rewrite ws)
+    ResolveWindowInitiations iid ws pending ->
+      ResolveWindowInitiations
+        iid
+        (rewrite ws)
+        [(ability, rewrite ws', msgs) | (ability, ws', msgs) <- pending]
+    Do msg -> Do (go msg)
+    MoveWithSkillTest msg -> MoveWithSkillTest (go msg)
+    Priority msg -> Priority (go msg)
+    Retain msg -> Retain (go msg)
+    Run msgs -> Run (map go msgs)
+    Simultaneously msgs -> Simultaneously (map go msgs)
+    other -> other
 
 windowSkillTest :: [Window] -> Maybe SkillTest
 windowSkillTest = \case
@@ -375,6 +463,37 @@ getWindowAsset ((windowType -> Window.ActivateAbility _ _ ability) : xs) =
   (abilitySource ability).asset <|> getWindowAsset xs
 getWindowAsset (_ : xs) = getWindowAsset xs
 
+{- | The asset whose OWN ability was activated in an @ActivateAbility@ window, for
+"a different asset" clauses. The outer 'Maybe' says whether such a window was found
+at all; the inner one, whether it excludes an asset in play.
+
+Unlike 'getWindowAsset' this does NOT look through True Magick (5)'s
+@ProxySource (CardIdSource _)@. A borrowed activation resolves the revealed [Spell],
+which True Magick has become a copy of -- cost, name, text box and traits (FAQ v2.5
+Q69) -- so the asset activated is that copy, and True Magick itself is still "a
+different [Spell] asset" the trigger may point back at. Hence @Just Nothing@:
+a window was found, but it excludes nothing in play.
+-}
+getWindowActivatedAsset :: [Window] -> Maybe (Maybe AssetId)
+getWindowActivatedAsset [] = Nothing
+getWindowActivatedAsset ((windowType -> Window.ActivateAbility _ _ ability) : xs) =
+  case abilitySource ability of
+    ProxySource (CardIdSource _) _ -> Just Nothing
+    src -> maybe (getWindowActivatedAsset xs) (Just . Just) src.asset
+getWindowActivatedAsset (_ : xs) = getWindowActivatedAsset xs
+
+{- | The in-hand card a True Magick (5) borrowed activation revealed, read back out of
+the @ActivateAbility@ window a reaction forwards. That card is the asset the borrowed
+ability belonged to, so a card re-entering True Magick through the same chain must not
+offer it again.
+-}
+getWindowRevealedCardId :: Window -> Maybe CardId
+getWindowRevealedCardId (windowType -> Window.ActivateAbility _ _ ability) =
+  case abilitySource ability of
+    ProxySource (CardIdSource cid) _ -> Just cid
+    _ -> Nothing
+getWindowRevealedCardId _ = Nothing
+
 inFastWindow :: HasGame m => m Bool
 inFastWindow = any (any (\w -> windowType w == Window.FastPlayerWindow)) <$> getWindowStack
 
@@ -386,6 +505,30 @@ matcherTiming :: Matcher.WindowMatcher -> Maybe Timing
 matcherTiming m = case gmapQ cast m of
   (mTiming : _) -> mTiming
   [] -> Nothing
+
+{- | Where a window says a card came to rest. 'PlacementAt' resolves the
+placement to a location (a threat area and an attachment resolve to their
+host's), so a placement that has none -- the shadows -- matches only
+'AnyPlacement', 'PlacementIs', or a negation.
+-}
+placementMatches
+  :: (HasGame m, HasCallStack)
+  => InvestigatorId
+  -> Source
+  -> Window
+  -> Placement
+  -> Matcher.PlacementMatcher
+  -> m Bool
+placementMatches iid source window' placement = \case
+  Matcher.AnyPlacement -> pure True
+  Matcher.PlacementIs p -> pure $ placement == p
+  Matcher.PlacementAt whereMatcher ->
+    placementLocation placement >>= \case
+      Nothing -> pure False
+      Just lid -> locationMatches iid source window' lid whereMatcher
+  Matcher.PlacementOneOf ms -> anyM (placementMatches iid source window' placement) ms
+  Matcher.PlacementMatchAll ms -> allM (placementMatches iid source window' placement) ms
+  Matcher.NotPlacement m -> not <$> placementMatches iid source window' placement m
 
 windowMatches
   :: (HasGame m, HasCallStack)
@@ -508,6 +651,9 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
     Matcher.AnyWindowIfEnemy enemyMatcher -> do
       ok <- selectAny enemyMatcher
       if ok then isMatch' else noMatch
+    Matcher.WouldIncreaseFloodLevel timing whereMatcher -> guardTiming timing \case
+      Window.WouldIncreaseFloodLevel where' _ _ -> locationMatches iid source window' where' whereMatcher
+      _ -> noMatch
     Matcher.FloodLevelChanged timing whereMatcher -> guardTiming timing \case
       Window.FloodLevelChanged where' _ _ -> locationMatches iid source window' where' whereMatcher
       _ -> noMatch
@@ -578,6 +724,15 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
               $ Matcher.replaceThatInvestigator who deckMatcher
           ]
       _ -> noMatch
+    Matcher.WouldFindEncounterCard timing whoMatcher targetMatcher searchMatcher ->
+      guardTiming timing $ \case
+        Window.WouldFindEncounterCard who target cardMatcher ->
+          andM
+            [ matchWho iid who whoMatcher
+            , targetMatches target targetMatcher
+            , pure $ searchMatchesExtended searchMatcher cardMatcher
+            ]
+        _ -> noMatch
     Matcher.SearchedDeck timing whoMatcher deckMatcher -> guardTiming timing $ \case
       Window.SearchedDeck who deck -> do
         andM
@@ -666,6 +821,15 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
           andM
             [ matches eid enemyMatcher
             , sourceMatches source' sourceMatcher
+            ]
+        _ -> noMatch
+    Matcher.EnemyWouldTakeDamageWithAmount timing sourceMatcher enemyMatcher valueMatcher ->
+      guardTiming timing $ \case
+        Window.WouldTakeDamage source' (EnemyTarget eid) n _strategy ->
+          andM
+            [ matches eid enemyMatcher
+            , sourceMatches source' sourceMatcher
+            , gameValueMatches n valueMatcher
             ]
         _ -> noMatch
     Matcher.InvestigatorWouldTakeDamage timing whoMatcher sourceMatcher damageTypeMatcher ->
@@ -871,6 +1035,11 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
       guardTiming timing $ \case
         Window.WouldPerformRevelationSkillTest who _ -> matchWho iid who whoMatcher
         _ -> noMatch
+    Matcher.GainsSurge timing whoMatcher sourceMatcher ->
+      guardTiming timing $ \case
+        Window.GainedSurge who surgeSource ->
+          andM [matchWho iid who whoMatcher, sourceMatches surgeSource sourceMatcher]
+        _ -> noMatch
     Matcher.WouldDrawEncounterCard timing whoMatcher phaseMatcher ->
       guardTiming timing $ \case
         Window.WouldDrawEncounterCard who _ p ->
@@ -956,6 +1125,14 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
             , extendedCardMatch card cardMatcher
             ]
         _ -> noMatch
+    Matcher.DiscardedFromHandBatch timing whoMatcher sourceMatcher ->
+      guardTiming timing $ \case
+        Window.DiscardedFromHandBatch who source' _ ->
+          andM
+            [ matchWho iid who whoMatcher
+            , sourceMatches source' sourceMatcher
+            ]
+        _ -> noMatch
     Matcher.AssetWouldBeDiscarded timing assetMatcher -> guardTiming timing $ \case
       Window.WouldBeDiscarded (AssetTarget aid) -> elem aid <$> select assetMatcher
       _ -> noMatch
@@ -1038,7 +1215,7 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
       guardTiming timing $ \case
         Window.InvestigatorDefeated defeatedBy who ->
           andM
-            [ matchWho iid who whoMatcher
+            [ matchWho iid who whoMatcher.includeEliminated
             , defeatedByMatches defeatedBy defeatedByMatcher
             ]
         _ -> noMatch
@@ -1269,6 +1446,19 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
       Window.InvestigatorResigned who ->
         matchWho iid who (Matcher.IncludeEliminated $ Matcher.replaceYouMatcher iid whoMatcher)
       _ -> noMatch
+    {- Trauma on defeat is suffered on the way out, so 'IncludeEliminated' here as
+    well: by the time the window resolves the investigator may already be
+    eliminated. -}
+    Matcher.SuffersPhysicalTrauma timing whoMatcher -> guardTiming timing $ \case
+      Window.SufferedTrauma who physical _
+        | physical > 0 ->
+            matchWho iid who (Matcher.IncludeEliminated $ Matcher.replaceYouMatcher iid whoMatcher)
+      _ -> noMatch
+    Matcher.SuffersMentalTrauma timing whoMatcher -> guardTiming timing $ \case
+      Window.SufferedTrauma who _ mental
+        | mental > 0 ->
+            matchWho iid who (Matcher.IncludeEliminated $ Matcher.replaceYouMatcher iid whoMatcher)
+      _ -> noMatch
     Matcher.PutLocationIntoPlay timing whoMatcher locationMatcher ->
       guardTiming timing $ \case
         Window.PutLocationIntoPlay who locationId ->
@@ -1336,6 +1526,9 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
     Matcher.Moves timing whoMatcher sourceMatcher fromMatcher toMatcher ->
       guardTiming timing $ \case
         Window.Moves iid' source' mFromLid toLid _ -> do
+          -- In a movement window "that location" is where the move started, so a destination
+          -- matcher can be written relative to the origin. A move with no origin can satisfy
+          -- no such matcher.
           andM
             [ matchWho iid iid' whoMatcher
             , sourceMatches source' sourceMatcher
@@ -1344,7 +1537,12 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
                 (_, Just fromLid) ->
                   locationMatches iid source window' fromLid fromMatcher
                 _ -> noMatch
-            , locationMatches iid source window' toLid toMatcher
+            , case mFromLid of
+                Just fromLid ->
+                  locationMatches iid source window' toLid (Matcher.replaceThatLocation fromLid toMatcher)
+                Nothing
+                  | Matcher.mentionsThatLocation toMatcher -> noMatch
+                  | otherwise -> locationMatches iid source window' toLid toMatcher
             ]
         _ -> noMatch
     Matcher.WouldMove timing whoMatcher sourceMatcher fromMatcher toMatcher ->
@@ -1544,14 +1742,37 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
     -- fast player window via the actual turn investigator) -- NOT the NonFast
     -- action-taking window, so "Play during your turn" Fast cards cannot be played
     -- with a granted "as if it were your turn" action. See #4894.
-    Matcher.DuringTurn whoMatcher -> guardTiming #when $ \case
-      Window.DuringTurn who -> matchWho iid who whoMatcher
-      Window.FastPlayerWindow -> do
-        miid <- selectOne Matcher.TurnInvestigator
-        case miid of
-          Nothing -> pure False
-          Just who -> matchWho iid who whoMatcher
-      _ -> noMatch
+    Matcher.DuringTurn whoMatcher -> do
+      let
+        matchTurnInvestigator =
+          selectOne Matcher.TurnInvestigator >>= \case
+            Nothing -> pure False
+            Just who -> matchWho iid who whoMatcher
+      case wType of
+        -- Still NOT the NonFast action-taking window, so "Play during your turn" Fast
+        -- cards cannot be played with a granted "as if it were your turn" action. #4894
+        Window.NonFast -> noMatch
+        Window.DuringTurn who | timing' == #when -> matchWho iid who whoMatcher
+        Window.FastPlayerWindow | timing' == #when -> matchTurnInvestigator
+        -- For an ABILITY, "during your turn" is a CONDITION that holds for the whole
+        -- turn, not a window type. Keyed to the live turn investigator it matches every
+        -- window the turn opens, so a reaction with no timing point of its own
+        -- (Safeguard (2), "during another investigator's turn") can be used at any point
+        -- -- including the Leaving/Entering/Moves windows between The Red Clock (2)'s two
+        -- moves, where the old two-window whitelist left no opening at all. #5784
+        --
+        -- Card playability keeps that narrow whitelist. 'cardInFastWindows' passes the
+        -- card alongside the source, so `isJust mcard` marks the playability pass; giving
+        -- it the turn-wide reading re-offered every Fast "during your turn" card in every
+        -- one of those windows (30 Segment of Onyx prompts in a single Red Clock
+        -- resolution).
+        --
+        -- Not extended to DuringYourAction below either: every ActionAbility carries that
+        -- window (Arkham.Ability), so widening it would offer every action ability in
+        -- every window of the turn.
+        _
+          | isJust mcard -> noMatch
+          | otherwise -> matchTurnInvestigator
     -- "You have an action to take": matches the NonFast action-taking window
     -- (real turn or granted action), the genuine DuringTurn window, and the fast
     -- player window. See #4894.
@@ -1569,12 +1790,12 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
     Matcher.TreacheryEntersPlay timing treacheryMatcher -> guardTiming timing $ \case
       Window.TreacheryEntersPlay treacheryId -> treacheryId <=~> treacheryMatcher
       _ -> noMatch
-    Matcher.EnemySpawns timing whereMatcher enemyMatcher ->
+    Matcher.EnemySpawns timing placementMatcher enemyMatcher ->
       guardTiming timing $ \case
-        Window.EnemySpawns enemyId locationId ->
+        Window.EnemySpawns enemyId placement ->
           andM
             [ matches enemyId enemyMatcher
-            , locationMatches iid source window' locationId whereMatcher
+            , placementMatches iid source window' placement placementMatcher
             ]
         _ -> noMatch
     Matcher.EnemyWouldAttack timing whoMatcher enemyAttackMatcher enemyMatcher ->
@@ -1589,6 +1810,16 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
               ]
           _ -> noMatch
         _ -> noMatch
+    Matcher.EnemyAttacksWithAnyTarget timing enemyAttackMatcher enemyMatcher ->
+      guardTiming timing $ \case
+        Window.EnemyAttacks details ->
+          andM
+            [ not <$> isAttackCancelled details
+            , enemyMatches (attackEnemy details) enemyMatcher
+            , enemyAttackMatches iid details enemyAttackMatcher
+            ]
+        _ -> noMatch
+    -- tolerate removed enemies, the attacker can be defeated mid-attack
     Matcher.EnemyAttacks timing whoMatcher enemyAttackMatcher enemyMatcher ->
       guardTiming timing $ \case
         Window.EnemyAttacks details -> case attackTarget details of
@@ -1596,7 +1827,7 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
             andM
               [ not <$> isAttackCancelled details
               , matchWho iid who whoMatcher
-              , matches (attackEnemy details) enemyMatcher
+              , enemyMatches (attackEnemy details) enemyMatcher
               , enemyAttackMatches iid details enemyAttackMatcher
               ]
           -- An asset attacked "as if it were an engaged investigator" (Dogs of
@@ -1610,7 +1841,7 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
               , aid <=~> AssetAt (locationWithInvestigator iid)
               , not <$> isAttackCancelled details
               , matchWho iid iid whoMatcher
-              , matches (attackEnemy details) enemyMatcher
+              , enemyMatches (attackEnemy details) enemyMatcher
               , enemyAttackMatches iid details enemyAttackMatcher
               ]
           _ -> noMatch
@@ -1621,7 +1852,7 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
           SingleAttackTarget (InvestigatorTarget who) ->
             andM
               [ matchWho iid who whoMatcher
-              , matches (attackEnemy details) enemyMatcher
+              , enemyMatches (attackEnemy details) enemyMatcher
               , enemyAttackMatches iid details enemyAttackMatcher
               ]
           SingleAttackTarget (AssetTarget aid) ->
@@ -1629,17 +1860,18 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
               [ not . settingsStrictAsIfAt <$> getSettings
               , aid <=~> AssetAt (locationWithInvestigator iid)
               , matchWho iid iid whoMatcher
-              , matches (attackEnemy details) enemyMatcher
+              , enemyMatches (attackEnemy details) enemyMatcher
               , enemyAttackMatches iid details enemyAttackMatcher
               ]
           _ -> noMatch
         _ -> noMatch
+    -- tolerate removed enemies, your attack often defeats them before the window
     Matcher.EnemyAttacked timing whoMatcher sourceMatcher enemyMatcher ->
       guardTiming timing $ \case
         Window.EnemyAttacked who source' enemyId ->
           andM
             [ matchWho iid who whoMatcher
-            , matches enemyId enemyMatcher
+            , enemyMatches enemyId enemyMatcher
             , sourceMatches source' sourceMatcher
             ]
         _ -> noMatch
@@ -1648,16 +1880,17 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
         Window.SuccessfulAttackEnemy who source' enemyId _ -> do
           andM
             [ matchWho iid who whoMatcher
-            , matches enemyId enemyMatcher
+            , enemyMatches enemyId enemyMatcher
             , sourceMatches source' sourceMatcher
             ]
         _ -> noMatch
     Matcher.EnemyEvadedSuccessfully timing whoMatcher sourceMatcher enemyMatcher ->
       guardTiming timing $ \case
         Window.SuccessfulEvadeEnemy who source' enemyId _ -> do
+          -- tolerate removed enemies, Kymani's ability discards them mid-evade
           andM
             [ matchWho iid who whoMatcher
-            , matches enemyId enemyMatcher
+            , enemyMatches enemyId enemyMatcher
             , sourceMatches source' sourceMatcher
             ]
         _ -> noMatch
@@ -1741,6 +1974,10 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
       Window.ResolvesTreachery who treacheryId ->
         andM [matchWho iid who whoMatcher, treacheryId <=~> IncludeOutOfPlayTreachery treacheryMatcher]
       _ -> noMatch
+    Matcher.ResolvesStory timing whoMatcher storyMatcher -> guardTiming timing $ \case
+      Window.ResolvesStory who storyId ->
+        andM [matchWho iid who whoMatcher, storyId <=~> storyMatcher]
+      _ -> noMatch
     Matcher.ResolvesChaosToken timing whoMatcher tokenMatcher -> guardTiming timing $ \case
       Window.ResolvesChaosToken who token ->
         andM [matchWho iid who whoMatcher, matchChaosToken who token tokenMatcher]
@@ -1755,6 +1992,11 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
         Window.IgnoreChaosToken who token ->
           andM [matchWho iid who whoMatcher, matchChaosToken who token tokenMatcher]
         _ -> noMatch
+    Matcher.ChaosTokenSealedOn timing whoMatcher tokenMatcher ->
+      guardTiming timing $ \case
+        Window.ChaosTokenSealedOn who token ->
+          andM [matchWho iid who whoMatcher, matchChaosToken who token tokenMatcher]
+        _ -> noMatch
     Matcher.ChaosTokenSealed timing whoMatcher tokenMatcher ->
       guardTiming timing $ \case
         Window.ChaosTokenSealed who token ->
@@ -1762,9 +2004,18 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
         _ -> noMatch
     Matcher.ChaosTokenReleased timing whoMatcher tokenMatcher ->
       guardTiming timing $ \case
-        Window.ChaosTokenReleased who token ->
+        Window.ChaosTokenReleased (InvestigatorTarget who) token ->
           andM [matchWho iid who whoMatcher, matchChaosToken who token tokenMatcher]
         _ -> noMatch
+    Matcher.ChaosTokenReleasedFrom timing targetMatcher tokenMatcher ->
+      guardTiming timing $ \case
+        Window.ChaosTokenReleased target token ->
+          andM [targetMatches target targetMatcher, matchChaosToken iid token tokenMatcher]
+        _ -> noMatch
+    Matcher.CardRescued timing whoMatcher cardMatcher -> guardTiming timing $ \case
+      Window.CardRescued who card ->
+        andM [matchWho iid who whoMatcher, pure $ cardMatch card cardMatcher]
+      _ -> noMatch
     Matcher.AddedToVictory timing mWhoMatcher cardMatcher -> guardTiming timing $ \case
       Window.AddedToVictory mWho card ->
         andM
@@ -1891,10 +2142,17 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
             , defeatedByMatches defeatedBy defeatedByMatcher
             ]
         _ -> noMatch
-    Matcher.EnemyFlipped timing enemyMatcher ->
+    Matcher.EnemyFlipped timing whoMatcher enemyMatcher ->
       guardTiming timing $ \case
-        Window.EnemyFlipped enemyId ->
-          matches enemyId enemyMatcher
+        Window.EnemyFlipped (Just who) enemyId ->
+          andM [matchWho iid who whoMatcher, matches enemyId enemyMatcher]
+        {- No flipper: an act or a card turned the enemy over, so there is no "you"
+        for the window to be about and only a seat-agnostic matcher can fire. Without
+        this split a Forced "after you flip this enemy" matches every seat and the
+        GroupLimit PerWindow default silently hands it to an arbitrary one. #6062 -}
+        Window.EnemyFlipped Nothing enemyId
+          | whoMatcher == Matcher.Anyone ->
+              matches enemyId enemyMatcher
         _ -> noMatch
     Matcher.EnemyEnters timing whereMatcher enemyMatcher ->
       guardTiming timing $ \case
@@ -1946,12 +2204,19 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
         | timing == #after ->
             andM [matchWho iid iid' whoMatcher, sourceMatches source' sourceMatcher]
       _ -> noMatch
+    Matcher.InvestigatorDealtDamageOrHorror timing sourceMatcher whoMatcher -> guardTiming timing $ \case
+      Window.DealtDamage source' _ (InvestigatorTarget iid') _ ->
+        andM [matchWho iid iid' whoMatcher, sourceMatches source' sourceMatcher]
+      Window.DealtHorror source' (InvestigatorTarget iid') _ ->
+        andM [matchWho iid iid' whoMatcher, sourceMatches source' sourceMatcher]
+      _ -> noMatch
     -- FAQ (2.12): "you" being dealt damage/horror also covers assets you control, so
     -- an attack soaked entirely by an ally still counts. TakeDamage/TakeHorror carry
     -- the total dealt to the investigator however it was assigned, and are raised
-    -- alongside the per-target DealtDamage/DealtHorror windows. Damage dealt straight
-    -- to an asset (Guard Dog) raises no investigator TakeDamage, so it stays unmatched
-    -- and self-damaging assets (Ancient Relic) cannot retrigger themselves.
+    -- alongside the per-target DealtDamage/DealtHorror windows -- including for damage
+    -- dealt straight to an asset (Field Agent's horror cost, #5496), which Asset.Runner
+    -- raises for the controller. Assets that damage themselves in response to "you"
+    -- being dealt damage (Ancient Relic) must exclude their own source.
     Matcher.DealtDamage timing sourceMatcher whoMatcher -> guardTiming timing $ \case
       Window.DealtDamage source' _ (InvestigatorTarget iid') _ ->
         andM [matchWho iid iid' whoMatcher, sourceMatches source' sourceMatcher]
@@ -1993,12 +2258,19 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
             , sourceMatches source' sourceMatcher
             ]
         _ -> noMatch
+    Matcher.EnemyDealsDamage timing enemyMatcher -> guardTiming timing $ \case
+      Window.DealtDamage source' _ _ _
+        | not (isBasicActionSource source') ->
+            sourceMatches source' (Matcher.SourceIsEnemy enemyMatcher)
+      _ -> noMatch
     Matcher.EnemyDealtDamage timing damageEffectMatcher enemyMatcher sourceMatcher ->
       guardTiming timing $ \case
         Window.DealtDamage source' damageEffect (EnemyTarget eid) _ ->
           andM
             [ damageEffectMatches damageEffect damageEffectMatcher
-            , elem eid <$> select enemyMatcher
+            , -- the after-window opens once the damage has landed, so a lethal hit has
+              -- already discarded the enemy -- but it was still dealt damage, #5682
+              enemyMatches eid enemyMatcher
             , sourceMatches source' sourceMatcher
             ]
         _ -> noMatch
@@ -2007,7 +2279,7 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
         Window.DealtExcessDamage source' damageEffect (EnemyTarget eid) _ ->
           andM
             [ damageEffectMatches damageEffect damageEffectMatcher
-            , elem eid <$> select enemyMatcher
+            , enemyMatches eid enemyMatcher
             , sourceMatches source' sourceMatcher
             ]
         _ -> noMatch
@@ -2037,18 +2309,27 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
             , gameValueMatches n valueMatcher
             ]
         _ -> noMatch
-    Matcher.WouldDiscoverClues timing whoMatcher whereMatcher valueMatcher ->
+    Matcher.WouldDiscoverClues timing whoMatcher whereMatcher valueMatcher sourceMatcher ->
       guardTiming timing $ \case
-        Window.WouldDiscoverClues who lid _ _ n ->
+        Window.WouldDiscoverClues who lid _ source' n ->
           andM
             [ matchWho iid who (Matcher.replaceThatLocation lid whoMatcher)
             , locationMatches iid source window' lid whereMatcher
             , gameValueMatches n valueMatcher
+            , sourceMatches source' sourceMatcher
             ]
         _ -> noMatch
     Matcher.GainsClues timing whoMatcher valueMatcher -> guardTiming timing $ \case
       Window.GainsClues who _ n ->
         andM [matchWho iid who whoMatcher, gameValueMatches n valueMatcher]
+      _ -> noMatch
+    Matcher.GainsActions timing whoMatcher sourceMatcher valueMatcher -> guardTiming timing $ \case
+      Window.GainsActions who source' n ->
+        andM
+          [ matchWho iid who whoMatcher
+          , gameValueMatches n valueMatcher
+          , sourceMatches source' sourceMatcher
+          ]
       _ -> noMatch
     Matcher.GainsResources timing whoMatcher sourceMatcher valueMatcher -> guardTiming timing $ \case
       Window.GainsResources who source' n ->
@@ -2108,6 +2389,16 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
           andM
             [ matchWho iid who whoMatcher
             , deckMatch iid deck $ Matcher.replaceThatInvestigator who deckMatcher
+            ]
+        _ -> noMatch
+    Matcher.WouldDrawCardFrom timing whoMatcher deckMatcher sourceMatcher ->
+      guardTiming timing $ \case
+        Window.WouldDrawCard who _ deck ->
+          andM
+            [ matchWho iid who whoMatcher
+            , deckMatch iid deck $ Matcher.replaceThatInvestigator who deckMatcher
+            , field InvestigatorDrawing who
+                >>= maybe noMatch ((`sourceMatches` sourceMatcher) . cardDrawSource)
             ]
         _ -> noMatch
     Matcher.WouldDrawExactlyOneCard timing whoMatcher deckMatcher ->
@@ -2177,6 +2468,13 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
     Matcher.AssetEntersPlay timing assetMatcher -> guardTiming timing $ \case
       Window.EnterPlay (AssetTarget aid) -> elem aid <$> select assetMatcher
       _ -> noMatch
+    -- The WHO comes from the payload. Running an investigator matcher over the
+    -- asset instead would offer a location-only `Who` to every seat (#5685/#6013),
+    -- and the asset has already left play by the time this fires.
+    Matcher.AssetFlippedFacedown timing whoMatcher assetMatcher -> guardTiming timing $ \case
+      Window.AssetFlippedFacedown who aid ->
+        andM [matchWho iid who whoMatcher, elem aid <$> select assetMatcher]
+      _ -> noMatch
     Matcher.AssetLeavesPlay timing assetMatcher -> guardTiming timing $ \case
       Window.LeavePlay (AssetTarget aid) -> elem aid <$> select assetMatcher
       _ -> noMatch
@@ -2201,7 +2499,11 @@ windowMatches iid rawSource window'@(windowTiming &&& windowType -> (timing', wT
               useLastKnownLocation (EnemyAt inner) = EnemyWasAt inner
               useLastKnownLocation other = other
              in
-              elem eid <$> select (over biplate (transform useLastKnownLocation) enemyMatcher)
+              -- The enemy has already left play by the time this fires, so the
+              -- default in-play zone filter would drop it
+              elem eid
+                <$> select
+                  (IncludeOutOfPlayEnemy $ over biplate (transform useLastKnownLocation) enemyMatcher)
       Window.LeavePlay (EnemyTarget eid) -> elem eid <$> select enemyMatcher
       _ -> noMatch
     Matcher.Explored timing whoMatcher fromLocationMatcher resultMatcher -> guardTiming timing $ \case

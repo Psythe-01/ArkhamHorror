@@ -117,6 +117,7 @@ taskForce =
                 $ YourLocation
                 <> LocationWithDiscoverableCluesBy (affectsOthers $ InvestigatorAt YourLocation)
             ]
+    , cdTags = [discoversCluesTag]
     }
 
 tinker :: CardDef
@@ -206,7 +207,6 @@ uncannyGrowth =
           , Keyword.Bonded 1 "10060"
           , Keyword.Bonded 1 "10061"
           ]
-    , cdLevel = Nothing
     }
 
 controlVariable :: CardDef
@@ -219,6 +219,7 @@ controlVariable =
           $ Criteria.DuringSkillTest SkillTestAtYourLocation
           <> canDiscoverCluesAtYourLocation
     , cdFastWindow = Just $ RevealChaosToken #after Anyone #curse
+    , cdTags = [discoversCluesTag]
     }
 
 testingSprint :: CardDef
@@ -289,6 +290,7 @@ confound3 =
     , cdActions = #parley
     , cdCriteria = Just $ exists $ EnemyAt YourLocation <> EnemyWithEvade
     , cdLevel = Just 3
+    , cdTags = [discoversCluesTag]
     }
 
 bankJob :: CardDef
@@ -347,6 +349,7 @@ vamp =
     , cdCardTraits = setFromList [Trick]
     , cdActions = #parley
     , cdCriteria = Just $ exists (EnemyAt YourLocation <> CanParleyEnemy You)
+    , cdTags = [discoversCluesTag]
     }
 
 snitch2 :: CardDef
@@ -360,7 +363,7 @@ snitch2 =
           $ exists
           $ LocationWithDiscoverableCluesBy You
           <> oneOf [YourLocation, ConnectedFrom NotForMovement YourLocation]
-    , cdTags = ["parley"]
+    , cdTags = ["parley", discoversCluesTag]
     , cdLevel = Just 2
     }
 
@@ -383,6 +386,7 @@ vamp3 =
     , cdActions = #parley
     , cdCriteria = Just $ exists (EnemyAt YourLocation <> CanParleyEnemy You)
     , cdLevel = Just 3
+    , cdTags = [discoversCluesTag]
     }
 
 stirThePot5 :: CardDef
@@ -503,7 +507,7 @@ spectralRazor2 =
     { cdSkills = [#willpower, #combat, #wild]
     , cdCardTraits = singleton Spell
     , cdActions = #fight
-    , cdCriteria = Just $ exists $ oneOf [CanFightEnemy ThisCard, CanEngageEnemy ThisCard]
+    , cdCriteria = Just $ oneOf [Criteria.canFightSomething ThisCard, exists $ CanEngageEnemy ThisCard]
     , cdOverrideActionPlayableIfCriteriaMet = True
     , cdLevel = Just 2
     }
@@ -618,6 +622,12 @@ dawnStar1 =
   (event "10131" "Dawn Star" 1 Neutral)
     { cdSkills = [#wild]
     , cdCardTraits = setFromList [Ritual, Blessed]
-    , cdFastWindow = Just $ RevealChaosTokensDuringSkillTest #after Anyone SkillTestAtYourLocation #curse
+    , cdFastWindow =
+        Just
+          $ RevealChaosTokensDuringSkillTest
+            #after
+            Anyone
+            (SkillTestAtYourLocation <> SkillTestOfInvestigator (affectsOthers Anyone))
+            #curse
     , cdLevel = Just 1
     }

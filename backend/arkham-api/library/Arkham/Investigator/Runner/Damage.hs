@@ -30,8 +30,8 @@ import Arkham.Action (Action)
 import Arkham.Action qualified as Action
 import Arkham.Action.Additional
 import Arkham.Actions (actionsToList)
-import Arkham.Asset.Cards qualified as Assets
-import Arkham.Asset.Types (Field (..))
+import Arkham.Asset.Types (Asset, Field (..))
+import Arkham.Attack.Types (AttackTarget (..), EnemyAttackDetails (..))
 import Arkham.Campaign.Option
 import Arkham.CampaignLog
 import Arkham.Campaigns.EdgeOfTheEarth.Seal
@@ -57,7 +57,7 @@ import Arkham.Event.Types (Field (..))
 import Arkham.Fight.Types
 import {-# SOURCE #-} Arkham.Game (asIfTurn, withoutCanModifiers)
 import Arkham.Game.Settings (activeUltimatumsAndBoons, settingsStrictAsIfAt)
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers
 import Arkham.Helpers.Ability (
   getAbilityLimit,
@@ -164,7 +164,6 @@ import Arkham.Modifier qualified as Modifier
 import Arkham.Movement
 import Arkham.Phase
 import Arkham.Placement
-import Arkham.Plural
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.ScenarioLogKey
@@ -176,7 +175,6 @@ import Arkham.Slot
 import Arkham.Timing qualified as Timing
 import Arkham.Token
 import Arkham.Token qualified as Token
-import Arkham.Treachery.Cards qualified as Treacheries
 import Arkham.Treachery.Types (Field (..))
 import Arkham.UltimatumsAndBoons.Types (Ultimatum (..), UltimatumOrBoon (..))
 import Arkham.Window (Window (..), defaultWindows, mkAfter, mkWhen, mkWindow, primaryWindowTarget)
@@ -212,7 +210,7 @@ removeInvestigatorTokens token n a = case token of
   _ -> pure $ a & tokensL %~ subtractTokens token n
 
 handleInvestigatorIsDefeated a@InvestigatorAttrs {..} source iid = do
-  isLead <- (== iid) <$> getLead
+  isLead <- (== Just iid) <$> getRecordedLead
   modifiedHealth <- field InvestigatorHealth (toId a)
   modifiedSanity <- field InvestigatorSanity (toId a)
   let
@@ -235,12 +233,18 @@ handleInvestigatorIsDefeated a@InvestigatorAttrs {..} source iid = do
 
   when chooseTrauma do
     Choose.chooseOneM iid $ withI18n do
-      Choose.labeled' "sufferPhysicalTrauma" $ Lifted.sufferPhysicalTrauma iid 1
-      Choose.labeled' "sufferMentalTrauma" $ Lifted.sufferMentalTrauma iid 1
+      Choose.labeled "sufferPhysicalTrauma" $ Lifted.sufferPhysicalTrauma iid 1
+      Choose.labeled "sufferMentalTrauma" $ Lifted.sufferMentalTrauma iid 1
+
+  {- Only the choose-which branch above suffers its trauma as a message, so the
+  single-kind case raises the window here. Ahead of the elimination messages, so
+  anything watching for it still has this investigator's cards in play. -}
+  traumaWindow <- checkWindows [mkAfter $ Window.SufferedTrauma iid physicalTrauma mentalTrauma]
 
   pushAll
     $ CheckTrauma iid
-    : [ChooseLeadInvestigator | isLead]
+    : [traumaWindow | not chooseTrauma, physicalTrauma > 0 || mentalTrauma > 0]
+      <> [ChooseLeadInvestigator | isLead]
       <> [InvestigatorKilled (toSource a) iid | killed]
       <> [BecomeHomunculus iid | not killed && becomeHomunculus]
       <> [InvestigatorWhenEliminated (toSource a) iid Nothing]
@@ -281,9 +285,26 @@ handleInvestigatorEliminated a@InvestigatorAttrs {..} iid = do
     isNotEliminatedChoice = \case
       TargetLabel _ msgs -> none isAttackingThisInvestigator msgs && none isSelfDiscard msgs
       _ -> True
-  let removeEliminatedChoices = filter isNotEliminatedChoice
+    -- A massive attack still has work to do when one of its targets leaves.
+    -- Keep the attack (and its when-attacks abilities), removing only that
+    -- investigator from its targets instead of dropping the whole choice.
+    keepEliminatedChoice choice = case choice of
+      TargetLabel target [EnemyAttack details] -> case details.target of
+        MassiveAttackTargets targets -> do
+          let remaining = filter (not . isTarget iid) targets
+          guard $ notNull remaining
+          pure $ TargetLabel target [EnemyAttack details {attackTarget = MassiveAttackTargets remaining}]
+        _ -> guard (isNotEliminatedChoice choice) $> choice
+      _ -> guard (isNotEliminatedChoice choice) $> choice
+    removeEliminatedChoices = mapMaybe keepEliminatedChoice
+    isAttackChoice = \case
+      TargetLabel _ [EnemyAttack _] -> True
+      _ -> False
+  leadPlayer <- getLeadPlayer
   lift $ mapQueue \case
-    Ask who (ChooseOneAtATime choices) -> Ask who (ChooseOneAtATime $ removeEliminatedChoices choices)
+    Ask who (ChooseOneAtATime choices) ->
+      let owner = if who == investigatorPlayerId && any isAttackChoice choices then leadPlayer else who
+       in Ask owner (ChooseOneAtATime $ removeEliminatedChoices choices)
     Ask who (ChooseN n choices) -> Ask who (ChooseN n $ removeEliminatedChoices choices)
     other -> other
   pure
@@ -291,6 +312,9 @@ handleInvestigatorEliminated a@InvestigatorAttrs {..} iid = do
     & (tokensL %~ (removeAllTokens Clue . removeAllTokens Resource))
     & (keysL .~ mempty)
     & (handL .~ mempty)
+    -- with the hand: a dream record that outlives the scenario holds a CardId whose
+    -- registry entry ResetGame wipes, and `getCard` on it is a hard error
+    & (dreamingCardsL .~ mempty)
     & (discardL .~ mempty)
     & (deckL .~ mempty)
     & (eliminatedL .~ True)
@@ -309,15 +333,17 @@ handleInvestigatorDamageEnemy a@InvestigatorAttrs {..} iid eid source = do
   cannotDamage <- hasModifier iid CannotDealDamage
   unless cannotDamage $ do
     damage <- damageValueFor 1 iid DamageForEnemy
-    -- For a basic attack, attribute the damage to the investigator (for
-    -- damage-dealt windows) while preserving the underlying ability source so
-    -- gating modifiers like CannotBeDamagedByPlayerSourcesExcept
-    -- (SourceIsAbility BasicAbility) still see the basic-ability exception.
+    -- Attribute the damage to the attacker (for damage-dealt windows and
+    -- SourceUsedBy) while preserving the underlying ability source so gating
+    -- modifiers like CannotBeDamagedByPlayerSourcesExcept (SourceIsAbility
+    -- BasicAbility) still see the basic-ability exception. Without the wrapper
+    -- SourceUsedBy has to guess the attacker from the active investigator,
+    -- which is wrong whenever that has been switched (issue #5530).
     let
       source' =
         case source of
-          AbilitySource s 100 -> UseAbilitySource iid s 100
-          UseAbilitySource _ s 100 -> UseAbilitySource iid s 100
+          AbilitySource s idx -> UseAbilitySource iid s idx
+          UseAbilitySource _ s idx -> UseAbilitySource iid s idx
           _ -> source
     push $ Msg.DealDamage (EnemyTarget eid) $ attack source' damage
   pure a
@@ -700,8 +726,12 @@ assignDamageToSingleTarget a@InvestigatorAttrs {..} iid source matcher health sa
         , continue h s (InvestigatorTarget hank)
         ]
   assetsWithCounts <- for damageableAssets $ \asset -> do
-    health' <- fieldMap AssetRemainingHealth (fromMaybe 0) asset
-    sanity' <- fieldMap AssetRemainingSanity (fromMaybe 0) asset
+    -- No printed health/sanity means an unlimited soak, but only for the type this
+    -- asset was actually offered for -- see withSoakCapacity.
+    let unlimitedHealth = if asset `member` healthDamageableAssets then health else 0
+    let unlimitedSanity = if asset `member` sanityDamageableAssets then sanity else 0
+    health' <- fieldMap AssetRemainingHealth (fromMaybe unlimitedHealth) asset
+    sanity' <- fieldMap AssetRemainingSanity (fromMaybe unlimitedSanity) asset
     pure (asset, (health', sanity'))
   investigatorsWithCounts <- for damageableInvestigators $ \hank -> do
     health' <- field InvestigatorRemainingHealth hank
@@ -738,6 +768,14 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
         healthDamageableAssets <-
           toList <$> getHealthDamageableAssets iid matcher source health damageTargets horrorTargets
         healthDamageableInvestigators <- select $ InvestigatorCanBeAssignedDamageBy iid
+        -- Composure assets (Moxie, Plucky, Combat Training, ...) read "non-direct
+        -- damage/horror must be assigned to this before it can be assigned to your
+        -- investigator card". They gate only your own card -- other assets and other
+        -- investigators stay available -- and they do so under every strategy, not
+        -- just DamageAny, so compute it once here off the unfiltered damageable set.
+        blockingDamageAssets <-
+          filterM (`hasModifier` NonDirectDamageMustBeAssignToThisFirst) healthDamageableAssets
+        let selfDamageBlocked = notNull blockingDamageAssets
         let
           assignRestOfHealthDamage rest =
             InvestigatorDoAssignDamage investigatorId source strategy matcher rest sanity
@@ -766,18 +804,26 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
         let
           assetsFirst amatcher = do
             matchingAssets <- select $ mapOneOf AssetWithId healthDamageableAssets <> amatcher
-            healthDamageableAssets' <-
-              mapMaybe (\(x, mb) -> (x,) <$> mb) <$> forToSnd matchingAssets (field AssetRemainingHealth)
+            healthDamageableAssets' <- withSoakCapacity AssetRemainingHealth health matchingAssets
+            -- Nothing matched the "assign to these first" clause and Composure has
+            -- gated your card, so offer the Composure assets: the damage still has
+            -- to land somewhere.
+            offeredAssets <-
+              if null healthDamageableAssets' && selfDamageBlocked
+                then
+                  withSoakCapacity AssetRemainingHealth health blockingDamageAssets
+                else pure healthDamageableAssets'
             let
+              offerSelf = null healthDamageableAssets' && not selfDamageBlocked
               targetCount =
                 if null healthDamageableAssets'
-                  then 1 + length healthDamageableInvestigators
+                  then (if offerSelf then 1 else 0) + length healthDamageableInvestigators + length offeredAssets
                   else length healthDamageableAssets'
               applyAll = targetCount == 1
             pure
-              $ [damageInvestigator iid applyAll | null healthDamageableAssets']
+              $ [damageInvestigator iid applyAll | offerSelf]
               <> map (`damageInvestigator` applyAll) healthDamageableInvestigators
-              <> map (\(x, n) -> damageAsset x (n >= health && applyAll)) healthDamageableAssets'
+              <> map (\(x, n) -> damageAsset x (n >= health && applyAll)) offeredAssets
           go = \case
             AmongInvestigators imatcher -> do
               iids <- select imatcher
@@ -785,34 +831,40 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
               -- wish" and is *not* direct, so each point can also be soaked by an
               -- asset controlled by one of those investigators. Offer one point at a
               -- time across every matched investigator and their damageable assets.
-              soakAssets <-
-                fmap (toList . mconcat)
-                  $ for iids \i -> getHealthDamageableAssets i matcher source health damageTargets horrorTargets
+              -- Each investigator's own Composure asset gates only their own card, so
+              -- keep the soakable assets grouped per investigator to test them.
+              perInvestigator <- for iids \i -> do
+                soak <- toList <$> getHealthDamageableAssets i matcher source health damageTargets horrorTargets
+                blocked <- anyM (`hasModifier` NonDirectDamageMustBeAssignToThisFirst) soak
+                pure (i, soak, blocked)
+              let soakAssets = concatMap (\(_, soak, _) -> soak) perInvestigator
               pure $ case (iids, soakAssets) of
                 ([], _) -> []
                 ([iid'], []) -> [damageInvestigator iid' True]
                 _ ->
-                  [damageInvestigator iid' False | iid' <- iids]
+                  [damageInvestigator iid' False | (iid', _, False) <- perInvestigator]
                     <> [damageAsset aid False | aid <- soakAssets]
             DamageAssetsFirst amatcher -> assetsFirst amatcher
             DamageAndHorrorAssetsFirst amatcher -> assetsFirst amatcher
             HorrorAssetsFirst _ -> do
+              -- "Horror must be assigned to <assets> first" says nothing about damage,
+              -- so your own card stays available here -- unless a Composure asset is
+              -- soaking, which gates it for damage too.
               let
                 targetCount =
                   if null healthDamageableAssets
-                    then 1 + length healthDamageableInvestigators
+                    then (if selfDamageBlocked then 0 else 1) + length healthDamageableInvestigators
                     else length healthDamageableAssets
                 applyAll = targetCount == 1
               pure
-                $ [damageInvestigator iid applyAll]
+                $ [damageInvestigator iid applyAll | not selfDamageBlocked]
                 <> map (`damageInvestigator` applyAll) healthDamageableInvestigators
                 <> map (`damageAsset` applyAll) healthDamageableAssets
             DamageDirect -> pure [damageInvestigator iid True]
             DamageFromHastur -> go DamageAny
             DamageAnyDeferred -> go DamageAny
             DamageAny -> do
-              healthDamageableAssets' <-
-                mapMaybe (\(x, mb) -> (x,) <$> mb) <$> forToSnd healthDamageableAssets (field AssetRemainingHealth)
+              healthDamageableAssets' <- withSoakCapacity AssetRemainingHealth health healthDamageableAssets
               mustBeAssignedDamage <-
                 healthDamageableAssets' & filterM \(aid, _) -> do
                   mods <- getModifiers aid
@@ -851,9 +903,9 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
               pure
                 $ if null validAssets
                   then
-                    damageInvestigator iid False
-                      : map (`damageAsset` False) healthDamageableAssets
-                        <> map (`damageInvestigator` False) healthDamageableInvestigators
+                    [damageInvestigator iid False | not selfDamageBlocked]
+                      <> map (`damageAsset` False) healthDamageableAssets
+                      <> map (`damageInvestigator` False) healthDamageableInvestigators
                   else map (`damageAsset` False) validAssets
             SingleTarget -> error "handled elsewhere"
             DamageEvenly -> error "handled elsewhere"
@@ -865,6 +917,10 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
         sanityDamageableAssets <-
           toList <$> getSanityDamageableAssets iid matcher source sanity damageTargets horrorTargets
         sanityDamageableInvestigators <- select $ InvestigatorCanBeAssignedHorrorBy iid
+        -- See the health branch: Composure gates your own card under every strategy.
+        blockingHorrorAssets <-
+          filterM (`hasModifier` NonDirectHorrorMustBeAssignToThisFirst) sanityDamageableAssets
+        let selfHorrorBlocked = notNull blockingHorrorAssets
         let
           assignRestOfSanityDamage rest =
             InvestigatorDoAssignDamage investigatorId source strategy matcher health rest
@@ -901,40 +957,52 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
           horrorAssetsFirst amatcher = do
             sanityDamageableAssets' <- select $ mapOneOf AssetWithId sanityDamageableAssets <> amatcher
             let
+              -- See the health branch: fall back to the Composure assets when nothing
+              -- matched, so the horror always has somewhere to go.
+              offeredAssets =
+                if null sanityDamageableAssets' && selfHorrorBlocked
+                  then blockingHorrorAssets
+                  else sanityDamageableAssets'
+              offerSelf = null sanityDamageableAssets' && not selfHorrorBlocked
               targetCount =
                 if null sanityDamageableAssets'
-                  then 1 + length sanityDamageableInvestigators
+                  then (if offerSelf then 1 else 0) + length sanityDamageableInvestigators + length offeredAssets
                   else length sanityDamageableAssets'
               applyAll = targetCount == 1
 
-            pure $ [damageInvestigator iid applyAll | null sanityDamageableAssets']
-              <> map (`damageAsset` applyAll) sanityDamageableAssets'
+            pure $ [damageInvestigator iid applyAll | offerSelf]
+              <> map (`damageAsset` applyAll) offeredAssets
               <> map (`damageInvestigator` applyAll) sanityDamageableInvestigators
           go = \case
             AmongInvestigators imatcher -> do
               iids <- select imatcher
               -- See the health branch: horror dealt "divided as they wish" is not
               -- direct, so allow soaking onto the matched investigators' assets.
-              soakAssets <-
-                fmap (toList . mconcat)
-                  $ for iids \i -> getSanityDamageableAssets i matcher source sanity damageTargets horrorTargets
+              -- Composure gates each investigator's own card, so keep the soakable
+              -- assets grouped per investigator to test them.
+              perInvestigator <- for iids \i -> do
+                soak <- toList <$> getSanityDamageableAssets i matcher source sanity damageTargets horrorTargets
+                blocked <- anyM (`hasModifier` NonDirectHorrorMustBeAssignToThisFirst) soak
+                pure (i, soak, blocked)
+              let soakAssets = concatMap (\(_, soak, _) -> soak) perInvestigator
               pure $ case (iids, soakAssets) of
                 ([], _) -> []
                 ([iid'], []) -> [damageInvestigator iid' True]
                 _ ->
-                  [damageInvestigator iid' False | iid' <- iids]
+                  [damageInvestigator iid' False | (iid', _, False) <- perInvestigator]
                     <> [damageAsset aid False | aid <- soakAssets]
             DamageAssetsFirst _ -> do
-              sanityDamageableAssets' <-
-                mapMaybe (\(x, mb) -> (x,) <$> mb) <$> forToSnd sanityDamageableAssets (field AssetRemainingSanity)
+              sanityDamageableAssets' <- withSoakCapacity AssetRemainingSanity sanity sanityDamageableAssets
               let
                 targetCount =
                   if null sanityDamageableAssets'
-                    then 1 + length sanityDamageableInvestigators
+                    then (if selfHorrorBlocked then 0 else 1) + length sanityDamageableInvestigators
                     else length sanityDamageableAssets'
                 applyAll = targetCount == 1
 
-              pure $ [damageInvestigator iid applyAll]
+              -- "Damage must be assigned to <assets> first" says nothing about horror,
+              -- so your own card stays available -- unless Composure is soaking.
+              pure $ [damageInvestigator iid applyAll | not selfHorrorBlocked]
                 <> map (\(x, n) -> damageAsset x (n >= sanity && applyAll)) sanityDamageableAssets'
                 <> map (`damageInvestigator` applyAll) sanityDamageableInvestigators
             HorrorAssetsFirst amatcher -> horrorAssetsFirst amatcher
@@ -967,9 +1035,9 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
               pure
                 $ if null validAssets
                   then
-                    damageInvestigator iid False
-                      : map (`damageAsset` False) sanityDamageableAssets
-                        <> map (`damageInvestigator` False) sanityDamageableInvestigators
+                    [damageInvestigator iid False | not selfHorrorBlocked]
+                      <> map (`damageAsset` False) sanityDamageableAssets
+                      <> map (`damageInvestigator` False) sanityDamageableInvestigators
                   else map (`damageAsset` False) validAssets
             SingleTarget -> error "handled elsewhere"
             DamageEvenly -> error "handled elsewhere"
@@ -991,7 +1059,7 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
       _ -> False
     targetCanAbsorb capacityField = \case
       InvestigatorTarget _ -> pure True
-      AssetTarget aid -> fieldMap capacityField (maybe False (> 0)) aid
+      AssetTarget aid -> fieldMap capacityField (maybe True (> 0)) aid
       _ -> pure False
     restrictToCurrent tokenType capacityField targets choices
       | not agony = pure choices
@@ -1009,7 +1077,7 @@ assignDamageDivided a@InvestigatorAttrs {..} iid source strategy matcher health 
   -- (yellow source-highlight), and with the totals label for the token counts.
   push
     $ questionWithSource source player
-    $ QuestionLabel (assignDamageTotalsLabel health sanity) Nothing
+    $ QuestionLabel (assignDamageTotalsLabel health sanity) []
     $ ChooseOne
     $ healthDamageMessages'
     <> sanityDamageMessages'
@@ -1041,15 +1109,16 @@ handleCheckDefeated a@InvestigatorAttrs {..} source = do
       windowMsg <- checkWindows [mkWhen $ Window.InvestigatorWouldBeDefeated defeatedBy (toId a)]
       pushAll
         [ windowMsg
-        , AssignDamage (InvestigatorTarget $ toId a)
+        , AssignDamage (InvestigatorTarget $ toId a) source
         , InvestigatorWhenDefeated source investigatorId
         ]
-    else push $ AssignDamage (InvestigatorTarget $ toId a)
+    else push $ AssignDamage (InvestigatorTarget $ toId a) source
 
   pure a
 
-handleAssignDamage a@InvestigatorAttrs {..} target = do
-  push $ AssignedDamage target investigatorAssignedHealthDamage investigatorAssignedSanityDamage
+handleAssignDamage a@InvestigatorAttrs {..} target source = do
+  push
+    $ AssignedDamage target source investigatorAssignedHealthDamage investigatorAssignedSanityDamage
   pure
     $ a
     & tokensL
@@ -1311,12 +1380,17 @@ handleInvestigatorWhenDefeated a@InvestigatorAttrs {..} source iid = do
 
 handleInvestigatorKilled a@InvestigatorAttrs {..} source iid = do
   unless investigatorDefeated do
-    isLead <- (== iid) <$> getLead
+    isLead <- (== Just iid) <$> getRecordedLead
     pushAll $ [ChooseLeadInvestigator | isLead] <> [Msg.InvestigatorDefeated source iid]
   pure $ a & defeatedL .~ True & endedTurnL .~ True & killedL .~ True
 
 handleSufferTrauma a@InvestigatorAttrs {..} iid physical mental = do
-  push $ CheckTrauma iid
+  {- The trauma window goes in front of 'CheckTrauma': the reaction belongs to the
+  trauma itself, and the check that follows may eliminate this investigator.
+  Trauma suffered on defeat does not come through here -- see
+  'handleInvestigatorIsDefeated', which applies it to the attrs directly. -}
+  traumaWindow <- checkWindows [mkAfter $ Window.SufferedTrauma iid physical mental]
+  pushAll $ [traumaWindow | physical > 0 || mental > 0] <> [CheckTrauma iid]
   pure $ a & physicalTraumaL +~ physical & mentalTraumaL +~ mental
 
 handleSetTrauma a@InvestigatorAttrs {..} iid physical mental = do
@@ -1335,6 +1409,17 @@ handleHealTrauma a@InvestigatorAttrs {..} iid physical mental = do
     $ a
     & (physicalTraumaL %~ max 0 . subtract physical)
     & (mentalTraumaL %~ max 0 . subtract mental)
+
+{- | Pair each asset with how much of this assignment it can still soak.
+
+An asset with no printed health (or sanity) that a modifier explicitly lets you
+assign to soaks without limit -- Enchanted Armor (2) piles the tokens on and
+tests against the total -- so report the whole amount instead of dropping it.
+-}
+withSoakCapacity
+  :: HasGame m => Field Asset (Maybe Int) -> Int -> [AssetId] -> m [(AssetId, Int)]
+withSoakCapacity fld amount aids =
+  map (second (fromMaybe amount)) <$> forToSnd aids (field fld)
 
 getHealthDamageableAssets
   :: HasGame m
@@ -1363,10 +1448,14 @@ getHealthDamageableAssets iid matcher source _ damageTargets horrorTargets = do
   -- For deferred assignment the tokens aren't placed yet, so AssetRemainingHealth
   -- still reads full. Drop assets already filled by damage assigned earlier in this
   -- same assignment (assigned is 0 for the immediate strategies, so they're unaffected).
+  -- No printed health means an unlimited soak, so it is never full -- see
+  -- withSoakCapacity.
   notFull <- flip filterM allAssets \aid -> do
-    remaining <- fieldMap AssetRemainingHealth (fromMaybe 0) aid
-    assigned <- field AssetAssignedHealthDamage aid
-    pure $ remaining - assigned > 0
+    field AssetRemainingHealth aid >>= \case
+      Nothing -> pure True
+      Just remaining -> do
+        assigned <- field AssetAssignedHealthDamage aid
+        pure $ remaining - assigned > 0
   pure $ setFromList $ filter (`notElem` excludes) notFull
 
 getSanityDamageableAssets
@@ -1394,11 +1483,14 @@ getSanityDamageableAssets iid matcher source _ damageTargets horrorTargets = do
       [] -> pure mempty
       xs -> select (AssetOneOf xs)
   -- See getHealthDamageableAssets: drop assets already filled by horror assigned
-  -- earlier in this same (deferred) assignment.
+  -- earlier in this same (deferred) assignment, and treat no printed sanity as an
+  -- unlimited soak.
   notFull <- flip filterM allAssets \aid -> do
-    remaining <- fieldMap AssetRemainingSanity (fromMaybe 0) aid
-    assigned <- field AssetAssignedSanityDamage aid
-    pure $ remaining - assigned > 0
+    field AssetRemainingSanity aid >>= \case
+      Nothing -> pure True
+      Just remaining -> do
+        assigned <- field AssetAssignedSanityDamage aid
+        pure $ remaining - assigned > 0
   pure $ setFromList $ filter (`notElem` excludes) notFull
 
 sourcePerformerHasModifier :: HasGame m => Source -> ModifierType -> m Bool

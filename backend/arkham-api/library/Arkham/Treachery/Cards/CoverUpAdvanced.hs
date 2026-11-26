@@ -5,7 +5,7 @@ import Arkham.Helpers.Window (discoveredClues)
 import Arkham.Matcher hiding (DiscoverClues)
 import Arkham.Matcher qualified as Matcher
 import Arkham.Token
-import Arkham.Treachery.Cards qualified as Cards
+import Arkham.Treachery.CardDefs.Standalone qualified as Cards
 import Arkham.Treachery.Import.Lifted
 
 newtype CoverUpAdvanced = CoverUpAdvanced TreacheryAttrs
@@ -21,7 +21,7 @@ instance HasAbilities CoverUpAdvanced where
       a
       1
       (OnSameLocation <> CluesOnThis (atLeast 1))
-      (freeReaction (Matcher.WouldDiscoverClues #when You YourLocation $ atLeast 1))
+      (freeReaction (Matcher.WouldDiscoverClues #when You YourLocation (atLeast 1) Matcher.AnySource))
       : [ restricted a 2 (CluesOnThis $ atLeast 1) $ forcedOnElimination iid
         | iid <- maybeToList a.owner
         ]

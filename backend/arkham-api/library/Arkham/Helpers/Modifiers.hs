@@ -8,7 +8,7 @@ import Arkham.Cost
 import Arkham.Effect.Window
 import Arkham.EffectMetadata
 import {-# SOURCE #-} Arkham.Game (Game)
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Ref
 import Arkham.Id
 import Arkham.Matcher.Types
@@ -77,6 +77,11 @@ getModifiers (toTarget -> target) = do
     filterF = if ignoreCanModifiers then notCanModifier else const True
   filter filterF . map modifierType <$> getModifiers' target
 
+getUnspendableActionCount :: HasGame m => InvestigatorId -> m Int
+getUnspendableActionCount iid = do
+  modifiers <- getModifiers iid
+  pure $ sum [max 0 n | CannotSpendLastActions n <- modifiers]
+
 getFullModifiers :: forall a m. (HasGame m, Targetable a) => a -> m [Modifier]
 getFullModifiers (toTarget -> target) = do
   ignoreCanModifiers <- getIgnoreCanModifiers
@@ -96,17 +101,61 @@ getModifiers' (toTarget -> BothTarget t1 t2) = do
 getModifiers' (toTarget -> target) = do
   allMods <- getAllModifiers
   let rawMods = findWithDefault [] ThisTarget allMods <> findWithDefault [] target allMods
-  if CannotReceiveModifiersFromPlayerSources `notElem` map modifierType rawMods
-    then pure rawMods
-    else
-      pure
-        $ filter
-          ( \m ->
-              modifierType m
-                == CannotReceiveModifiersFromPlayerSources
-                || not (isPlayerCardSource (modifierSource m))
-          )
-          rawMods
+  pure $ case scanSuppressions rawMods of
+    (False, False) -> rawMods
+    (noPlayerSources, noAssetSkillBonuses) ->
+      filter
+        ( \m ->
+            (not noPlayerSources || keepUnderNoPlayerSources m)
+              && (not noAssetSkillBonuses || not (isAssetPrintedSkillBonus m))
+        )
+        rawMods
+ where
+  keepUnderNoPlayerSources m =
+    modifierType m
+      == CannotReceiveModifiersFromPlayerSources
+      || not (isPlayerCardSource (modifierSource m))
+
+{- | One pass over a target's raw modifiers for the two source-scoped suppressions
+'getModifiers'' honours, as @(CannotReceiveModifiersFromPlayerSources,
+IgnoreSkillBonusesFromAssets)@.
+
+'getModifiers'' is the hottest read in the engine and the overwhelmingly common
+answer is @(False, False)@, where it hands the list straight back. So this is one
+strict traversal with nothing allocated per modifier and no second pass -- the
+filters below are only ever built when a marker is actually present.
+-}
+scanSuppressions :: [Modifier] -> (Bool, Bool)
+scanSuppressions = go False False
+ where
+  go !noPlayerSources !noAssetSkillBonuses = \case
+    [] -> (noPlayerSources, noAssetSkillBonuses)
+    m : ms -> case modifierType m of
+      CannotReceiveModifiersFromPlayerSources -> go True noAssetSkillBonuses ms
+      IgnoreSkillBonusesFromAssets -> go noPlayerSources True ms
+      _ -> go noPlayerSources noAssetSkillBonuses ms
+
+{- | A bonus to a skill /printed on an asset/: one the asset entity publishes onto
+its controller itself (@controllerGets@ and friends).
+
+Both halves are deliberately narrow; see 'IgnoreSkillBonusesFromAssets' for the
+full reading. The source must be exactly an @AssetSource@ -- no recursion, so
+@AbilitySource (AssetSource _) _@ does not match, and no 'SourceMatcher', which
+would re-enter 'getModifiers' from inside it -- and the modifier must carry no
+'modifierEffect', which is what separates an always-on printed bonus from one a
+window-modifier effect adds during an action. Only a POSITIVE value counts: a
+penalty is not a bonus.
+-}
+isAssetPrintedSkillBonus :: Modifier -> Bool
+isAssetPrintedSkillBonus m = case modifierSource m of
+  AssetSource _ | isNothing (modifierEffect m) -> isSkillBonus (modifierType m)
+  _ -> False
+ where
+  isSkillBonus = \case
+    SkillModifier _ n -> n > 0
+    ActionSkillModifier _ _ n -> n > 0
+    AnySkillValue n -> n > 0
+    _ -> False
 
 hasModifier
   :: (HasGame m, Targetable a) => a -> ModifierType -> m Bool
@@ -126,7 +175,7 @@ withoutModifiers :: (HasGame m, Targetable a) => a -> [ModifierType] -> m Bool
 withoutModifiers a ms = all (`notElem` ms) <$> getModifiers (toTarget a)
 
 toModifier :: (Sourceable a, HasGame m) => a -> ModifierType -> m Modifier
-toModifier a mType = Modifier (toSource a) mType False <$> sourceToMaybeCard a
+toModifier a mType = sourceToMaybeCard a <&> \mcard -> Modifier (toSource a) mType False mcard Nothing False False
 
 modifySelf
   :: ( Targetable target
@@ -137,7 +186,77 @@ modifySelf
   => target
   -> [ModifierType]
   -> m ()
-modifySelf target mods = tell . MonoidalMap . singletonMap (toTarget target) =<< toModifiers target mods
+-- Unconditional, so what it grants is the card's own printed text; 'printed'
+-- marks it and the client leaves it off the modifier panel. The conditional
+-- variants below deliberately do NOT mark it -- there, the modifier being
+-- present is what tells the player the condition is met.
+modifySelf target mods =
+  tell . MonoidalMap . singletonMap (toTarget target) . map asPrinted =<< toModifiers target mods
+
+{- | A self-modifier whose condition is the CALLER'S -- a @when@, an @unless@, a
+@for_@ over a @Maybe@, a @guard@ fused into the list. 'modifySelf' would mark
+these 'modifierPrinted', which is a lie: the modifier is only here because the
+condition holds, and that is precisely the news. Use this wherever the reason
+sits outside the call and 'modifySelfWhen' cannot take it.
+-}
+modifySelfConditional
+  :: (HasGame m, Sourceable a, Targetable a, MonadWriter (MonoidalMap Target [Modifier]) m)
+  => a
+  -> [ModifierType]
+  -> m ()
+modifySelfConditional target mods =
+  tell . MonoidalMap . singletonMap (toTarget target) =<< toModifiers target mods
+
+-- | The card prints this and always has it. See 'modifierPrinted'.
+asPrinted :: Modifier -> Modifier
+asPrinted m = m {modifierPrinted = True}
+
+{- | Bookkeeping that makes a composite entity and its parts one. See
+'modifierSubsumed'.
+-}
+asSubsumed :: Modifier -> Modifier
+asSubsumed m = m {modifierSubsumed = True}
+
+{- | Like 'modifyEach', for the modifiers a COMPOSITE entity puts on the cards it
+stands for. Marks them 'modifierSubsumed' so the client does not restate the
+encounter's own shape on each part -- see 'modifierSubsumed'.
+-}
+subsumeEach
+  :: ( HasGame m
+     , Sourceable source
+     , Targetable a
+     , MonadWriter (MonoidalMap Target [Modifier]) m
+     )
+  => source
+  -> [a]
+  -> [ModifierType]
+  -> m ()
+subsumeEach source xs mTypes = do
+  mods <- map asSubsumed <$> toModifiers source mTypes
+  tell $ MonoidalMap $ mapFromList $ map ((,mods) . toTarget) xs
+
+{- | Mark an enemy as a composite: it stands on the map for a group of enemy cards,
+and fighting or evading it means choosing one of that group instead. The @Cannot*@
+modifiers ride along so the card itself never appears on a target list of its own —
+they belong to 'InteractAsOneOf' and are set here rather than at each call site.
+-}
+interactAsOneOf
+  :: ( Targetable target
+     , Sourceable target
+     , HasGame m
+     , MonadWriter (MonoidalMap Target [Modifier]) m
+     )
+  => target
+  -> EnemyMatcher
+  -> m ()
+interactAsOneOf target matcher =
+  tell
+    . MonoidalMap
+    . singletonMap (toTarget target)
+    . map asSubsumed
+    =<< toModifiers
+      target
+      [InteractAsOneOf matcher, CannotBeAttacked, CannotBeEvaded, CannotBeDamaged]
 
 immuneToPlayerEffect :: [ModifierType]
 immuneToPlayerEffect =
@@ -163,6 +282,29 @@ immuneToPlayerEffects
   -> m ()
 immuneToPlayerEffects target = modifySelf target immuneToPlayerEffect
 
+{- | Enemies that are "immune to investigator actions": the fight, evade and
+engage actions cannot pick them, and nothing engages them either -- and so no
+attack of opportunity can come of it.
+
+'immuneToPlayerEffect' deliberately leaves basic abilities a way through, since
+an enemy immune to /player card/ effects (Feline Hybrid) can still be fought and
+evaded. This closes that door, so the two are meant to be used together. There is
+no parley entry because a parley action only exists if the enemy's own card grants
+one; @CannotParleyWith@ is an investigator-side modifier.
+-}
+immuneToAction :: [ModifierType]
+immuneToAction = [CannotBeAttacked, CannotBeEvaded, CannotBeEngaged, CannotBeDamaged]
+
+immuneToActions
+  :: ( Targetable target
+     , Sourceable target
+     , HasGame m
+     , MonadWriter (MonoidalMap Target [Modifier]) m
+     )
+  => target
+  -> m ()
+immuneToActions target = modifySelf target immuneToAction
+
 modifySelf1
   :: ( Targetable target
      , Sourceable target
@@ -172,7 +314,8 @@ modifySelf1
   => target
   -> ModifierType
   -> m ()
-modifySelf1 target mod1 = tell . MonoidalMap . singletonMap (toTarget target) =<< toModifiers target [mod1]
+modifySelf1 target mod1 =
+  tell . MonoidalMap . singletonMap (toTarget target) . map asPrinted =<< toModifiers target [mod1]
 
 modifySelfMaybe
   :: ( Targetable target
@@ -197,7 +340,12 @@ modifySelfWith
   -> (Modifier -> Modifier)
   -> [ModifierType]
   -> m ()
-modifySelfWith target f mods = tell . MonoidalMap . singletonMap (toTarget target) =<< toModifiersWith target f mods
+modifySelfWith target f mods =
+  tell
+    . MonoidalMap
+    . singletonMap (toTarget target)
+    . map asPrinted
+    =<< toModifiersWith target f mods
 
 modifySelfWhen
   :: ( Targetable target
@@ -424,6 +572,7 @@ maybeModifySelf
   -> MaybeT m [ModifierType]
   -> m ()
 maybeModifySelf a = tell . MonoidalMap . singletonMap (toTarget a) <=< modified a . fromMaybe [] <=< runMaybeT
+
 modified_
   :: ( Sourceable a
      , Targetable target
@@ -976,3 +1125,13 @@ everyoneGets
   :: (Sourceable source, HasGame m, MonadWriter (MonoidalMap Target [Modifier]) m)
   => source -> [ModifierType] -> m ()
 everyoneGets attrs = modifySelect attrs Anyone
+
+cannotEnterUnrevealed
+  :: ( HasField "revealed" a Bool
+     , HasField "id" a LocationId
+     , Sourceable a
+     , HasGame m
+     , MonadWriter (MonoidalMap Target [Modifier]) m
+     )
+  => a -> m ()
+cannotEnterUnrevealed a = unless a.revealed $ modifySelect a Anyone [CannotEnter a.id]

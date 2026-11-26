@@ -123,7 +123,7 @@
       "exhaust": "横置蒙福之刃以在混乱袋中加入1个{'{'}bless{'}'}标记 | 横置蒙福之刃以在混乱袋中加入{count}个{'{'}bless{'}'}标记"
     },
     "blessedBlade4": {
-      "exhaustForBless": "横置蒙福之刃以在混乱袋中加入1个{'{'}bless{'}'}标记 | 横置蒙福之刃以在混乱袋中加入{'{'}count{'}'}个{'{'}bless{'}'}标记"
+      "exhaustForBless": "横置蒙福之刃以在混乱袋中加入1个{'{'}bless{'}'}标记 | 横置蒙福之刃以在混乱袋中加入{count}个{'{'}bless{'}'}标记"
     },
     "bloodRite": {
       "gainResource": "获得1资源",
@@ -160,7 +160,9 @@
     "butterflySwords5": {
       "doNotFightAgain": "不再次进行攻击",
       "exhaustToDo1Damage": "横置蝴蝶对剑，以造成+1伤害",
-      "fightAgain": "再次进行攻击"
+      "fightAgain": "再次进行攻击",
+      "doNotExhaust": "不横置",
+      "exhaustForDamage": "横置蝴蝶对剑，以造成+1伤害"
     },
     "callForBackup": {
       "rogue": "{'{'}rogue{'}'}卡牌，你可以移动到一个连接地点",
@@ -736,7 +738,7 @@
       "top": "牌库顶{count}张"
     },
     "mysteriesRemain": {
-      "placeClue": "在你的所在地点上放置1个线索(从供应堆拿取。)"
+      "placeClue": "在你的所在地点上放置1个线索*(从供应堆拿取。)*"
     },
     "nathanielCho": {
       "elderSign": "{'{'}elderSign{'}'}:将你弃牌堆的一张事件卡返回你的手牌"
@@ -869,6 +871,10 @@
       "return": "将该_盟友_支援返回其拥有者手中",
       "draw": "其拥有者抽取3张卡牌"
     },
+    "protectingTheAnirniq2": {
+      "returnAssetToOwner": "将该_盟友_支援返回其拥有者手中",
+      "ownerDraws3": "其拥有者抽取3张卡牌"
+    },
     "protectiveIncantation1": {
       "discardProtectiveIncantation": "弃掉保护咒语",
       "spend1Resource": "花费1资源"
@@ -899,7 +905,9 @@
     },
     "ravenousMyconidNurturingStrain4": {
       "heal": "治愈饥饿霉菌上同等数量的伤害和/或恐惧",
-      "moveThatMuch": "从你所在地点的调查员或_盟友_支援身上，将同等数量的伤害和/或恐惧移动到饥饿霉菌上"
+      "moveThatMuch": "从你所在地点的调查员或_盟友_支援身上，将同等数量的伤害和/或恐惧移动到饥饿霉菌上",
+      "healFromMyconid": "治愈饥饿霉菌上同等数量的伤害和/或恐惧",
+      "moveDamageToMyconid": "从你所在地点的调查员或盟友支援身上，将同等数量的伤害和/或恐惧移动到饥饿霉菌上"
     },
     "rexMurphy": {
       "fail": "本次技能检定自动失败，以抽取3张卡牌"
@@ -1089,11 +1097,6 @@
       "moveToConnecting": "...移动到一个连接地点",
       "discoverClueAtTheirLocation": "...发现其所在地点的1个线索"
     },
-    "teachingsOfTheOrder": {
-      "defeatANon_elite_EnemyAtYourLocation": "击败一个你所在地点的非_精英_敌人",
-      "removeAFlood": "移除一个非_圣堂_地点的淹没标记",
-      "removeAllCurseTokensFromTheChaosBag": "从混乱袋中移除所有{'{'}curse{'}'}标记"
-    },
     "terribleSecret": {
       "keepRemainingCards": "保留剩余卡牌"
     },
@@ -1210,6 +1213,10 @@
     "unrelenting1": {
       "doneSealingTokens": "结束封印标记"
     },
+    "untimelyTransaction1": {
+      "noOnePays": "没有人打出",
+      "playCard": "打出该支援"
+    },
     "virgilGray": {
       "heal1HorrorFromVirgilGray": "治愈维吉尔·格雷的1点恐惧"
     },
@@ -1267,10 +1274,6 @@
     "bloodPact3": {
       "fastAdd1Doom": "{'{'}fast{'}'}在鲜血盟约上增加1个毁灭标记：你本次技能检定得到+3{'{'}combat{'}'}(每次检定仅限一次。)",
       "fastAdd1Doom2": "{'{'}fast{'}'}在鲜血盟约上增加1个毁灭标记：你本次技能检定得到+3{'{'}willpower{'}'}(每次检定仅限一次。)"
-    },
-    "butterflySwords5": {
-      "doNotExhaust": "不横置",
-      "exhaustForDamage": "横置蝴蝶对剑，以造成+1伤害"
     },
     "combatTraining1": {
       "spendForCombat": "{'{'}fast{'}'}花费1资源：你本次技能检定得到+1{'{'}combat{'}'}",
@@ -1426,10 +1429,6 @@
       "fastSpend1Resource": "{'{'}fast{'}'}花费1资源：你本次技能检定得到+1{'{'}intellect{'}'}",
       "fastSpend1Resource2": "{'{'}fast{'}'}花费1资源：你本次技能检定得到+1{'{'}willpower{'}'}"
     },
-    "protectingTheAnirniq2": {
-      "returnAssetToOwner": "将该_盟友_支援返回其拥有者手中",
-      "ownerDraws3": "其拥有者抽取3张卡牌"
-    },
     "quickdrawHolster4": {
       "fastChooseA": "{'{'}fast{'}'}：选择一张在你游戏区域，只占据1个手部槽位的_枪械_支援，将其附属到快拔枪套，或与已附属的支援交换。附属的支援不占用手部槽位。(附属的支援仅限1张)",
       "fastExhaustQuickdraw": "{'{'}fast{'}'}横置快拔枪套：执行一次已附属支援的攻击行动且无需支付其{'{'}action{'}'}费用"
@@ -1437,8 +1436,6 @@
     "ravenousMyconidNurturingStrain4": {
       "searchForUncannyGrowth": "查找你的绑定卡牌，找出诡异疯长，并将其加入你的手牌",
       "healOrMoveDamageHorror": "治愈饥饿霉菌上同等数量的伤害和/或恐惧，或者从你所在地点的调查员或_盟友_支援身上，将同等数量的伤害和/或恐惧移动到饥饿霉菌上",
-      "healFromMyconid": "治愈饥饿霉菌上同等数量的伤害和/或恐惧",
-      "moveDamageToMyconid": "从你所在地点的调查员或盟友支援身上，将同等数量的伤害和/或恐惧移动到饥饿霉菌上",
       "eitherHealThat": "治愈饥饿霉菌上同等数量的伤害和/或恐惧，或者从你所在地点的调查员或_盟友_支援身上，将同等数量的伤害和/或恐惧移动到饥饿霉菌上",
       "search": "查找你的绑定卡牌，找出诡异疯长，并将其加入你的手牌"
     },
@@ -1557,17 +1554,13 @@
     "trueMagickReworkingReality5": {
       "useTrueMagick": "使用真法魔典"
     },
-    "untimelyTransaction1": {
-      "noOnePays": "没有人打出",
-      "playCard": "打出该支援"
-    },
     "winchesterModel522": {
       "actionDiscardWinchester": "{'{'}action{'}'}: 弃掉温彻斯特52式步枪: _攻击({'{'}combat{'}'})_。你本次攻击得到+3{'{'}combat{'}'}。如果你检定成功，自动躲避对象敌人。",
       "actionSpend1Ammo": "{'{'}action{'}'}: 花费1子弹：_攻击({'{'}combat{'}'})_。你本次攻击得到+3{'{'}combat{'}'}并且造成伤害+1。"
     },
     "yaotl1": {
       "fastDiscardThe": "{'{'}fast{'}'}: 弃掉你牌库顶的一张卡牌。(每阶段仅限一次。)",
-      "fastExhaustYaotl": "{'{'}fast{'}'}横置雅沃托：在本次技能检定期间，你每项技能得到加成，加成的点数等于你弃牌堆顶上的一张卡牌的对应技能图标数({'{'}skillWild{'}'}图标不计算在内)."
+      "fastExhaustYaotl": "{'{'}fast{'}'}横置雅沃托：在本次技能检定期间，你每项技能得到加成，加成的点数等于你弃牌堆顶上的一张卡牌的对应技能图标数({'{'}wild{'}'}图标不计算在内)."
     }
   }
 }

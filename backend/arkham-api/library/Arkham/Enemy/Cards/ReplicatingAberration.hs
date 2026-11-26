@@ -11,13 +11,13 @@ module Arkham.Enemy.Cards.ReplicatingAberration (
 ) where
 
 import Arkham.Card.CardDef (CardDef)
-import Arkham.Enemy.Cards qualified as Cards
+import Arkham.Enemy.CardDefs.Standalone qualified as Cards
 import Arkham.Enemy.Import.Lifted
 import Arkham.Helpers.Modifiers (ModifierType (RemoveFromGameInsteadOfDiscard), modifySelf)
 
 newtype ReplicatingAberration = ReplicatingAberration EnemyAttrs
-  deriving anyclass (IsEnemy, HasAbilities)
-  deriving newtype (Show, Eq, ToJSON, FromJSON, Entity)
+  deriving anyclass IsEnemy
+  deriving newtype (Show, Eq, ToJSON, FromJSON, Entity, HasAbilities)
 
 mkAberration :: CardDef -> EnemyCard ReplicatingAberration
 mkAberration def = enemy ReplicatingAberration def

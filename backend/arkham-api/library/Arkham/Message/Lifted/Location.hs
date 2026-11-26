@@ -50,7 +50,7 @@ import Arkham.Evade qualified as Evade
 import Arkham.Exhaust qualified as Exhaust
 import Arkham.Fight
 import Arkham.Fight qualified as Fight
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers
 import Arkham.Helpers.Act
 import Arkham.Helpers.Agenda
@@ -172,6 +172,13 @@ placeLocation card = do
   push placement
   pure lid
 
+-- | 'placeLocation', crediting @iid@ with having put the location into play.
+placeLocationBy :: (ReverseQueue m, FetchCard card) => InvestigatorId -> card -> m LocationId
+placeLocationBy iid card = do
+  (lid, placement) <- Msg.placeLocationBy iid =<< fetchCard card
+  push placement
+  pure lid
+
 placeLocation_ :: (ReverseQueue m, FetchCard card) => card -> m ()
 placeLocation_ = fetchCard >=> Msg.placeLocation_ >=> push
 
@@ -275,6 +282,28 @@ removeLocation (asId -> lid) = do
         maybe (pushAll $ resolve (RemoveLocation lid)) (\_ -> addToVictory_ lid)
           =<< field LocationVictory lid
       else pushAll $ resolve (RemoveLocation lid)
+
+{- | 'removeLocation' without its victory-display diversion. A Victory X location that is being
+shuffled back into a deck has not been overcome, so it must not score.
+-}
+removeLocationWithoutVictory
+  :: (ReverseQueue m, AsId location, IdOf location ~ LocationId) => location -> m ()
+removeLocationWithoutVictory (asId -> lid) =
+  whenM (matches lid $ IncludeEmptySpace $ not_ LocationBeingRemoved)
+    $ pushAll (resolve (RemoveLocation lid))
+
+{- | Announce that a location has left play, and queue the deletion of the
+location entity *behind* the announcement.
+
+Everything standing on the location discards itself in response to
+@RemovedLocation@ (see the @RemovedLocation@ cases in the Enemy, Event, Asset,
+Treachery and Investigator runners). Those pushes prepend, so they land in front
+of the @Do@ queued here and the location entity survives until they are done.
+Pushing the @Do@ from @runGameMessage@ instead would resolve it first, because
+that fans last -- see #5426.
+-}
+removedLocation :: (ReverseQueue m, AsId location, IdOf location ~ LocationId) => location -> m ()
+removedLocation (asId -> lid) = pushAll [RemovedLocation lid, Do (RemovedLocation lid)]
 
 setLocationLabel :: (ToId location LocationId, ReverseQueue m) => location -> Text -> m ()
 setLocationLabel location lbl = push $ SetLocationLabel (asId location) lbl

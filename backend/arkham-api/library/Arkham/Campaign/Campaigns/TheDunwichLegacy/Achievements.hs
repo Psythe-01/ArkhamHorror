@@ -9,9 +9,7 @@ messages, read back with 'stored'); the whole module is additionally gated to
 achievement-eligible campaigns so base Dunwich Legacy games don't accumulate
 tracker keys in their store.
 -}
-module Arkham.Campaign.Campaigns.TheDunwichLegacy.Achievements (
-  runDunwichAchievements,
-) where
+module Arkham.Campaign.Campaigns.TheDunwichLegacy.Achievements (runDunwichAchievements) where
 
 import Arkham.Achievement
 import Arkham.Asset.Cards qualified as Assets
@@ -21,17 +19,22 @@ import Arkham.CampaignLogKey
 import Arkham.Campaigns.TheDunwichLegacy.Key
 import Arkham.Card (CardDef, toCardCode, toCardDef)
 import Arkham.ChaosToken (ChaosTokenFace (..))
-import Arkham.Classes.Entity (toAttrs)
+import Arkham.Classes.Entity (toAttrs, toId)
 import Arkham.Classes.HasGame
 import Arkham.Classes.HasQueue
 import Arkham.Classes.Query
 import Arkham.Difficulty
-import Arkham.Enemy.Cards qualified as Enemies
+import Arkham.Enemy.CardDefs.ReturnToTheDunwichLegacy.ReturnToLostInTimeAndSpace qualified as Enemies
+import Arkham.Enemy.CardDefs.TheDunwichLegacy.ExtracurricularActivity qualified as Enemies
+import Arkham.Enemy.CardDefs.TheDunwichLegacy.TheMiskatonicMuseum qualified as Enemies
+import Arkham.Enemy.CardDefs.TheDunwichLegacy.WhereDoomAwaits qualified as Enemies
+import Arkham.Enemy.CardDefs.TheDunwichLegacy.Whippoorwills qualified as Enemies
 import Arkham.Enemy.Types (Field (..))
 import Arkham.Game.Base
 import Arkham.Game.Settings (activeUltimatumsAndBoons)
 import Arkham.Helpers.Campaign (stored)
 import Arkham.Helpers.ChaosBag (getAllChaosTokens)
+import Arkham.Helpers.History (HistoryField (..), getAllHistoryField)
 import Arkham.Helpers.Log (getHasRecord, getRecordSet)
 import Arkham.Id
 import Arkham.Investigator.Types (Field (..))
@@ -41,7 +44,7 @@ import Arkham.Message qualified as Msg
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.Target
-import Arkham.Treachery.Cards qualified as Treacheries
+import Arkham.Treachery.CardDefs.TheDunwichLegacy.Sorcery qualified as Treacheries
 import Arkham.UltimatumsAndBoons.Types
 import Data.Aeson.Key qualified as Key
 
@@ -144,15 +147,18 @@ runDunwichAchievements msg = whenEligibleCampaign $ case msg of
       whenM (selectAny $ assetIs Assets.naomiOBannionRuthlessTactician <> AssetControlledBy Anyone) do
         earnAchievement $ TheDunwichLegacyAchievement RemindMeNotToPissHerOff
 
-    -- "Bird Hunting": 3 Whippoorwills defeated in a single turn (counter
-    -- resets on the turn boundaries below).
+    -- "Bird Hunting": 3 Whippoorwills defeated in a single turn. Counted off
+    -- the turn history instead of a campaign-store counter: a store write rides
+    -- the queue, and a batch of simultaneous defeats (Stir the Pot damaging
+    -- every enemy at once) loses all but the first bump. 'runGameMessage'
+    -- records this defeat after the campaign sees 'Defeated', so add it in.
     when (cardDef == Enemies.whippoorwill) do
-      kills <- storedInt whippoorwillKillsKey
-      setStore whippoorwillKillsKey (kills + 1)
-      when (kills + 1 >= 3) do
+      defeated <- getAllHistoryField #turn HistoryEnemiesDefeated
+      let
+        isBird = (== Enemies.whippoorwill) . toCardDef . toAttrs
+        birds = length (filter isBird defeated) + (if any ((== eid) . toId) defeated then 0 else 1)
+      when (birds >= 3) do
         earnAchievement $ TheDunwichLegacyAchievement BirdHunting
-  BeginTurn _ -> setStore whippoorwillKillsKey (0 :: Int)
-  EndTurn _ -> setStore whippoorwillKillsKey (0 :: Int)
   -- "All Aboard": no Helpless Passenger may leave play in The Essex County
   -- Express. Every leave-play path (defeat, or its train car being removed)
   -- routes through a Discard of the asset; rescuing (taking control) does
@@ -180,15 +186,19 @@ runDunwichAchievements msg = whenEligibleCampaign $ case msg of
 
   -- "Beyond What Veil?": Beyond the Veil's full 10 damage resolved against
   -- you (soaking onto your assets still counts as taking the hit; a canceled
-  -- or reduced hit does not) and you survived. This is the terminal
-  -- assignment message: each point was applied as it was assigned, so
-  -- remaining health already reflects the hit and >0 means survival.
+  -- or reduced hit does not) and you survived. This is the terminal assignment
+  -- message, but assignment is *deferred*: each point only bumped
+  -- assignedHealthDamage, and the tokens are not placed until AssignDamage runs
+  -- later. InvestigatorRemainingHealth therefore still reads pre-hit here, so
+  -- survival is the same sum CheckDefeated uses -- damage taken plus damage
+  -- still pending, against modified health.
   InvestigatorDoAssignDamage iid source _ _ 0 0 damageTargets _ -> do
     for_ source.treachery \tid -> do
       isBeyondTheVeil <- selectAny $ TreacheryWithId tid <> treacheryIs Treacheries.beyondTheVeil
       when (isBeyondTheVeil && length damageTargets >= 10) do
         remaining <- field InvestigatorRemainingHealth iid
-        when (remaining > 0) do
+        pending <- field InvestigatorAssignedDamage iid
+        when (remaining > pending) do
           earnAchievement $ TheDunwichLegacyAchievement BeyondWhatVeil
   _ -> pure ()
 
@@ -243,13 +253,9 @@ professors = [Assets.drHenryArmitage, Assets.professorWarrenRice, Assets.drFranc
 -- Campaign store plumbing. Writes go through the queue ('SetGlobal' is
 -- handled by the campaign runner); reads see all previously processed writes.
 
-huntingHorrorDefeatedKey, passengerLeftPlayKey, whippoorwillKillsKey :: Text
+huntingHorrorDefeatedKey, passengerLeftPlayKey :: Text
 huntingHorrorDefeatedKey = "dunwichAchHuntingHorrorDefeated"
 passengerLeftPlayKey = "dunwichAchPassengerLeftPlay"
-whippoorwillKillsKey = "dunwichAchWhippoorwillKills"
 
 setStore :: (HasQueue Message m, ToJSON a) => Text -> a -> m ()
 setStore k v = push $ SetGlobal CampaignTarget (Key.fromText k) (toJSON v)
-
-storedInt :: (HasCallStack, HasGame m) => Text -> m Int
-storedInt k = fromMaybe 0 <$> stored k

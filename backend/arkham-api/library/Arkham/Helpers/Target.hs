@@ -9,7 +9,7 @@ import Arkham.Classes.Query
 import Arkham.Enemy.Types (Enemy, Field (..))
 import Arkham.Event.Types (Field (..))
 import {-# SOURCE #-} Arkham.Game ()
-import {-# SOURCE #-} Arkham.GameEnv (getCard)
+import Arkham.GameEnv (getCard, getCardMaybe)
 import Arkham.Helpers.Location
 import Arkham.Helpers.Query
 import Arkham.Id
@@ -22,7 +22,7 @@ import Arkham.Prelude
 import Arkham.Projection
 import Arkham.Skill.Types (Field (..))
 import Arkham.Target
-import Arkham.Trait (Trait)
+import Arkham.Trait (Trait, toTraits)
 import Arkham.Treachery.Types (Field (..))
 import Arkham.Zone (knownOutOfPlayZone, overOutOfPlayZones)
 import Data.Proxy
@@ -45,6 +45,8 @@ targetTraits = \case
   IndexedTarget _ t -> targetTraits t
   ScarletKeyTarget _ -> pure mempty
   ConcealedCardTarget _ -> pure mempty
+  -- the card's traits, since a dreaming card is still that card
+  DreamingCardTarget cid -> maybe mempty toTraits <$> getCardMaybe cid
   EnemyTarget eid -> do
     result <-
       runMaybeT
@@ -181,6 +183,11 @@ targetMatches s = \case
           _ -> isLocation TreacheryLocation tid
       EventTarget eid -> fieldMapM EventPlacement placementLocation eid <&> maybe False (`elem` locations)
       ProxyTarget proxyTarget _ -> targetMatches proxyTarget (TargetAtLocation ls)
+      BothTarget left right ->
+        orM
+          [ targetMatches left (TargetAtLocation ls)
+          , targetMatches right (TargetAtLocation ls)
+          ]
       _ -> pure False
   TargetWithDoom -> case s of
     AssetTarget aid -> fieldSome AssetDoom aid
@@ -236,6 +243,15 @@ targetMatches s = \case
       orM
         [ targetMatches left (EnemyTargetMatches enemyMatcher)
         , targetMatches right (EnemyTargetMatches enemyMatcher)
+        ]
+    _ -> pure False
+  TreacheryTargetMatches treacheryMatcher -> case s of
+    TreacheryTarget tid -> tid <=~> treacheryMatcher
+    ProxyTarget proxyTarget _ -> targetMatches proxyTarget (TreacheryTargetMatches treacheryMatcher)
+    BothTarget left right ->
+      orM
+        [ targetMatches left (TreacheryTargetMatches treacheryMatcher)
+        , targetMatches right (TreacheryTargetMatches treacheryMatcher)
         ]
     _ -> pure False
   ScenarioCardTarget -> case s of

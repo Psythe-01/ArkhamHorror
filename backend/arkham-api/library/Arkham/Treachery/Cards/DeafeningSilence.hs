@@ -2,7 +2,7 @@ module Arkham.Treachery.Cards.DeafeningSilence (deafeningSilence, DeafeningSilen
 
 import Arkham.Helpers.Message (handleTargetChoice)
 import Arkham.Matcher
-import Arkham.Treachery.Cards qualified as Cards
+import Arkham.Treachery.CardDefs.TheScarletKeys qualified as Cards
 import Arkham.Treachery.Import.Lifted
 
 newtype DeafeningSilence = DeafeningSilence TreacheryAttrs
@@ -22,6 +22,6 @@ instance RunMessage DeafeningSilence where
       pure t
     HandleTargetChoice _iid (isSource attrs -> True) (AssetTarget aid) -> do
       removeDoom attrs aid 1
-      placeDoomOnAgendaAndCheckAdvance 1
+      placeDoomOnAgendaAndCheckAdvance attrs 1
       pure t
     _ -> DeafeningSilence <$> liftRunMessage msg attrs

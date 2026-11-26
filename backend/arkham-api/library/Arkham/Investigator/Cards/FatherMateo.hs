@@ -36,7 +36,7 @@ instance HasChaosTokenValue FatherMateo where
 instance RunMessage FatherMateo where
   runMessage msg i@(FatherMateo attrs) = runQueueT $ case msg of
     ElderSignEffect iid | attrs `is` iid -> do
-      afterSkillTest iid "Father Mateo" $ do_ msg
+      afterSkillTest iid attrs $ do_ msg
       passSkillTest
       pure i
     Do (ElderSignEffect iid) | attrs `is` iid -> do
@@ -45,7 +45,7 @@ instance RunMessage FatherMateo where
       canGainResources <- can.gain.resources iid
       chooseOrRunOneM iid do
         when (canDraw || canGainResources) do
-          cardI18n $ scope "fatherMateo" $ labeled' "drawAndGain" do
+          cardI18n $ scope "fatherMateo" $ labeled "drawAndGain" do
             drawCardsIfCan iid ElderSign 1
             gainResourcesIfCan iid ElderSign 1
         when isTurn do

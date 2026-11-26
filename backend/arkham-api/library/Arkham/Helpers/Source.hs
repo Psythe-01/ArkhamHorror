@@ -6,7 +6,7 @@ import Arkham.Classes.HasGame
 import Arkham.Classes.Query
 import Arkham.Constants (notPlayerAbilityIndex)
 import Arkham.Field.Import
-import {-# SOURCE #-} Arkham.GameEnv (getCard)
+import Arkham.GameEnv (getCard, getCardMaybe)
 import Arkham.Helpers.FetchCard
 import Arkham.Helpers.Modifiers
 import Arkham.Helpers.Query
@@ -50,19 +50,20 @@ sourceTraits = \case
   EnemyAttackSource _ -> pure mempty
   EnemyDefeatSource _ -> pure mempty
   EnemyMatcherSource _ -> pure mempty
+  TreacheryMatcherSource _ -> pure mempty
   EnemySource eid -> fromMaybe mempty <$> fieldMay EnemyTraits eid
-  EventSource eid -> field EventTraits eid
+  EventSource eid -> fromMaybe mempty <$> fieldMay EventTraits eid
   GameSource -> pure mempty
   InvestigatorSource iid -> field InvestigatorTraits iid
   LocationMatcherSource _ -> pure mempty
-  LocationSource lid -> field LocationTraits lid
+  LocationSource lid -> fromMaybe mempty <$> fieldMay LocationTraits lid
   ProxySource s _ -> sourceTraits s
   IndexedSource _ s -> sourceTraits s
   ResourceSource _ -> pure mempty
   ScenarioSource -> pure mempty
-  SkillSource sid -> field SkillTraits sid
+  SkillSource sid -> fromMaybe mempty <$> fieldMay SkillTraits sid
   SkillTestSource {} -> pure mempty
-  StorySource _ -> pure mempty
+  StorySource sid -> maybe mempty toTraits <$> fieldMay StoryCard sid
   TarotSource _ -> pure mempty
   TestSource traits -> pure traits
   ThisCard -> error "can not get traits"
@@ -70,6 +71,8 @@ sourceTraits = \case
   YouSource -> selectJust Matcher.You >>= field InvestigatorTraits
   ScarletKeySource _ -> pure mempty
   ConcealedCardSource _ -> pure mempty
+  -- the card's traits, since a dreaming card is still that card
+  DreamingCardSource cid -> maybe mempty toTraits <$> getCardMaybe cid
   UltimatumOrBoonSource _ -> pure mempty
 
 getSourceController :: HasGame m => Source -> m (Maybe InvestigatorId)
@@ -85,9 +88,11 @@ getSourceController = \case
 
 {- | Resolve which investigator(s) a source belongs to.
 
-When @creditUser@ is 'False' (the @SourceOwnedBy@ matcher) this is strict card
-ownership: an ability source resolves to the underlying card's controller/owner, so a
-location/encounter ability matches nobody.
+When @creditUser@ is 'False' (the @SourceOwnedBy@ matcher) this is card ownership: an
+ability source resolves to the underlying card's owner or controller, so a
+location/encounter ability matches nobody. Owner and controller only diverge for the cards
+that transfer control, and both are credited — Diana Stanley keys off ownership while
+Carolyn Fern and friends say "one of your card effects". See issue #5845.
 
 When @creditUser@ is 'True' (the @SourceUsedBy@ matcher) the investigator who *used* the
 ability is additionally credited, so effects performed via a location/encounter ability
@@ -107,23 +112,22 @@ checkSourceOwner creditUser whoMatcher = go
     UseAbilitySource iid' source' _
       | creditUser -> orM [elem iid' <$> select whoMatcher, go source']
       | otherwise -> go source'
-    AssetSource aid ->
-      selectAssetController aid >>= \case
-        Just iid' -> elem iid' <$> select whoMatcher
-        _ -> pure False
+    -- Owner and controller diverge for the cards that transfer control (Delay the
+    -- Inevitable, Solemn Vow, ...), so match either: Diana Stanley keys off ownership.
+    AssetSource aid -> do
+      controller <- selectAssetController aid
+      owner <- join <$> fieldMay AssetOwner aid
+      anyMatches [controller, owner]
     EventSource eid -> do
-      selectEventController eid >>= \case
-        Just controllerId -> elem controllerId <$> select whoMatcher
-        Nothing -> do
-          -- event may have been discarded already
-          mOwner <- (toCardOwner =<<) <$> fieldMay EventCard eid
-          case mOwner of
-            Just owner -> elem owner <$> select whoMatcher
-            Nothing -> pure False
+      controller <- selectEventController eid
+      owner <- fieldMay EventOwner eid
+      -- event may have been discarded already
+      cardOwner <- (toCardOwner =<<) <$> fieldMay EventCard eid
+      anyMatches [controller, owner, cardOwner]
     SkillSource sid -> do
-      selectSkillController sid >>= \case
-        Just controllerId -> elem controllerId <$> select whoMatcher
-        Nothing -> pure False
+      controller <- selectSkillController sid
+      owner <- fieldMay SkillOwner sid
+      anyMatches [controller, owner]
     InvestigatorSource iid -> elem iid <$> select whoMatcher
     ElderSignEffectSource iid -> elem iid <$> select whoMatcher
     -- A Scarlet Key's effects belong to the investigator who bears/controls it,
@@ -145,6 +149,10 @@ checkSourceOwner creditUser whoMatcher = go
         Just iid -> elem iid <$> select whoMatcher
     PaymentSource s' -> go s'
     _ -> pure False
+
+  anyMatches miids = do
+    matching <- select whoMatcher
+    pure $ any (`elem` matching) (catMaybes miids)
 
 sourceMatches :: (HasCallStack, HasGame m) => Source -> Matcher.SourceMatcher -> m Bool
 sourceMatches s = \case
@@ -210,8 +218,8 @@ sourceMatches s = \case
       isEventSource s
   Matcher.AnySource -> pure True
   Matcher.SourceMatches ms -> allM (sourceMatches s) ms
-  -- SourceOwnedBy is strict card ownership: an ability source resolves to the underlying
-  -- card's controller/owner. SourceUsedBy additionally credits the investigator who used the
+  -- SourceOwnedBy is card ownership: an ability source resolves to the underlying
+  -- card's owner or controller. SourceUsedBy additionally credits the investigator who used the
   -- ability (the performer), so effects dealt/healed via a location/encounter ability count
   -- for "you deal/heal/defeat" cards. See issue #4902.
   Matcher.SourceOwnedBy whoMatcher -> checkSourceOwner False whoMatcher s
@@ -248,6 +256,7 @@ sourceMatches s = \case
         InvestigatorSource {} -> True
         LocationMatcherSource {} -> True
         EnemyMatcherSource {} -> True
+        TreacheryMatcherSource {} -> True
         LocationSource {} -> True
         IndexedSource _ s' -> go s'
         ProxySource (CardIdSource _) s' -> go s'
@@ -268,6 +277,7 @@ sourceMatches s = \case
         BatchSource {} -> False
         ScarletKeySource {} -> True
         ConcealedCardSource {} -> True
+        DreamingCardSource {} -> True
         PaymentSource {} -> False
         UltimatumOrBoonSource _ -> False
     pure $ go s
@@ -281,6 +291,10 @@ sourceMatches s = \case
     -- 'Matcher.ScenarioCardSource' below already does.
     let
       check = \case
+        -- Costs are paid under a 'PaymentSource' wrapper, so an encounter card's
+        -- own ability cost (Idle Hands' "take 2 damage") has to unwrap before it
+        -- can read as an encounter card source (issue #5545).
+        PaymentSource source' -> check source'
         AbilitySource source' n | notPlayerAbilityIndex n -> check source'
         UseAbilitySource _ source' n | notPlayerAbilityIndex n -> check source'
         AssetSource aid -> matches aid (Matcher.AssetCardMatch Matcher.IsEncounterCard <> Matcher.UncontrolledAsset)
@@ -351,25 +365,37 @@ sourceMatches s = \case
       AbilitySource s' _ -> sourceMatches s' Matcher.SourceIsPlayerCard
       UseAbilitySource _ s' _ -> sourceMatches s' Matcher.SourceIsPlayerCard
       _ -> pure False
-  Matcher.SourceWithCard cardMatcher -> do
-    let
-      getCardSource = \case
-        AbilitySource source' _ -> getCardSource source'
-        UseAbilitySource _ source' _ -> getCardSource source'
-        AssetSource aid -> fieldMay AssetCard aid
-        EventSource eid -> fieldMay EventCard eid
-        SkillSource sid -> fieldMay SkillCard sid
-        EnemySource eid -> fieldMay EnemyCard eid
-        TreacherySource tid -> fieldMay TreacheryCard tid
-        LocationSource lid -> fieldMay LocationCard lid
-        StorySource sid -> fieldMay StoryCard sid
-        InvestigatorSource _ -> pure Nothing
-        CardIdSource cid -> Just <$> getCard cid
-        _ -> pure Nothing
-    mCard <- getCardSource s
-    pure $ case mCard of
-      Just c -> c `cardMatch` cardMatcher
-      Nothing -> False
+  Matcher.SourceWithCard cardMatcher -> sourceCardMatches s cardMatcher
+  Matcher.SourceWithExtendedCard cardMatcher ->
+    sourceCard s >>= maybe (pure False) (<=~> cardMatcher)
+
+-- Trait checks go through sourceTraits: a card def only carries the unrevealed
+-- side's traits, so a revealed Glyph location looks Glyph-less to cardMatch.
+sourceCardMatches :: HasGame m => Source -> Matcher.CardMatcher -> m Bool
+sourceCardMatches ThisCard _ = pure False
+sourceCardMatches s matcher = go matcher
+ where
+  go = \case
+    Matcher.CardWithTrait t -> member t <$> sourceTraits s
+    Matcher.CardMatches ms -> allM go ms
+    Matcher.CardWithOneOf ms -> anyM go ms
+    Matcher.NotCard m -> not <$> go m
+    m -> maybe False (`cardMatch` m) <$> sourceCard s
+
+sourceCard :: HasGame m => Source -> m (Maybe Card)
+sourceCard = \case
+  AbilitySource source' _ -> sourceCard source'
+  UseAbilitySource _ source' _ -> sourceCard source'
+  AssetSource aid -> fieldMay AssetCard aid
+  EventSource eid -> fieldMay EventCard eid
+  SkillSource sid -> fieldMay SkillCard sid
+  EnemySource eid -> fieldMay EnemyCard eid
+  TreacherySource tid -> fieldMay TreacheryCard tid
+  LocationSource lid -> fieldMay LocationCard lid
+  StorySource sid -> fieldMay StoryCard sid
+  InvestigatorSource _ -> pure Nothing
+  CardIdSource cid -> Just <$> getCard cid
+  _ -> pure Nothing
 
 sourceTypes :: (HasCallStack, HasGame m) => Source -> m (Set CardType)
 sourceTypes = \case

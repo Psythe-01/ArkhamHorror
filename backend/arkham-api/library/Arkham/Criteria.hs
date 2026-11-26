@@ -31,6 +31,7 @@ import Arkham.Matcher.Asset
 import Arkham.Matcher.Base
 import Arkham.Matcher.Card
 import Arkham.Matcher.ChaosToken
+import Arkham.Matcher.DreamingCard
 import Arkham.Matcher.Enemy
 import Arkham.Matcher.Event
 import Arkham.Matcher.History
@@ -52,8 +53,10 @@ import Arkham.Scenario.Deck
 import Arkham.ScenarioLogKey
 import Arkham.Source
 import Arkham.Taboo.Types
+import Arkham.Target (Target)
 import Arkham.Token
 import Arkham.Trait (Trait)
+import Arkham.UltimatumsAndBoons.Types (UltimatumOrBoon)
 import Arkham.Zone
 import Control.Lens (Plated, Prism', prism')
 import Data.Aeson.TH
@@ -175,6 +178,12 @@ overCriteria f = \case
 data Criterion
   = AssetExists AssetMatcher
   | TargetExists TargetMatcher
+  | {- | This Ultimatum or Boon is active. Ability lists are pure, so a card
+    whose printed behavior a Refraction rewrites cannot ask
+    'Arkham.UltimatumsAndBoons.hasUltimatum' for itself; it declares both
+    versions and tells them apart with this.
+    -}
+    UltimatumOrBoonIsActive UltimatumOrBoon
   | ScenarioExists ScenarioMatcher
   | DifferentTargetsExist TargetMatcher TargetMatcher
   | DifferentAssetsExist AssetMatcher AssetMatcher
@@ -195,6 +204,11 @@ data Criterion
   | StoryExists StoryMatcher
   | InYourHand
   | InYourDiscard
+  | {- | This card is on the current skill test as a committed card. Pairs with
+    'Arkham.Card.CardDef.CommittedEffect', which is what gives it an entity to
+    carry the ability from there.
+    -}
+    IsCommitted
   | DoomCountIs ValueMatcher
   | PlayerCountIs Int
   | OnAct Int
@@ -270,8 +284,53 @@ data Criterion
   | ChaosTokenExists ChaosTokenMatcher
   | ConcealedCardExists ConcealedCardMatcher
   | ConcealedCardCount Int ConcealedCardMatcher
+  | {- | A facedown card in a dream zone. Mirrors 'ConcealedCardExists': a
+    lightweight record, not an entity, so it has no matcher of its own among the
+    entity criteria.
+    -}
+    DreamingCardExists DreamingCardMatcher
+  | DreamingCardCount ValueMatcher DreamingCardMatcher
+  | {- | The dreaming-card control limit still has room. The matcher names WHOSE
+    zone, because it is not always the ability's user: Oathsworn (14011) flips an
+    asset whose controller may be another investigator, and it is that
+    investigator's zone that has to have room.
+    -}
+    CanCreateDreamingCard InvestigatorMatcher
+  | {- | Some dream can legally be moved somewhere else: a place holding a dream,
+    and another place with room for one. Ranges over dream ENDPOINTS as well as
+    the dream zone, which is why it cannot be written as a 'DreamingCardCount' --
+    an endpoint plus one dreaming card is a legal move but a count of 1.
+    -}
+    CanMoveADream InvestigatorMatcher
+  | {- | A dream can be moved TO the named place: it has room, and some other
+    dream place the investigator controls holds a dream. Carries the destination
+    because a Forced "move a dream to this" cannot be written as a count -- the
+    destination has to be excluded from its own source list, and any other
+    endpoint has to be included in it.
+    -}
+    CanMoveADreamTo Target InvestigatorMatcher
   | CanMoveThis GridDirection
   | CanMoveTo LocationMatcher
+  | {- | Your move already in flight is headed at a matching location.
+
+    Read off the live movement, not off the window, which is the whole point: a
+    @WouldMove@ window names the destination the move had when it opened, and a
+    card that retargets the move in that window (Ages Unwound's "Instead, move
+    to a new Arkham Streets location") leaves every other trigger in it looking
+    at a destination that is no longer true. A condition about where you are
+    going therefore belongs on a later timing point -- @Leaves #when@ -- asking
+    this.
+    -}
+    MovingTo LocationMatcher
+  | {- | The matching location is one you could move to right now, counting the
+    connections you personally move as if you had ('MovesAsIfConnectedTo').
+
+    Not 'OnLocation' + 'accessibleTo': that asks the board which locations reach the
+    destination, and an as-if connection belongs to the mover rather than to either
+    location, so a location-side question cannot see it. This resolves through the
+    mover, which is also what keeps it from leaking to someone standing beside them.
+    -}
+    AccessibleToYou LocationMatcher
   | TabooCriteria TabooList Criterion Criterion
   | NotYetRecorded CampaignLogKey
   | HasRecord CampaignLogKey
@@ -325,6 +384,11 @@ data Criterion
   | IfCostsAreIgnored Criterion
   | IgnoreModifiersFrom Source Criterion
   | IfCriteria Criterion Criterion Criterion
+  | {- | True when the investigator being asked has turned on this option for the
+    card the ability's source belongs to. Options are declared per card in
+    @cdOptions@; see "Arkham.Card.CardOption". Prefer 'whenOption'.
+    -}
+    CardOptionSet Text
   deriving stock (Show, Eq, Ord, Data)
 
 instance Plated Criterion
@@ -401,6 +465,9 @@ instance Exists ScenarioMatcher where
 
 instance Exists ConcealedCardMatcher where
   exists = ConcealedCardExists
+
+instance Exists DreamingCardMatcher where
+  exists = DreamingCardExists
 
 instance Exists ChaosTokenMatcher where
   exists = ChaosTokenExists
@@ -485,9 +552,7 @@ data EnemyCriterion
 
 canFightAtAnyLocation :: Criterion
 canFightAtAnyLocation =
-  EnemyCriteria
-    (ThisEnemy $ CanBeAttackedBy You <> EnemyOneOf [not_ AloofEnemy, EnemyIsEngagedWith Anyone])
-    <> CanAttack
+  EnemyCriteria (ThisEnemy $ CanBeAttackedBy You) <> CanAttack <> aloofFightRestriction
 
 canEvadeAtAnyLocation :: Criterion
 canEvadeAtAnyLocation = EnemyCriteria (ThisEnemy EnemyWithEvade)
@@ -510,18 +575,68 @@ canFightCriteria = canFightCriteriaObeyAloof True
 canFightIgnoreAloof :: Criterion
 canFightIgnoreAloof = canFightCriteriaObeyAloof False
 
+{- | Whether a fight should also offer targets that are merely attackable /as if/
+they were enemies (Mist-Pylons, Key Loci). Those are not enemies, so they only
+fit a fight that is not narrowed to some enemy property.
+
+A @CanFightEnemyWithOverride@ matcher /replaces/ the standard fight criteria
+rather than narrowing the enemy set, so look through it: an override that only
+restates the standard restrictions is still an unrestricted fight. That is how
+Longbow (3) and British Bull Dog (2) spell "ignore Aloof".
+-}
+fightOffersAsIfEnemyTargets :: EnemyMatcher -> Bool
+fightOffersAsIfEnemyTargets = \case
+  CanFightEnemyWithOverride (CriteriaOverride c) -> standardFightCriterion c
+  m -> coveredByAnyInPlayEnemy m
+ where
+  standardFightCriterion = \case
+    NoRestriction -> True
+    Criteria cs -> all standardFightCriterion cs
+    AnyCriterion cs -> any standardFightCriterion cs
+    OnSameLocation -> True
+    CanAttack -> True
+    EnemyCriteria (ThisEnemy m) -> standardFightMatcher m
+    _ -> False
+  -- the as-if-enemy selects already scope to your location, and "you may attack
+  -- it" is the default permission check, so neither clause narrows anything here
+  standardFightMatcher = \case
+    EnemyMatchAll ms -> all standardFightMatcher ms
+    EnemyOneOf ms -> any standardFightMatcher ms
+    EnemyAt YourLocation -> True
+    CanBeAttackedBy You -> True
+    m -> coveredByAnyInPlayEnemy m
+
 require :: Bool -> Criterion
 require True = NoRestriction
 require False = Never
+
+{- | Apply @c@ only when the controller has turned on the named card option; with
+the option off the ability is unrestricted. The inverse (a restriction that
+applies only when the option is /off/) is @IfCriteria (CardOptionSet k)
+NoRestriction c@.
+-}
+whenOption :: Text -> Criterion -> Criterion
+whenOption k c = IfCriteria (CardOptionSet k) c NoRestriction
 
 prohibit :: Bool -> Criterion
 prohibit = require . not
 
 canFightCriteriaObeyAloof :: Bool -> Criterion
 canFightCriteriaObeyAloof obeyAloof =
-  OnSameLocation <> EnemyCriteria (ThisEnemy $ wrapAloof $ CanBeAttackedBy You) <> CanAttack
- where
-  wrapAloof = if obeyAloof then (<> EnemyOneOf [not_ AloofEnemy, EnemyIsEngagedWith Anyone]) else id
+  -- Cnidathqua is fought "as if it were at your location" from anywhere, so the
+  -- modifier stands in for the location check rather than narrowing it.
+  oneOf [OnSameLocation, thisEnemy (InPlayEnemy $ EnemyWithModifier CanBeFoughtAsIfAtYourLocation)]
+    <> EnemyCriteria (ThisEnemy $ CanBeAttackedBy You)
+    <> CanAttack
+    <> (if obeyAloof then aloofFightRestriction else NoRestriction)
+
+-- an aloof enemy is only attackable while engaged, unless the attacker ignores the keyword
+aloofFightRestriction :: Criterion
+aloofFightRestriction =
+  oneOf
+    [ EnemyCriteria (ThisEnemy $ EnemyOneOf [not_ AloofEnemy, EnemyIsEngagedWith Anyone])
+    , InvestigatorExists (You <> InvestigatorWithModifier IgnoreAloof)
+    ]
 
 canDamageEnemyAt :: Sourceable source => source -> LocationMatcher -> Criterion
 canDamageEnemyAt source locationMatcher = canDamageEnemyAtMatch source locationMatcher AnyEnemy
@@ -537,6 +652,24 @@ canDamageEnemyAtMatch (toSource -> source) locationMatcher enemyMatcher =
           , exists (LocationWithExposableConcealedCard source <> locationMatcher)
           ]
       else exists (EnemyAt locationMatcher <> EnemyCanBeDamagedBySource source <> enemyMatcher)
+
+{- | "There is something here I can attack": a fightable enemy, or a concealed
+mini-card, which may be attacked as if it were an engaged enemy to expose it.
+-}
+canFightSomething :: Sourceable source => source -> Criterion
+canFightSomething (toSource -> source) =
+  oneOf -- technically Criteria
+    [ exists (CanFightEnemy source)
+    , exists (YourLocation <> LocationWithExposableConcealedCard source)
+    ]
+
+-- | Evade counterpart of 'canFightSomething'.
+canEvadeSomething :: Sourceable source => source -> Criterion
+canEvadeSomething (toSource -> source) =
+  oneOf -- technically Criteria
+    [ exists (CanEvadeEnemy source)
+    , exists (YourLocation <> LocationWithExposableConcealedCard source)
+    ]
 
 canEvadeEnemyAtMatch
   :: Sourceable source => source -> LocationMatcher -> EnemyMatcher -> Criterion

@@ -11,6 +11,20 @@ import * as Arkham from '@/arkham/types/Investigator'
 import type { Game } from '@/arkham/types/Game'
 import { useDebug } from '@/arkham/debug'
 import { MessageType } from '@/arkham/types/Message'
+import { useI18n } from 'vue-i18n'
+import { useDbCardStore } from '@/stores/dbCards'
+import {
+  clueProhibition,
+  clueProhibitionTitle,
+  isProhibited,
+  prohibitionImageId,
+} from '@/arkham/clueProhibitions'
+import {
+  isResourceProhibited,
+  resourceProhibition,
+  resourceProhibitionImage,
+  resourceProhibitionTitle,
+} from '@/arkham/resourceProhibitions'
 
 const emits = defineEmits<{
   choose: [value: number]
@@ -61,6 +75,29 @@ const spendCluesAction = computed(() =>
     && c.component.tokenType === "ClueToken"
     && c.component.investigatorId === iid.value
   )
+)
+
+/* An effect forbidding clues outright -- not "you have none", which the count
+ * beside it already says. Hovering the mark shows whatever is responsible, the
+ * way the badge on a forbidden card in hand does. */
+const dbCards = useDbCardStore()
+const { t } = useI18n()
+const clueProhibitions = computed(() => clueProhibition(props.investigator))
+const cluesProhibited = computed(() => isProhibited(clueProhibitions.value))
+const clueProhibitionImage = computed(() => prohibitionImageId(clueProhibitions.value))
+const clueProhibitionText = computed(() => clueProhibitionTitle(clueProhibitions.value, dbCards, t))
+
+/* The same mark over the resource pool, for the same reason: a "gain 3
+ * resources" that quietly pays nothing is unreadable without it. Read off the
+ * investigator's modifiers rather than a server-built list -- see
+ * resourceProhibitions.ts. */
+const resourceProhibitions = computed(() => resourceProhibition(props.investigator))
+const resourcesProhibited = computed(() => isResourceProhibited(resourceProhibitions.value))
+const resourceProhibitionArt = computed(() =>
+  resourceProhibitionImage(resourceProhibitions.value, props.game),
+)
+const resourceProhibitionText = computed(() =>
+  resourceProhibitionTitle(resourceProhibitions.value, props.game, dbCards, t),
 )
 
 const keys = computed(() => props.investigator.keys)
@@ -144,12 +181,21 @@ const hiGradId = computed(() => `auxMagentaHi-${iid.value}`)
       >-</button>
     </template>
 
-    <PoolItem
-      type="resource"
-      :amount="resources"
-      :class="{ 'resource--can-take': takeResourceAction !== -1 }"
-      @choose="$emit('choose', takeResourceAction)"
-    />
+    <span class="pool-item-wrap">
+      <PoolItem
+        type="resource"
+        :amount="resources"
+        :class="{ 'resource--can-take': takeResourceAction !== -1 }"
+        @choose="$emit('choose', takeResourceAction)"
+      />
+      <span
+        v-if="resourcesProhibited"
+        class="pool-prohibited-badge"
+        :data-image-id="resourceProhibitionArt"
+        :title="resourceProhibitionText"
+        :aria-label="resourceProhibitionText"
+      ><font-awesome-icon icon="ban" /></span>
+    </span>
 
     <template v-if="debug.active">
       <button
@@ -166,12 +212,21 @@ const hiGradId = computed(() => `auxMagentaHi-${iid.value}`)
       >-</button>
     </template>
 
-    <PoolItem
-      type="clue"
-      :amount="clues"
-      :class="{ 'clue--can-spend': spendCluesAction !== -1 }"
-      @choose="$emit('choose', spendCluesAction)"
-    />
+    <span class="pool-item-wrap">
+      <PoolItem
+        type="clue"
+        :amount="clues"
+        :class="{ 'clue--can-spend': spendCluesAction !== -1 }"
+        @choose="$emit('choose', spendCluesAction)"
+      />
+      <span
+        v-if="cluesProhibited"
+        class="pool-prohibited-badge"
+        :data-image-id="clueProhibitionImage"
+        :title="clueProhibitionText"
+        :aria-label="clueProhibitionText"
+      ><font-awesome-icon icon="ban" /></span>
+    </span>
 
     <template v-if="debug.active">
       <button
@@ -272,7 +327,7 @@ const hiGradId = computed(() => `auxMagentaHi-${iid.value}`)
       >+</button>
     </template>
 
-    <TokenPool :tokens="otherTokens" />
+    <TokenPool :tokens="otherTokens" :target="{ tag: 'InvestigatorTarget', contents: iid }" />
   </div>
 </template>
 
@@ -309,6 +364,24 @@ const hiGradId = computed(() => `auxMagentaHi-${iid.value}`)
   position: relative;
   display: inline-flex;
   overflow: visible;
+}
+
+/* Sits on the token's corner rather than over it: the count underneath is still
+   worth reading while the ban is up -- you keep what you have, you just cannot
+   gain or use more. Shared by the clue and resource marks. */
+.pool-prohibited-badge {
+  position: absolute;
+  top: -3px;
+  right: -5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #e05252;
+  font-size: 13px;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
+  cursor: default;
+  pointer-events: auto;
+  z-index: var(--z-index-2);
 }
 
 .pool-item-wrap--sanity {

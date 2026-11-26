@@ -8,8 +8,8 @@ import Arkham.Agenda.Types (Agenda)
 import Arkham.Asset (createAsset)
 import Arkham.Asset.Types (Asset)
 import Arkham.Campaign ()
-import Arkham.Campaigns.TheScarletKeys.Concealed.Runner ()
 import Arkham.Campaigns.TheScarletKeys.Concealed
+import Arkham.Campaigns.TheScarletKeys.Concealed.Runner ()
 import Arkham.Campaigns.TheScarletKeys.Keys
 import Arkham.Card
 import Arkham.Classes.Entity
@@ -19,7 +19,7 @@ import Arkham.Classes.RunMessage
 import Arkham.Effect ()
 import Arkham.Effect.Types (Effect)
 import Arkham.Enemy ()
-import Arkham.Enemy.Types (Enemy)
+import Arkham.Enemy.Types (Enemy, EnemyAttrs (enemyAttacking))
 import Arkham.EnemyLocation ()
 import Arkham.EnemyLocation.Types (EnemyLocation)
 import Arkham.Event
@@ -30,8 +30,8 @@ import Arkham.Investigator ()
 import Arkham.Investigator.Types (Investigator)
 import Arkham.Json
 import Arkham.Location
-import Arkham.Placement
 import Arkham.Metrics (withMetric)
+import Arkham.Placement
 import Arkham.Prelude
 import Arkham.Scenario ()
 import Arkham.Skill (createSkill)
@@ -99,7 +99,15 @@ instance FromJSON Entities where
 clearRemovedEntities :: Entities -> Entities
 clearRemovedEntities entities =
   entities
-    { entitiesEnemies = Map.filter (\e -> e.placement /= OutOfPlay RemovedZone) entities.enemies
+    { -- An enemy defeated part way through its own attack (Aquinnah's redirect
+      -- killing it with the attack's horror still queued) has to see that attack
+      -- out, so keep it until 'enemyAttacking' is cleared -- by the attack's After
+      -- step, or by 'PerformEnemyAttack' when the attacker died before it could
+      -- attack at all.
+      entitiesEnemies =
+        Map.filter
+          (\e -> e.placement /= OutOfPlay RemovedZone || isJust (attr enemyAttacking e))
+          entities.enemies
     , entitiesAssets = Map.filter (\e -> e.placement /= OutOfPlay RemovedZone) entities.assets
     }
 

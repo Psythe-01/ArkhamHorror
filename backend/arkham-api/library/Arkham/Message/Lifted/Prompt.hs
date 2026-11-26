@@ -50,7 +50,7 @@ import Arkham.Evade qualified as Evade
 import Arkham.Exhaust qualified as Exhaust
 import Arkham.Fight
 import Arkham.Fight qualified as Fight
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers
 import Arkham.Helpers.Act
 import Arkham.Helpers.Agenda
@@ -154,7 +154,7 @@ choose iid msg = Arkham.Message.Lifted.Prompt.chooseOne iid [msg]
 questionLabel :: ReverseQueue m => Text -> InvestigatorId -> Question Message -> m ()
 questionLabel lbl iid q = do
   pid <- getPlayer iid
-  push $ Ask pid (QuestionLabel lbl Nothing q)
+  push $ Ask pid (QuestionLabel lbl [] q)
 
 questionLabel' :: ReverseQueue m => Text -> InvestigatorId -> Question Message -> m ()
 questionLabel' lbl = Arkham.Message.Lifted.Prompt.questionLabel ("$" <> lbl)

@@ -24,6 +24,7 @@ import Arkham.Field
 import Arkham.Id
 import Arkham.Json
 import Arkham.Keyword
+import Arkham.LocationSymbol (LocationSymbol)
 import Arkham.Matcher.Types
 import Arkham.Phase
 import {-# SOURCE #-} Arkham.Placement
@@ -50,6 +51,14 @@ data ModifierType
   | ActionCostOf ActionTarget Int -- TODO: Don't use this for anything than decreasing
   | ActionCostSetToModifier Int
   | ActionDoesNotCauseAttacksOfOpportunity Action
+  | {- | An action taken while this is on the investigator still counts as an
+    action they performed, but is invisible to the "same type of action" checks:
+    it opens no 'PerformedSameTypeOfAction' window of its own, and the next
+    action compares itself against the action before it instead. For "that
+    action ignores this card's forced effect", where the granted action would
+    otherwise become the thing the real action is measured against.
+    -}
+    ActionDoesNotCountAsRepeatedAction
   | ActionSkillModifier {action :: Action, skillType :: SkillType, value :: Int}
   | ActionsAreFree
   | AddChaosTokenValue ChaosTokenValue
@@ -77,6 +86,11 @@ data ModifierType
   | AdditionalCostToExplore Cost
   | AdditionalCostToInvestigate Cost
   | AdditionalCostToLeave Cost
+  | {- | An extra cost to move, carried by the moving investigator rather than by a
+    location. It is a cost of the move itself, so it is paid before the would-move
+    and leaving windows instead of on entering (Lost in the Dark).
+    -}
+    AdditionalCostToMove Cost
   | AdditionalCostToResign Cost
   | AdditionalResources Int
   | {- | "Resolve its revelation effect an additional time." Adds N extra copies
@@ -86,12 +100,28 @@ data ModifierType
     -}
     AdditionalRevelations Int
   | AdditionalSlot SlotType
+  | {- | Raises the number of dreaming cards an investigator may control above
+    the default 3. Mirrors 'AdditionalSlot': the limit gates like a slot limit,
+    so folding these is the whole of the formula
+    ('Arkham.Helpers.Dreaming.getDreamingCardLimit').
+    -}
+    AdditionalDreamingCard Int
   | AdditionalStartingCards [Card]
   | AdditionalStartingUses Int
   | AdditionalTargets Int
   | AlternateEvadeField (SomeField Enemy)
   | AlternateFightField (SomeField Enemy)
   | AlternateResourceCost CardMatcher Cost
+  | {- | "Dreams may be moved to and from this as if it were a dreaming card
+    under your control" (Idol of Bokrug). The 'Maybe Int' is how many dreams it
+    may hold at once; 'Nothing' is no limit of its own.
+
+    The limit is enforced where the destination is OFFERED, so an illegal move is
+    never presented; a handler clamp is only a backstop.
+    -}
+    IsDreamEndpoint (Maybe Int)
+  | -- | Reduce a card's dreaming value by n, clamped at 0 ("reducing its cost or dreaming value by 1").
+    ReduceDreaming Int
   | AlternateSuccess Target
   | AlternateSuccessfullInvestigation Target
   | AlternateUpkeepDraw Target
@@ -99,6 +129,11 @@ data ModifierType
   | AnySkillValue Int
   | AnySkillValueCalculated GameCalculation
   | AsIfAt LocationId
+  | {- | "as if you were at that location in addition to your location". Unlike
+    'AsIfAt' this does not replace 'InvestigatorLocation'; both the physical
+    location and this one satisfy the @Here@ criterion.
+    -}
+    AsIfAlsoAt LocationId
   | CanBeAttackedAsIfEnemy
   | CanPlayUnderControlOf CardMatcher InvestigatorMatcher
   | AsIfEnemyFight Int
@@ -106,13 +141,21 @@ data ModifierType
   | AsIfNotEngagedWith EnemyId
   | AsIfInHand Card
   | AsIfInHandFor ForPlay CardId
+  | -- out-of-play effects only, never treated as in hand
+    AsIfInHandForEffects CardId
   | AsIfResourcePool AssetId
   | AsIfUnderControlOf InvestigatorId
   | AsIfTurn InvestigatorId
   | EnemyAttacksOverride InvestigatorMatcher
   | AttackDealsEitherDamageOrHorror
+  | {- | On an INVESTIGATOR: the standard range of their attacks reaches this many
+    locations further. Read by cards worded relative to that range -- Springfield
+    M1903's taboo adds a location to it.
+    -}
+    AttackRangeIncrease Int
   | AttacksCannotBeCancelled
   | Barricades [LocationId]
+  | BaseShroud Int
   | BaseSkill Int
   | BaseSkillOf {skillType :: SkillType, value :: Int}
   | BaseSkillOfCalculated {skillType :: SkillType, calculation :: GameCalculation}
@@ -207,6 +250,32 @@ data ModifierType
   | CannotDisengageEnemies
   | CannotDrawCards
   | CannotDrawCardsFromPlayerCardEffects
+  | {- | This investigator is left out of the game's own "each investigator draws
+    an encounter card" entirely -- out of the draw and out of Gloria Goldberg's
+    draw-order choice, rather than handed a draw that then does nothing. Honored
+    by 'Arkham.Message.AllDrawEncounterCard' and its per-investigator
+    @ForInvestigator@, which is the mythos draw and the handful of cards that
+    re-run it.
+
+    It does NOT cover an effect that names this investigator and tells them to
+    draw an encounter card; 'CannotDrawCards' does not either (it gates what may
+    be offered and the opening hand, not a draw the game pushes). An out-of-play
+    seat that must be unreachable by everything needs its own enumerated list of
+    bans -- see /Ritual Circle: A Harnessed Future/.
+    -}
+    CannotDrawEncounterCards
+  | {- | "Cannot willingly end their turn". Drops the end-turn button from the
+    player window, and nothing else: an effect that ends the turn for you is
+    not the investigator choosing to, so it still resolves.
+
+    Only while the window offers something else. A window with no other option
+    keeps the button, since there would otherwise be no way out of the turn at
+    all; see 'Arkham.Investigator.Runner.Action.handlePlayerWindow'. Whatever
+    condition the card attaches to -- /Ritual Circle: A Harnessed Future/ holds
+    you while you have actions remaining -- belongs in the matcher that applies
+    this, not here.
+    -}
+    CannotEndTurn
   | CannotEngage InvestigatorId
   | CannotEnter LocationId
   | {- | "You cannot enter X except by <source>". Unlike 'CannotEnter' this is
@@ -246,6 +315,7 @@ data ModifierType
   | CannotReady
   | CannotReplaceWeaknesses
   | CannotRevealCards
+  | CannotSealChaosToken ChaosTokenFace
   | CannotSpawnIn LocationMatcher
   | CannotSpendClues
   | CannotSpendKeys
@@ -253,14 +323,20 @@ data ModifierType
   | CannotLeavePlay
   | CannotLeaveYourHand
   | CannotTakeAction ActionTarget
+  | CannotSpendLastActions Int
   | CannotPerformAction ActionTarget
   | CannotTakeControlOfClues
   | CannotTriggerAbilityMatching AbilityMatcher
   | CannotTriggerFastAbilities
+  | {- | An asset played with no room for it stays anyway, unslotted, rather
+    than discarding something to make room or being discarded itself. Natalie
+    Soulier, who then sweeps them up again at the start of upkeep.
+    -}
+    KeepAssetsInExcessOfSlots
   | CardsCannotLeaveYourDiscardPile
   | ChangeChaosTokenModifier ChaosTokenModifier
   | ChangeRevealStrategy RevealStrategy
-  | DrawAdditionalChaosTokens Int
+  | DrawAdditionalChaosTokens Int AdditionalReveals
   | ChangeSpawnLocation LocationMatcher LocationMatcher
   | ChangeSpawnWith InvestigatorId SpawnAt
   | ChaosTokenFaceModifier [ChaosTokenFace]
@@ -270,7 +346,35 @@ data ModifierType
   | CommitCost Cost
   | ConnectedToWhen LocationMatcher LocationMatcher
   | ForMovementConnectedToWhen LocationMatcher LocationMatcher
+  | {- | "You may initiate a move even if there are no connecting locations in play."
+    (Ages Unwound's /On the Lam/.) The location counts as accessible to itself, but
+    only while nothing else is accessible from it, so a move to where you already
+    stand becomes offerable exactly where the card's permission is the only thing
+    that could produce a move -- for a reaction that then retargets it.
+
+    Honored in three places, all of which otherwise drop the mover's own location:
+    the 'Arkham.Matcher.AccessibleFrom' branch of 'Arkham.Game.getLocationsMatching',
+    which is the single source of truth and is asked by the other two;
+    'Arkham.Helpers.Location.getCanMoveToLocationsWith'(@_@); and
+    'Arkham.Message.Lifted.Move.moveToEdit'. Each short-circuits to its previous
+    behavior when no location carries this, so a board where anything is accessible
+    -- i.e. every scenario that does not grant it -- is untouched.
+    -}
+    ConnectsToSelfWhenIsolated
+  | {- | On the MOVER (investigator or enemy), not on a location: "while moving, treat
+    your location as if it were connected to ...". Connection queries read the start
+    location's modifiers, so a mover-scoped connection cannot be expressed as a
+    location modifier; the movement helpers inject this onto the mover's location for
+    the duration of the query, the way hunter movement already does for
+    'HunterConnectedTo'.
+    -}
+    MovesAsIfConnectedTo LocationMatcher
   | ControlledAssetsCannotReady
+  | {- | "Your exhausted cards cannot ready", which is wider than
+    'ControlledAssetsCannotReady': an event in play can be exhausted too, and a
+    card that says /cards/ rather than /assets/ has to reach it.
+    -}
+    ControlledCardsCannotReady
   | CountAllDoomInPlay
   | CountsAsInvestigatorForHunterEnemies
   | CountsAsDifferentLocation
@@ -293,6 +397,13 @@ data ModifierType
   | DoNotRevealAnotherChaosToken -- see: Ancient Covenant (2)
   | DoNotTakeUpSlot SlotType
   | DoNotTakeUpSlots
+  | {- | Isolates a location's connections: it connects to nothing and nothing
+    connects to it, while staying in play for everything else. Wired outbound in
+    'Arkham.Helpers.Location.connectedMatcherParts' and inbound in the
+    @LocationWithSymbol@ branch of 'Arkham.Game.getLocationsMatching'. Unlike
+    'LosesConnectionSymbol', which drops one symbol and is outbound-only.
+    -}
+    DoesNotConnect
   | DoesNotDamageOtherInvestigator
   | DoesNotReadyDuringUpkeep
   | DoomSubtracts
@@ -301,7 +412,15 @@ data ModifierType
   | DoubleDifficulty
   | DoubleNegativeModifiersOnChaosTokens
   | DoubleModifiersOnChaosTokens
+  | {- | Notify the card this many extra times when a chaos token it is waiting
+    on is revealed, so its "when/if/after you reveal" effect resolves again.
+    -}
+    ResolveEffectsAdditionalTimes Int
   | DoubleSkillIcons
+  | {- | Double only the listed icons on a committed card, leaving the rest
+    (notably @WildIcon@) counted once.
+    -}
+    DoubleSkillIconsOf [SkillIcon]
   | DoubleSuccess
   | DuringEnemyPhaseMustMoveToward Target
   | EffectsCannotBeCanceled
@@ -316,6 +435,22 @@ data ModifierType
   | EnemyFight Int
   | EnemyFightActionCriteria CriteriaOverride
   | EnemyFightWithMin Int (Min Int)
+  | {- | Say this investigator's arrival at a location with this i18n key
+    instead of "moves to" / "is moved to", and as flavour rather than as an
+    action -- see 'Arkham.Log.Narrator'. The key is handed the same
+    @investigator@ and @location@ variables the default line uses.
+
+    For an arrival that is not a move at all. /Ritual Circle: A Harnessed
+    Future/ hands back a seat it had taken out of the game, and "Daisy Walker
+    moves to Ritual Circle" sends the reader looking for an action nobody
+    spent.
+
+    It replaces the line for __every__ arrival while it holds, so it belongs
+    only on a seat that can arrive the one way: the Ritual Circle carries it on
+    a suspended investigator, who is under 'CannotMove' until the card itself
+    puts them back.
+    -}
+    EntersLocationNarratedAs Text
   | EntersPlayWithDoom Int
   | CanEvadeOverride CriteriaOverride
   | ExhaustIfDefeated
@@ -323,6 +458,11 @@ data ModifierType
   | FailTies
   | FewerActions Int
   | FewerMatchingIconsPerCard Int
+  | {- | Ignore this many matching icons committed to each skill test this
+    investigator performs, across every card committed to it, rather than
+    'FewerMatchingIconsPerCard''s per-card reckoning.
+    -}
+    FewerMatchingIcons Int
   | FewerSlots SlotType Int
   | ForEach GameCalculation [ModifierType]
   | ForceConcealedPlacement Placement
@@ -331,6 +471,15 @@ data ModifierType
   | ForceSpawnLocation LocationMatcher
   | ForcedChaosTokenChange ChaosTokenFace [ChaosTokenFace]
   | Foresight Text
+  | {- | On a 'ChaosTokenFaceTarget': this face also carries every chaos token effect
+    DECLARED for the named face, so the skill test window predicts it.
+
+    A declaration only (see 'abilityChaosTokenEffects') -- the card that broadens the
+    faces still resolves the effect itself. The Masque of the Red Death's agendas print
+    exactly this: "add each [skull] effect on your location to each [cultist] and
+    [tablet] token you reveal during skill tests."
+    -}
+    GainsChaosTokenEffectsOf ChaosTokenFace
   | GainVictory Int
   | GiveAdditionalAction AdditionalAction
   | HandSize Int
@@ -359,6 +508,13 @@ data ModifierType
     -}
     IgnoreChaosTokenSymbolEffects
   | IgnoreCommitOneRestriction
+  | {- | The tokens stay on the card and are still clues to the card itself, but
+    @n@ of them are subtracted from every clue count the engine reads off it:
+    the controller's 'InvestigatorClues' (so they are not spendable), the clue
+    matchers (so the card is not offered as a clue source), and anything
+    aggregating 'AssetClues'. The mirror of 'IgnoreDoomOnThis'.
+    -}
+    IgnoreCluesOnThis Int
   | IgnoreDoomOnThis Int
   | IgnoreEngagementRequirement
   | IgnoreHandSizeReduction
@@ -367,11 +523,46 @@ data ModifierType
   | IgnorePlayableModifierContexts
   | IgnoreRetaliate
   | IgnoreRevelation
+  | {- | On an INVESTIGATOR: drop the always-on skill bonuses their assets publish
+    onto them. Read at collection time in 'Arkham.Helpers.Modifiers.getModifiers'',
+    beside 'CannotReceiveModifiersFromPlayerSources', which is far broader --- that one
+    takes every modifier from every player card (health, sanity, slots, actions), while
+    this one takes only skill bonuses, and only from assets.
+
+    "A bonus to a skill" is read narrowly and only at the top level: a positive
+    'SkillModifier', 'ActionSkillModifier' or 'AnySkillValue'. A NEGATIVE value is a
+    penalty, not a bonus, and is left alone --- the wording this exists for is "lose all
+    bonuses", which never improves a skill. The calculated forms
+    ('CalculatedSkillModifier', 'AnySkillValueCalculated') are also left alone, since
+    their sign is not knowable without evaluating a 'GameCalculation', which this filter
+    cannot do without re-entering modifier collection. Skill /substitution/
+    ('AddSkillValue', 'AddSkillToOtherSkill', 'UseSkillInPlaceOf'), base-value
+    ('BaseSkill', 'SetSkillValue', 'DoubleBaseSkillValue') and commit-icon
+    ('AddSkillIcons') modifiers are not bonuses and are untouched.
+
+    A bonus counts as "printed on the asset" only when the asset entity publishes it
+    itself --- @controllerGets@ and friends, source exactly @AssetSource@ (an
+    @AbilitySource (AssetSource _) _@ does NOT match) and no 'modifierEffect' stamp. A
+    bonus a card ADDS DURING AN ACTION arrives through a window-modifier effect
+    instead ('skillTestModifier', 'modifySkill'), which 'Arkham.Effect.Types' stamps
+    with its effect id, so those survive. That split is what lets the clause carry its
+    usual parenthetical: Holy Rosary's +1 [willpower] and Boxing Gloves' +1 [combat]
+    while fighting go away, while .45 Automatic's and Machete's +1 [combat] from
+    activating them do not.
+    -}
+    IgnoreSkillBonusesFromAssets
   | RevelationModifier Source ModifierType
   | IgnoreText
   | IgnoreTextOnLocation LocationMatcher
   | InVictoryDisplayForCountingVengeance
   | IncreaseCostOf ExtendedCardMatcher Int
+  | {- | A composite enemy: several enemy cards that are a single enemy on the map
+    (Cthulhu and the facets on his Cthulhu Board). The card carrying this is never
+    itself fought or evaded; interacting with it means choosing one of the members.
+    Written with 'Arkham.Helpers.Modifiers.interactAsOneOf', which pairs it with the
+    @Cannot*@ modifiers that keep the card itself off every target list.
+    -}
+    InteractAsOneOf EnemyMatcher
   | InvestigateActionCriteria CriteriaOverride
   | IsEmptySpace
   | IsPointOfDamage
@@ -381,6 +572,7 @@ data ModifierType
   | LeaveCardWhereItIs
   | LookAtDepth Int
   | LosePatrol
+  | LosesConnectionSymbol LocationSymbol
   | ForcePatrol LocationMatcher
   | LoseVictory
   | MaxCluesDiscovered Int
@@ -392,12 +584,34 @@ data ModifierType
   | MayIgnoreLocationEffectsAndKeywords
   | MetaModifier Value
   | ModifierIfSucceededBy Int Modifier
+  | MovingToDoesNotProvokeAttacksOfOpportunity LocationMatcher
   | Mulligans Int
   | MustBeCommitted
   | MustChooseEnemy EnemyMatcher
   | MustFight EnemyId
   | MustTakeAction ActionTarget
   | MustPerformAbilityIfCan AbilityRef
+  | {- | This investigator has a turn that was suspended mid-turn and is owed the
+    rest of it. Carried from the moment of suspension until the resumed turn
+    ends, and honored in three places, all in the investigation phase:
+
+    * 'Arkham.Message.ChooseTurnPlayer' narrows the offer to the investigators
+      carrying this while any of them still has a turn coming, so a resumed turn
+      comes before anyone else's. Several of them are still /chosen between/
+      rather than ordered for the players.
+    * that same choice resolves as 'Arkham.Question.ResumeTurnPlayer' rather
+      than @SetTurnPlayer@, so the turn is picked back up instead of begun: no
+      @TurnBegins@ windows, and the investigator lands in 2.2.1.
+    * @Begin InvestigationPhase@ leaves out its own player window between 2.1
+      and 2.2, because a turn that resumes as the phase begins is already in
+      progress -- the phase never reaches a point between turns.
+
+    /Ritual Circle: A Harnessed Future/ is what wants it. What it still cannot
+    carry across the phase boundary is per-turn bookkeeping: @actionsTaken@,
+    @actionsPerformed@ and per-turn ability limits are reset by @Do BeginRound@
+    before the phase is reached.
+    -}
+    ResumesSuspendedTurn
   | NegativeToPositive
   | NoDamageDealt
   | NoInitialSwarm
@@ -422,6 +636,13 @@ data ModifierType
   | -- | Player cards that would be discarded are placed beneath the target instead
     PlaceUnderneathInsteadOfDiscard Target
   | PlaySource Source
+  | {- | This play IS the action, though the card itself costs no action: the action
+    was already spent elsewhere (Bob Jenkins' additional action pays for the play his
+    ability grants). Without it 'Arkham.ActiveCost' reads a zero action cost as "not an
+    action" and skips the attack of opportunity -- and with it the played card's own
+    'DoesNotProvokeAttacksOfOpportunity'.
+    -}
+    PlayProvokesAttacksOfOpportunity
   | PlayUnderControlOf InvestigatorId
   | PlayableCardOf InvestigatorId Card
   | PlayableModifierContexts [(CardMatcher, [ModifierType])]
@@ -447,6 +668,11 @@ data ModifierType
   | RevealChaosTokensBeforeCommittingCards
   | SanityModifier Int
   | CampaignModifier Text
+  | InvestigatorModifier Text
+  | {- | Only while an encounter card (including a player-deck treachery) asks
+    for a nearest/furthest location. Does not change movement connections.
+    -}
+    EncounterCardDistancesAreBidirectional
   | ScenarioModifier Text
   | ScenarioModifierValue Text Value
   | SearchDepth Int
@@ -470,6 +696,12 @@ data ModifierType
   | SetSkillValue {skillType :: SkillType, value :: Int}
   | SharesSlotWith Int CardMatcher -- card matcher allows us to check more easily from hand
   | ShroudModifier Int
+  | {- | "This location's shroud cannot be reduced." 'ShroudModifier's may still
+    raise it, but the result is floored at the location's base value.
+    'SetShroud' is deliberately exempt: it replaces the value outright rather
+    than modifying it.
+    -}
+    ShroudCannotBeReduced
   | ShuffleIntoAnyDeckInsteadOfDiscard
   | ShuffleIntoDeckInsteadOfDiscard
   | SkillCannotBeIncreased SkillType
@@ -506,6 +738,16 @@ data ModifierType
   | WillCancelHorror Int
   | XPModifier Text Int
   | TreatFullyFloodedAsPartiallyFlooded
+  | {- | On an INVESTIGATOR: their location counts as unflooded however flooded it is.
+    What carries a boat's occupants over open water; the sibling of
+    'TreatFullyFloodedAsPartiallyFlooded', which a diving suit grants.
+    -}
+    TreatLocationAsUnflooded
+  | {- | On an INVESTIGATOR: where a card would have them "choose one", they resolve
+    every option instead (via 'chooseOneAtATimeM'). Only read by the cards whose
+    wording calls for it, so it does not leak into unrelated choices.
+    -}
+    MustResolveAllOptions
   | UIModifier UIModifier
   | BecomeHomunculusWhenDefeated
   | BecomeInvestigator InvestigatorId
@@ -565,11 +807,39 @@ instance IsLabel "alert" ModifierType where
 instance IsLabel "aloof" ModifierType where
   fromLabel = AddKeyword Aloof
 
+instance IsLabel "hunter" ModifierType where
+  fromLabel = AddKeyword Arkham.Keyword.Hunter
+
 data Modifier = Modifier
   { modifierSource :: Source
   , modifierType :: ModifierType
   , modifierActiveDuringSetup :: Bool
   , modifierCard :: Maybe Card
+  , modifierEffect :: Maybe EffectId
+  {- ^ Stamped on by 'HasModifiersFor Effect', so the client can tell which
+  modifiers a 'DisableEffect' can take back off.
+  -}
+  , modifierPrinted :: Bool
+  {- ^ True when the card gave this to ITSELF unconditionally -- i.e. 'modifySelf'
+  rather than 'modifySelfWhen'. Such a modifier is just the card's own printed
+  text restated, so the client drops it from the modifier panel: a card reading
+  "Cannot leave play" beside a row reading "Cannot leave play" tells a player
+  nothing they are not already looking at.
+
+  A CONDITIONAL self-modifier is not printed in this sense and stays visible,
+  because its presence is the news -- it says the condition is currently met.
+  -}
+  , modifierSubsumed :: Bool
+  {- ^ True when this exists only so a COMPOSITE entity and the cards it stands
+  for behave as one -- Cthulhu and the three facets on the Cthulhu Board. It
+  runs both ways: the facets get @CannotAttackDuringEnemyPhase@ because Cthulhu
+  does the attacking, and Cthulhu gets @CannotBeAttacked@ because you attack a
+  facet. Neither is news about the card it sits on; it is the encounter's own
+  shape, which the player can see on the board. The client drops these.
+
+  Distinct from 'modifierPrinted', which says the card's own text already reads
+  this. Nothing is printed on a facet about not attacking.
+  -}
   }
   deriving stock (Show, Eq, Ord, Data)
 
@@ -585,11 +855,22 @@ instance HasField "activeDuringSetup" Modifier Bool where
 instance HasField "card" Modifier (Maybe Card) where
   getField = modifierCard
 
+instance HasField "effect" Modifier (Maybe EffectId) where
+  getField = modifierEffect
+
 overModifierTypeM :: Monad m => (ModifierType -> m ModifierType) -> Modifier -> m Modifier
 overModifierTypeM f m = f (modifierType m) <&> \mt -> m {modifierType = mt}
 
 setActiveDuringSetup :: Modifier -> Modifier
 setActiveDuringSetup m = m {modifierActiveDuringSetup = True}
+
+-- | Drop the clues 'IgnoreCluesOnThis' hides from a raw clue count.
+subtractIgnoredClues :: [ModifierType] -> Int -> Int
+subtractIgnoredClues mods n = foldl' go n mods
+ where
+  go k = \case
+    IgnoreCluesOnThis x -> max 0 (k - x)
+    _ -> k
 
 mconcat
   [ deriveToJSON defaultOptions ''ModifierType
@@ -610,6 +891,11 @@ mconcat
                     <|> withObject "CanPlayUnderControlOf" parseRecord contents
                     <|> (flip CanPlayUnderControlOf Anyone <$> parseJSON contents)
                 Nothing -> parseRecord v
+            "DrawAdditionalChaosTokens" -> do
+              contents <- (Right <$> v .: "contents") <|> (Left <$> v .: "contents")
+              case contents of
+                Left n -> pure $ DrawAdditionalChaosTokens n ResolveOne
+                Right (n, reveals) -> pure $ DrawAdditionalChaosTokens n reveals
             "MaxDamageTaken" -> do
               contents <- (Right <$> v .: "contents") <|> (Left <$> v .: "contents")
               case contents of
@@ -650,7 +936,20 @@ mconcat
                 Right (s, n) -> pure $ XPModifier s n
             _ -> $(mkParseJSON defaultOptions ''ModifierType) (Object v)
       |]
-  , deriveJSON (aesonOptions $ Just "modifier") ''Modifier
+  , deriveToJSON (aesonOptions $ Just "modifier") ''Modifier
   , deriveJSON defaultOptions ''UIModifier
   , makePrisms ''ModifierType
   ]
+
+-- Hand-written so a payload from before `effect` existed -- a recorded game, or
+-- the debug client's `EffectModifiers` -- still parses.
+instance FromJSON Modifier where
+  parseJSON = withObject "Modifier" \o -> do
+    modifierSource <- o .: "source"
+    modifierType <- o .: "type"
+    modifierActiveDuringSetup <- o .: "activeDuringSetup"
+    modifierCard <- o .:? "card"
+    modifierEffect <- o .:? "effect"
+    modifierPrinted <- o .:? "printed" .!= False
+    modifierSubsumed <- o .:? "subsumed" .!= False
+    pure Modifier {..}

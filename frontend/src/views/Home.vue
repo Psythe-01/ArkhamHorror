@@ -1,36 +1,94 @@
 <script lang="ts" setup>
 import { ref, computed, Ref } from 'vue';
 import { useUserStore } from '@/stores/user';
-import { useRouter, useRoute } from 'vue-router';
-import { deleteEvent, deleteGame, fetchGames, fetchEvents, fetchNotifications } from '@/arkham/api';
+import { useCardStore } from '@/stores/cards';
+import { useRouter } from 'vue-router';
+import { deleteEvent, deleteGame, fetchGames, fetchEvents, fetchNotifications, fetchSpectatableGameActivity } from '@/arkham/api';
 import { cullGameLocalStorage, removeGameLocalStorage } from '@/arkham/localStorage';
-import type { GameDetails } from '@/arkham/types/Game';
+import { isDevBuild } from '@/arkham/displayRules';
+import type { BrokenGameDetails, GameDetails } from '@/arkham/types/Game';
 import type { EventListEntry } from '@/arkham/types/EpicEvent';
 import type { AppNotification } from '@/arkham/api';
 import GameRow from '@/arkham/components/GameRow.vue';
 import EventRow from '@/arkham/components/EventRow.vue';
-import NewGame from '@/arkham/views/NewCampaign.vue';
+import AnnouncementFeed from '@/arkham/components/AnnouncementFeed.vue';
 import ImportGame from '@/arkham/components/ImportGame.vue';
 import PrimaryButton from '@/components/PrimaryButton.vue';
+import SegmentedToggle from '@/components/SegmentedToggle.vue';
 import { storeToRefs } from 'pinia';
+import { useI18n } from 'vue-i18n';
 
-const route = useRoute()
+const { t } = useI18n()
 const router = useRouter()
 const store = useUserStore()
+const cardStore = useCardStore()
 const { currentUser } = storeToRefs(store)
 const games: Ref<GameDetails[]> = ref([])
+const brokenGames: Ref<BrokenGameDetails[]> = ref([])
 const events: Ref<EventListEntry[]> = ref([])
 const notifications: Ref<AppNotification[]> = ref([])
 
-const dismissedNotifications = JSON.parse(localStorage.getItem('dismissedNotifications') ?? "[]")
+/* Whether the right-hand column exists at all. Announcements are the only thing
+ * in it today, so with none left the games list takes the whole width back
+ * rather than leaving an empty gutter; a second panel ORs into this. */
+const hasFeed = computed(() => notifications.value.length > 0)
 
 const activeGames = computed(() => games.value.filter(g => g.gameState.tag !== 'IsOver'))
 const finishedGames = computed(() => games.value.filter(g => g.gameState.tag === 'IsOver'))
+
+type Tab = 'active' | 'finished'
+type OutcomeFilter = 'all' | 'won' | 'lost'
+
+/* Null until the player picks a tab, so that until they do we can land them on
+ * whichever tab actually has something in it -- someone whose games are all
+ * finished should not arrive at an empty page. */
+const chosenTab = ref<Tab | null>(null)
+const tab = computed<Tab>(() => {
+  if (chosenTab.value) return chosenTab.value
+  if (activeGames.value.length > 0 || events.value.length > 0 || brokenGames.value.length > 0) return 'active'
+  return finishedGames.value.length > 0 ? 'finished' : 'active'
+})
+
+const outcomeFilter = ref<OutcomeFilter>('all')
+const wonGames = computed(() => finishedGames.value.filter(g => g.outcome?.result === 'Won'))
+const lostGames = computed(() => finishedGames.value.filter(g => g.outcome?.result === 'Lost'))
+
+/* A finished game can still have no verdict -- a standalone, or a campaign that
+ * ended in a way we cannot read -- so Won and Lost need not add up to All. */
+const shownFinishedGames = computed(() => {
+  switch (outcomeFilter.value) {
+    case 'won': return wonGames.value
+    case 'lost': return lostGames.value
+    default: return finishedGames.value
+  }
+})
+
+const tabOptions = computed(() => [
+  { value: 'active' as Tab, label: t('activeGames'), count: activeGames.value.length + events.value.length },
+  { value: 'finished' as Tab, label: t('finishedGames'), count: finishedGames.value.length },
+])
+
+const outcomeOptions = computed(() => [
+  { value: 'all' as OutcomeFilter, label: t('home.allOutcomes'), count: finishedGames.value.length },
+  { value: 'won' as OutcomeFilter, label: t('gameRow.won'), count: wonGames.value.length },
+  { value: 'lost' as OutcomeFilter, label: t('gameRow.lost'), count: lostGames.value.length },
+])
 
 fetchGames().then((result) => {
   const availableGames = result.filter((g) => g.tag === 'game') as GameDetails[]
   cullGameLocalStorage(availableGames)
   games.value = availableGames
+  /* One request for every custom investigator on the page, rather than each row
+   * buying the whole of its game's card set to read a portrait off it. */
+  cardStore.ensureCustomCardPortraits(
+    availableGames.flatMap((game) => [
+      ...game.investigators.map((investigator) => investigator.id),
+      ...Object.values(game.otherInvestigators).map((investigator) => investigator.id),
+    ]),
+  )
+  // Only dev builds get the broken-game rows: in production an unloadable game
+  // is noise a player cannot act on beyond deleting it.
+  brokenGames.value = isDevBuild() ? (result.filter((g) => g.tag === 'error') as BrokenGameDetails[]) : []
 })
 
 // Epic Multiplayer events surface as a single entry each, inline with regular
@@ -46,7 +104,18 @@ fetchEvents().then((result) => {
   events.value = [...byId.values()]
 })
 
-fetchNotifications().then((result) => notifications.value = result.filter((n: AppNotification) => !dismissedNotifications.includes(n.id)))
+fetchNotifications().then((result) => notifications.value = result)
+
+/* How many games are open to spectators right now, for the badge on the Watch
+ * button. The digest is the ids-only probe the watch page polls, so this is a
+ * handful of uuids rather than a game apiece -- but it is read once on mount
+ * and left alone: the number is an invitation to click through, and the page
+ * behind the button is the one that keeps itself current. A failure just leaves
+ * the button unbadged. */
+const liveGameCount = ref(0)
+fetchSpectatableGameActivity()
+  .then((activity) => liveGameCount.value = activity.length)
+  .catch(() => liveGameCount.value = 0)
 
 async function deleteGameEvent(game: GameDetails) {
   deleteGame(game.id).then(() => {
@@ -55,13 +124,19 @@ async function deleteGameEvent(game: GameDetails) {
   });
 }
 
+async function deleteBrokenGame(game: BrokenGameDetails) {
+  deleteGame(game.id).then(() => {
+    removeGameLocalStorage(game.id)
+    brokenGames.value = brokenGames.value.filter((g) => g.id !== game.id)
+  })
+}
+
 async function deleteEpicEvent(event: EventListEntry) {
   deleteEvent(event.id).then(() => {
     events.value = events.value.filter((e) => e.id !== event.id)
   })
 }
 
-const newGame = ref(route.path === "/new-game" || false)
 const showImportGame = ref(false)
 const importGameRef = ref<any>(null)
 const importGameSelected = computed(() => !!importGameRef.value?.selectedFile)
@@ -69,63 +144,51 @@ const importGameCanSubmit = computed(() => importGameRef.value?.canSubmit ?? fal
 const importGameLoading = computed(() => importGameRef.value?.loading ?? false)
 const submitImportGame = () => importGameRef.value?.submit()
 
-// View Transition helper
-function withViewTransition(fn: () => void) {
-  const d = document as any
-  if (typeof d.startViewTransition === 'function') {
-    d.startViewTransition(() => fn())
-  } else {
-    fn()
-  }
-}
-
-const toggleNewGame = () => {
-  withViewTransition(() => {
-    newGame.value = !newGame.value
-    showImportGame.value = false
-    if (newGame.value === true) {
-      router.push({ path: "/new-game" })
-    } else {
-      router.push({ path: "/" })
-    }
-  })
-}
+const goToNewGame = () => router.push({ path: '/new-game' })
 
 const toggleImportGame = () => {
   showImportGame.value = !showImportGame.value
-}
-
-const dismissNotification = (notification: AppNotification) => {
-  localStorage.setItem('dismissedNotifications', JSON.stringify([notification.id, ...dismissedNotifications]))
-  notifications.value = notifications.value.filter(n => n.id !== notification.id)
 }
 </script>
 
 <template>
   <div class="page-container">
-    <NewGame v-if="currentUser && newGame" @close="toggleNewGame">
-      <template #cancel>
-        <button @click="toggleNewGame" class="cancel-new-game-button">
-          <span>{{ $t('cancel') }}</span>
-        </button>
-      </template>
-    </NewGame>
+    <div class="home page-content" :class="{ 'has-feed': hasFeed }">
+      <!-- Ahead of the games list in the document, as the banners were -- a
+           reader hears the news first, whichever column it is drawn in. -->
+      <aside v-if="hasFeed" class="home-feed" :aria-label="$t('home.feedLabel')">
+        <AnnouncementFeed v-if="notifications.length > 0" :notifications="notifications" />
+      </aside>
 
-    <div v-if="!newGame" class="home page-content">
-      <div class="notification" v-for="notification in notifications" :key="notification.id">
-        <p v-html="notification.body"></p>
-        <a @click.prevent="dismissNotification(notification)" href="#">{{ $t('home.dismiss') }}</a>
-      </div>
-
-      <div class="container">
+      <div class="home-main">
         <section>
           <header class="main-header">
-            <h2>{{$t('activeGames')}}</h2>
+            <div class="title-group">
+              <h2>{{$t('home.yourGames')}}</h2>
+              <SegmentedToggle
+                class="tabs"
+                :model-value="tab"
+                :options="tabOptions"
+                :label="$t('home.tabsLabel')"
+                @update:model-value="chosenTab = $event as Tab"
+              />
+            </div>
             <div class="header-actions">
+              <!-- Other people's games are a page of their own: they are not
+                   yours, and the only thing to do with one is watch it. -->
+              <RouterLink class="secondary-cta watch-cta" to="/watch">
+                <font-awesome-icon icon="eye" />
+                {{ $t('home.watchGames') }}
+                <span
+                  v-if="liveGameCount > 0"
+                  class="watch-count"
+                  :aria-label="$t('home.watchGamesAvailable', { count: liveGameCount }, { plural: liveGameCount })"
+                >{{ liveGameCount }}</span>
+              </RouterLink>
               <button v-if="currentUser" class="secondary-cta" type="button" @click="toggleImportGame">
                 {{ $t('home.loadGame') }}
               </button>
-              <PrimaryButton :label="$t('newGame')" @click="toggleNewGame" />
+              <PrimaryButton :label="$t('newGame')" @click="goToNewGame" />
             </div>
           </header>
           <Transition name="slide">
@@ -141,29 +204,54 @@ const dismissNotification = (notification: AppNotification) => {
                     :disabled="!importGameCanSubmit"
                     @click="submitImportGame"
                   >
-                    {{ importGameLoading ? 'Loading…' : 'Load Game' }}
+                    {{ importGameLoading ? $t('home.loadingGame') : $t('home.loadGame') }}
                   </button>
                 </div>
               </div>
               <ImportGame ref="importGameRef" />
             </div>
           </Transition>
-          <div v-if="activeGames.length === 0 && events.length === 0" class="box">
-            <p>{{ $t('home.noActiveGames') }}</p>
-          </div>
-          <EventRow
-            v-for="event in events"
-            :key="event.id"
-            :event="event"
-            :deleteEvent="() => deleteEpicEvent(event)"
-          />
-          <GameRow v-for="game in activeGames" :key="game.id" :game="game" :deleteGame="() => deleteGameEvent(game)" />
-        </section>
+          <template v-if="tab === 'active'">
+            <div v-if="activeGames.length === 0 && events.length === 0 && brokenGames.length === 0" class="box">
+              <p>{{ $t('home.noActiveGames') }}</p>
+            </div>
+            <div v-for="game in brokenGames" :key="game.id" class="broken-game">
+              <div class="broken-game-details">
+                <span class="broken-game-title">{{ game.name }}</span>
+                <span class="broken-game-error">{{ game.error }}</span>
+              </div>
+              <a href="#delete" class="broken-game-delete" @click.prevent="deleteBrokenGame(game)">
+                <font-awesome-icon icon="trash" />
+              </a>
+            </div>
+            <EventRow
+              v-for="event in events"
+              :key="event.id"
+              :event="event"
+              :deleteEvent="() => deleteEpicEvent(event)"
+            />
+            <GameRow v-for="game in activeGames" :key="game.id" :game="game" :deleteGame="() => deleteGameEvent(game)" />
+          </template>
 
-        <section>
-          <header><h2 v-if="finishedGames.length > 0">{{$t('finishedGames')}}</h2></header>
-          <GameRow v-for="game in finishedGames" :key="game.id" :game="game" :deleteGame="() => deleteGameEvent(game)" />
-
+          <template v-else>
+            <SegmentedToggle
+              v-if="finishedGames.length > 0"
+              class="outcome-filter"
+              :model-value="outcomeFilter"
+              :options="outcomeOptions"
+              :label="$t('home.outcomeFilterLabel')"
+              @update:model-value="outcomeFilter = $event as OutcomeFilter"
+            />
+            <div v-if="shownFinishedGames.length === 0" class="box">
+              <p>{{ finishedGames.length === 0 ? $t('home.noFinishedGames') : $t('home.noGamesForOutcome') }}</p>
+            </div>
+            <GameRow
+              v-for="game in shownFinishedGames"
+              :key="game.id"
+              :game="game"
+              :deleteGame="() => deleteGameEvent(game)"
+            />
+          </template>
         </section>
       </div>
     </div>
@@ -172,6 +260,52 @@ const dismissNotification = (notification: AppNotification) => {
 </template>
 
 <style scoped>
+/* Switching tabs changes how tall the page is, and a scrollbar that appears and
+   disappears with it shifts the whole column sideways under the pointer. Hold
+   the gutter open whether or not it is needed. */
+.page-container {
+  scrollbar-gutter: stable;
+}
+
+.broken-game {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--delete);
+  border-radius: 3px;
+  background-color: var(--box-background);
+}
+
+.broken-game-details {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.broken-game-title {
+  font-family: teutonic, sans-serif;
+  font-size: 1.6em;
+  color: var(--title);
+}
+
+.broken-game-error {
+  font-size: 0.8em;
+  color: var(--delete);
+  overflow-wrap: anywhere;
+}
+
+.broken-game-delete {
+  padding: 0;
+  font-size: 1.2em;
+  color: var(--delete);
+  &:hover {
+    color: #990000;
+  }
+}
+
 h2 {
   color: var(--title);
   font-size: 2em;
@@ -199,15 +333,62 @@ h2 {
   }
 }
 
+/* The toggles here are chrome: a muted pill, so the eye still goes to New Game. */
 .home {
-  max-width: 98vw;
-  min-width: 60vw;
+  --segmented-accent: var(--button-1-muted);
+  --segmented-accent-highlight: var(--button-1-muted-highlight);
+  /* A minimum the feed is never squeezed below, and a ceiling so that on a
+     very wide screen it stays a column of news rather than a second page. */
+  --feed-width: clamp(300px, 22vw, 420px);
+  /* Fluid rather than a fixed measure: the games list is rows of short text at
+     either end, so it reads better wide than it does boxed into the middle. */
+  width: 94vw;
   margin: 0 auto;
+  /* One column until there is a feed, so with nothing to announce the games
+     list takes the whole width back. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  /* Each column is as tall as its own contents: the feed must not stretch to
+     the height of a long games list, or it cannot stick. */
+  align-items: start;
+  gap: 20px;
   @media (max-width: 768px) {
-    min-width: unset;
     width: 100%;
     padding: 20px 12px 10px;
     box-sizing: border-box;
+  }
+}
+
+.home.has-feed {
+  grid-template-columns: minmax(0, 1fr) var(--feed-width);
+}
+
+.home-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  /* Second column, though it comes first in the document. */
+  order: 1;
+  /* Reading an announcement should not mean losing your place in the list, and
+     scrolling the list should not scroll the news away. */
+  position: sticky;
+  top: 0;
+  max-height: calc(100dvh - var(--nav-height) - 40px);
+  overflow-y: auto;
+}
+
+/* Below this the two columns no longer both fit, and the feed goes back to
+   where the banners were: above the list, where it is read on the way past. */
+@media (max-width: 1024px) {
+  .home.has-feed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .home-feed {
+    order: 0;
+    position: static;
+    max-height: none;
+    overflow-y: visible;
   }
 }
 
@@ -228,18 +409,6 @@ h2 {
 
 button {
   transition: background-color 0.3s linear;
-}
-
-button.cancel-new-game-button {
-  height: fit-content;
-  align-self: center;
-  font-size: 1em;
-  font-weight: bolder;
-  width: fit-content;
-  background-color: var(--survivor);
-  &:hover {
-    background-color: var(--survivor-extra-dark);
-  }
 }
 
 button.new-game-button {
@@ -407,39 +576,62 @@ header {
   }
 }
 
-.notification {
-  --text: #816F3A;
-  --border: var(--text);
-  --background: #FFF8E6;
+/* The tabs belong to the title, not to the actions, so they travel with it and
+   the pair wraps together once the header stops fitting on one line. */
+.main-header {
+  flex-wrap: wrap;
+}
+
+.title-group {
   display: flex;
-  flex-direction: row;
-  box-sizing: border-box;
-  padding: 10px;
-  border: 2px solid var(--border);
-  color: var(--text);
-  margin-block: 10px;
-  font-size: 1.2em;
-  border-radius: 5px;
-  background-color: var(--background);
-  gap: 5px;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
 
-  > p {
-    flex: 1;
-  }
-
-  :deep(a) {
-    color: var(--seeker-dark);
-    text-decoration: underline;
+  h2 {
+    flex: none;
   }
 }
 
-header.main-header {
-  view-transition-name: main-header;
-  h2 {
-    view-transition-name: main-header-title;
+.tabs {
+  flex: none;
+  min-width: 220px;
+}
+
+@media (max-width: 768px) {
+  .main-header {
+    flex-direction: column;
+    align-items: stretch;
   }
-  .primary-btn {
-    view-transition-name: main-header-button;
+
+  .header-actions {
+    justify-content: flex-start;
   }
+}
+
+.outcome-filter {
+  margin-bottom: 10px;
+  max-width: 360px;
+}
+
+/* A link wearing a button's clothes, so it needs the centring a button has. */
+.watch-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
+/* Reads as a count on the button rather than as a second word in its label, so
+   it keeps the pill shape at any number of digits. */
+.watch-count {
+  background: var(--background-dark);
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  min-width: 1.6em;
+  padding: 3px 6px;
+  text-align: center;
 }
 </style>

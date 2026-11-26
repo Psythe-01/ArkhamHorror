@@ -1,9 +1,10 @@
 <script lang="ts" setup>
 import { useUserStore } from '@/stores/user'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
-import { ref, reactive, onUnmounted } from 'vue'
+import { computed, ref, reactive, onUnmounted } from 'vue'
 import { Credentials } from '../types'
 import { useI18n } from 'vue-i18n'
+import { isAxiosError } from 'axios'
 
 const { t } = useI18n()
 const store = useUserStore()
@@ -14,6 +15,8 @@ const credentials = reactive<Credentials>({
   password: '',
 })
 const signInError = ref<string|null>(null)
+const expired = computed(() => store.sessionExpired)
+const dormant = computed(() => store.accountDormant)
 
 const health = ref<boolean>(true)
 
@@ -35,14 +38,22 @@ async function authenticate() {
   signInError.value = null
   try {
     await store.authenticate(credentials)
+    store.sessionExpired = false
+    store.accountDormant = false
     const { nextUrl } = route.query
     if (nextUrl) {
       router.push({ path: nextUrl as string })
     } else {
       router.push({ path: '/' })
     }
-  } catch {
-    signInError.value = t("invalidEmailOrPassword")
+  } catch (error) {
+    /* 403 is the dormancy gate on an invite-only server (the password was
+     * right); 401 is the password. Telling them apart is the whole point --
+     * "invalid email or password" sends someone to the password reset form,
+     * which cannot help and will not say so. */
+    signInError.value = isAxiosError(error) && error.response?.status === 403
+      ? t("accountDormant")
+      : t("invalidEmailOrPassword")
   }
 }
 
@@ -58,6 +69,8 @@ onBeforeRouteLeave(() => {
 <template>
   <form v-if="health" @submit.prevent="authenticate">
     <header><i class="secret"></i></header>
+    <div class="notice" v-if="expired && !signInError">{{$t('sessionExpired')}}</div>
+    <div class="error" v-if="dormant && !signInError">{{$t('accountDormant')}}</div>
     <div class="error" v-if="signInError">{{signInError}}</div>
     <section>
       <div>
@@ -150,6 +163,14 @@ i.secret {
 .error {
   background:#E3CCCD;
   color: #900000;
+  border-radius: 5px;
+  margin: 10px 5px;
+  padding: 5px 10px;
+}
+
+.notice {
+  background: #D8DFC6;
+  color: #3D4A22;
   border-radius: 5px;
   margin: 10px 5px;
   padding: 5px 10px;

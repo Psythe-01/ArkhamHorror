@@ -1,6 +1,17 @@
 import { useSiteSettingsStore } from '@/stores/site_settings'
+import { useSettings } from '@/stores/settings'
+import { reprintedArt, variantArt } from '@/arkham/artVariants'
 import { replaceHomebrewIcons } from '@/arkham/homebrewAssets'
+import { iconClasses, runePlaceholder, runeSegmentPattern, runeTokenPlaceholder } from '@/arkham/icons'
 import { ref, type Ref } from 'vue';
+import {
+  cardArtReference,
+  customCardArt,
+  customCardDef,
+  customCardPlaceholder,
+  isCustomCardCode,
+} from '@/arkham/customCards'
+import { normalizeArkhamBuildDeckCodes } from '@/arkham/arkhamBuildImport'
 
 interface ImageHelper {
   root: string
@@ -50,6 +61,74 @@ export async function checkImageExists(language: string = localStorage.getItem('
   helper.loaded.value = true
 }
 
+/* `…/img/arkham/<language root>/<path>` → [root, path], or null for an English
+ * (root-less) image. */
+function languageRootPattern(): RegExp {
+  const roots = [...imgHelper.values()].map((h) => h.root).filter(Boolean)
+  return new RegExp(`/img/arkham/(${roots.join('|')})/(.+)$`)
+}
+
+/* The English image at the same path as a localized one: the language folder
+ * taken out, nothing else changed. An English URL comes back as it is. */
+export function withoutLanguageRoot(url: string): string {
+  const match = url.match(languageRootPattern())
+  if (!match) return url
+  const [whole, , path] = match
+  return url.slice(0, url.length - whole.length) + `/img/arkham/${path}`
+}
+
+/* The next URL to try after `current` failed, walking `candidates` in order;
+ * null once the last one has failed. */
+export function nextImageCandidate(candidates: (string | null)[], current: string): string | null {
+  const list = candidates.filter((c, i): c is string => !!c && candidates.indexOf(c) === i)
+  const at = list.indexOf(current)
+  return at >= 0 && at < list.length - 1 ? list[at + 1]! : null
+}
+
+/* A localized image the digest lists can still be missing from the host (a
+ * partial upload, a file removed after the digest was built), and the host then
+ * answers with the app's HTML, which fails to decode. An image that has no
+ * retries of its own falls back to the English art at the same path: the failed
+ * <img> is pointed at it, and the path is marked not fetchable so later `imgsrc`
+ * calls answer English directly.
+ *
+ * An image that does have its own retries (card faces try the 'a' side first)
+ * carries `data-fallback-chain` and walks its own list, which ends in English;
+ * stepping in there would cut the localized retries short. Error events do not
+ * bubble, hence the capture listener; it only acts on paths under a language
+ * root, so an English failure cannot loop. */
+let localizedFallbackInstalled = false
+
+export function installLocalizedImageFallback() {
+  if (localizedFallbackInstalled || typeof document === 'undefined') return
+  localizedFallbackInstalled = true
+
+  document.addEventListener(
+    'error',
+    (event) => {
+      const img = event.target
+      if (!(img instanceof HTMLImageElement)) return
+      if (img.dataset.fallbackChain !== undefined) return
+      const url = img.currentSrc || img.src
+      const match = url.match(languageRootPattern())
+      if (!match) return
+      const [, root, rawPath] = match
+      const path = decodeURIComponent((rawPath ?? '').split(/[?#]/)[0] ?? '')
+
+      for (const helper of imgHelper.values()) {
+        if (helper.root !== root) continue
+        const flag = helper.data.get(path)
+        if (flag) flag.value = false
+        else helper.data.set(path, ref(false))
+      }
+
+      if (img.srcset) img.removeAttribute('srcset')
+      img.src = withoutLanguageRoot(url)
+    },
+    true,
+  )
+}
+
 export function toCapitalizedWords(name: string) {
   const words = name.match(/[A-Z]?[a-z']+|[A-Z]/g) || [];
   return capitalize(words.map(lowercase).join(" "));
@@ -96,10 +175,25 @@ export function isLocalized(src: string) {
   return false
 }
 
-export function imgsrc(src: string) {
+/* `ignoreVariants` asks for the art the card itself names, rather than whatever
+ * the player's art preferences would swap in: the card browser shows each
+ * printing as it was printed, and the preference is about play. */
+export function imgsrc(src: string, ignoreVariants = false): string {
+  // A debug-authored card carries its art with it (a URL, or a data URI for a
+  // dropped image) rather than living under the asset host -- unless it names a
+  // printed card's art instead, which resolves down the ordinary path below.
+  if (isCustomCardCode(src)) {
+    const art = customCardArt(src)
+    if (!art) return customCardPlaceholder(src)
+    const reference = cardArtReference(art)
+    return reference ? imgsrc(cardImgPath(reference)) : art
+  }
+
   const store = useSiteSettingsStore()
   const language = localStorage.getItem('language') || 'en'
-  const path = src.replace(/^\//, '')
+  const path = src.replace(/^\//, '').replace(/^cards\/(.+)\.avif$/, (_, art: string) =>
+    `cards/${reprintedArt(ignoreVariants ? art : variantArt(art, useSettings().useVariants))}.avif`
+  )
   const fullPath = `${store.assetHost}/img/arkham/${path}`
 
   if (isLocalized(src)) {
@@ -117,21 +211,73 @@ export function imgsrc(src: string) {
   return fullPath
 }
 
+/* Box art for the campaign/scenario a game belongs to. A homebrew campaign keeps its
+ * boxes in its own folder, named by the part of the id after the leading colon -- the
+ * same shape as its set icons below. */
+export function campaignBox(campaignId: string): string {
+  if (campaignId.startsWith(':')) {
+    const homebrewId = campaignId.slice(1)
+    return imgsrc(`homebrew/${homebrewId}/boxes/${homebrewId}.jpg`)
+  }
+  return imgsrc(`boxes/${campaignId}.jpg`)
+}
+
+export function scenarioBox(scenarioId: string): string {
+  const homebrew = scenarioId.match(/^c?:([^:]+):(.+)$/)
+  if (homebrew) {
+    const [, homebrewId, boxId] = homebrew
+    return imgsrc(`homebrew/${homebrewId}/boxes/${boxId}.jpg`)
+  }
+  return imgsrc(`boxes/${scenarioId.replace(/^c/, '')}.jpg`)
+}
+
+/* Set icons for the campaign/scenario a game belongs to. A homebrew campaign keeps its
+ * icons in its own folder, and names them by the part of the id after the campaign: its
+ * own id is `:campaign`, a scenario's is `c:campaign:set`. */
+export function campaignSetIcon(campaignId: string): string {
+  if (campaignId.startsWith(':')) {
+    const homebrewId = campaignId.slice(1)
+    return imgsrc(`homebrew/${homebrewId}/sets/${homebrewId}.png`)
+  }
+  return imgsrc(`sets/${campaignId}.png`)
+}
+
+export function scenarioSetIcon(scenarioId: string, variant?: string | null): string {
+  const homebrew = scenarioId.match(/^c?:([^:]+):(.+)$/)
+  if (homebrew) {
+    const [, homebrewId, setId] = homebrew
+    return imgsrc(`homebrew/${homebrewId}/sets/${setId}.png`)
+  }
+  return imgsrc(`sets/${scenarioId.replace(/^c/, '')}${variant ? `-${variant}` : ''}.png`)
+}
+
 // Homebrew card art (prefixed codes) lives under its campaign folder.
 // `art` is a c-stripped card code, optionally with suffixes (e.g. "circus-ex-mortis:001b", "dark-matter:063aa").
 export function cardImgPath(art: string): string {
-  const homebrewMatch = art.match(/^:(.+):(\d+[a-z]*)$/)
+  // Custom card art is resolved by `imgsrc`, not by path.
+  if (isCustomCardCode(art)) return art
+
+  // The local part is usually the printed number, but a card with no number in
+  // the pack is named instead -- `:ages-unwound:xsoldier`, after the core
+  // engine's `xpolyp`/`xreanimated`.
+  const homebrewMatch = art.match(/^:(.+):([^:]+)$/)
 
   if (homebrewMatch) {
     const [, campaign, cardCode] = homebrewMatch
+    // The past-selves act deck uses C/D in game, but its art files use
+    // the usual front / b naming convention.
+    if (campaign === 'ages-unwound' && /^16[4-7][cd]$/.test(cardCode)) {
+      const artCode = cardCode.replace(/c$/, '').replace(/d$/, 'b')
+      return `homebrew/${campaign}/cards/${artCode}.avif`
+    }
     return `homebrew/${campaign}/cards/${cardCode}.avif`
   }
 
   return `cards/${art}.avif`
 }
 
-export function cardImg(art: string): string {
-  return imgsrc(cardImgPath(art))
+export function cardImg(art: string, ignoreVariants = false): string {
+  return imgsrc(cardImgPath(art), ignoreVariants)
 }
 
 export function pluralize(w: string, n: number) {
@@ -139,6 +285,10 @@ export function pluralize(w: string, n: number) {
   switch (language) {
     case 'ko': {
       return `${w} ${n}`
+    }
+    // Vietnamese nouns do not inflect for number: the count simply precedes them.
+    case 'vi': {
+      return `${n} ${w}`
     }
     case 'zh':
     case 'zh-cn': {
@@ -151,43 +301,42 @@ export function pluralize(w: string, n: number) {
 export function formatContent(body: string) {
   return replaceIcons(body).
     replace(/_([^_]*)_/g, '<strong>$1</strong>').
-    replace(/\*([^\*]*)\*/g, '<i>$1</i>')
+    replace(/\*([^\*]*)\*/g, '<i>$1</i>').
+    // A footnote marker, pointing at the numbered note a `FootnoteEntry` prints
+    // at the foot of the same panel.
+    replace(/\[\^(\d+)\]/g, '<sup class="footnote-ref">$1</sup>').
+    replace(/{asterisk}/g, '*').
+    replace(/{underscore}/g, '_')
 }
 
 export function replaceIcons(body: string) {
-  return replaceHomebrewIcons(body).
-    replace(/{action}/g, '<span class="action-icon"></span>').
-    replace(/{fast}/g, '<span class="fast-icon"></span>').
-    replace(/{reaction}/g, '<span class="reaction-icon"></span>').
-    replace(/{willpower}/g, '<span class="willpower-icon"></span>').
-    replace(/{intellect}/g, '<span class="intellect-icon"></span>').
-    replace(/{combat}/g, '<span class="combat-icon"></span>').
-    replace(/{agility}/g, '<span class="agility-icon"></span>').
-    replace(/{wild}/g, '<span class="wild-icon"></span>').
-    replace(/{guardian}/g, '<span class="guardian-icon"></span>').
-    replace(/{seeker}/g, '<span class="seeker-icon"></span>').
-    replace(/{rogue}/g, '<span class="rogue-icon"></span>').
-    replace(/{mystic}/g, '<span class="mystic-icon"></span>').
-    replace(/{survivor}/g, '<span class="survivor-icon"></span>').
-    replace(/{elderSign}/g, '<span class="elder-sign"></span>').
-    replace(/{autoFail}/g, '<span class="auto-fail"></span>').
-    replace(/{skull}/g, '<span class="skull-icon"></span>').
-    replace(/{cultist}/g, '<span class="cultist-icon"></span>').
-    replace(/{tablet}/g, '<span class="tablet-icon"></span>').
-    replace(/{elderThing}/g, '<span class="elder-thing-icon"></span>').
-    replace(/{bless}/g, '<span class="bless-icon"></span>').
-    replace(/{curse}/g, '<span class="curse-icon"></span>').
-    replace(/{frost}/g, '<span class="frost-icon"></span>').
-    replace(/{sealA}/g, '<span class="seal-a-icon"></span>').
-    replace(/{sealB}/g, '<span class="seal-b-icon"></span>').
-    replace(/{sealC}/g, '<span class="seal-c-icon"></span>').
-    replace(/{sealD}/g, '<span class="seal-d-icon"></span>').
-    replace(/{sealE}/g, '<span class="seal-e-icon"></span>').
-    replace(/{codex}/g, '<span class="codex-icon"></span>').
-    replace(/{day}/g, '<span class="day-icon"></span>').
-    replace(/{night}/g, '<span class="night-icon"></span>').
-    replace(/{perPlayer}/g, '<span class="per-player"></span>').
-    replace(/{rune([A-Z])}/g, `<span class="rune-$1"></span>`)
+  return Object.entries(iconClasses).reduce(
+    (acc, [key, cls]) => acc.replaceAll(`{${key}}`, `<span class="${cls}"></span>`),
+    replaceHomebrewIcons(body),
+  ).replace(runePlaceholder, '<span class="rune-$1"></span>')
+    .replace(runeTokenPlaceholder, (_, letter: string) => `<span class="rune-${letter.toUpperCase()}"></span>`)
+}
+
+export type RuneSegment = { text: string; rune?: never } | { rune: string; text?: never }
+
+/* Split a string into plain-text and rune segments.
+ *
+ * For the renderers that cannot use `formatContent`: the game log builds nodes
+ * rather than HTML, so it has no `v-html` to put a <span> through, and a rune in
+ * a card name would otherwise print as the raw "[tdc_rune_m]". Returning
+ * segments keeps the text escaped -- card names reach the log from card data, so
+ * handing them to `v-html` would be the wrong trade for one glyph. */
+export function splitRunes(body: string): RuneSegment[] {
+  const segments: RuneSegment[] = []
+  let cursor = 0
+  for (const match of body.matchAll(runeSegmentPattern)) {
+    const at = match.index ?? 0
+    if (at > cursor) segments.push({ text: body.slice(cursor, at) })
+    segments.push({ rune: (match[1] ?? match[2]).toUpperCase() })
+    cursor = at + match[0].length
+  }
+  if (cursor < body.length) segments.push({ text: body.slice(cursor) })
+  return segments
 }
 
 export type InvestigatorClass =
@@ -231,6 +380,13 @@ const CLASS_TO_CODES: Record<InvestigatorClass, Set<string>> = {
 }
 
 export function investigatorClass(code: string): CssClassFlags {
+  // An investigator you built is in no printed set, so its class comes off its
+  // own def rather than the table above.
+  if (isCustomCardCode(code)) {
+    const symbol = customCardDef(code)?.classSymbols?.[0]?.toLowerCase()
+    return symbol && symbol in CLASS_TO_CODES ? { [symbol as InvestigatorClass]: true } : {}
+  }
+
   const flags: CssClassFlags = {}
   for (const cls of Object.keys(CLASS_TO_CODES) as InvestigatorClass[]) {
     if (CLASS_TO_CODES[cls].has(code)) {
@@ -305,5 +461,15 @@ export function processArkhamBuildDeck<T extends { slots?: Record<string, number
     [key: string]: unknown
   }
   const mergedSlots = { ...(data.slots ?? {}), ...(hiddenSlotCards ?? {}) }
-  return { ...data, ...hiddenRest, slots: mergedSlots, url }
+  // arkham.build names a custom card by its own bare UUID; this app only ever
+  // recognizes a custom card by a `*`-prefixed code, so any such code here has
+  // to be rewritten before this deck reaches validation or it will look like
+  // it references cards that don't exist.
+  return normalizeArkhamBuildDeckCodes({ ...data, ...hiddenRest, slots: mergedSlots, url })
+}
+
+export function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
 }

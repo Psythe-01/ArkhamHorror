@@ -10,22 +10,42 @@ import Arkham.Source
 import Data.Aeson.TH
 import GHC.Records
 
+{- | A 'Nothing' value with neither flag set is one the engine could not work
+out outside a skill test; the debug calculator asks the player for it.
+-}
+data DebugRevealedChaosToken = DebugRevealedChaosToken
+  { debugRevealedToken :: ChaosToken
+  , debugRevealedValue :: Maybe Int
+  , debugRevealedAutoFail :: Bool
+  , debugRevealedAutoSuccess :: Bool
+  }
+  deriving stock (Show, Eq, Generic)
+
 data ChaosBag = ChaosBag
   { chaosBagChaosTokens :: [ChaosToken]
   , chaosBagSetAsideChaosTokens :: [ChaosToken]
   , chaosBagRevealedChaosTokens :: [ChaosToken]
   , chaosBagChoice :: Maybe ChaosBagStepState
-  , chaosBagForceDraw :: Maybe ChaosTokenFace
+  , chaosBagForceDraw :: [ChaosTokenFace]
   , chaosBagTokenPool :: [ChaosToken]
   , chaosBagTotalRevealedChaosTokens :: [ChaosToken]
   , chaosBagPendingRequests :: Map Source [ChaosToken]
+  , chaosBagDebugRevealedChaosTokens :: [DebugRevealedChaosToken]
   }
   deriving stock (Show, Eq, Generic)
 
 allChaosBagChaosTokens :: ChaosBag -> [ChaosToken]
-allChaosBagChaosTokens ChaosBag {..} = nub $ chaosBagChaosTokens <> chaosBagSetAsideChaosTokens <> chaosBagRevealedChaosTokens
+allChaosBagChaosTokens ChaosBag {..} =
+  nub
+    $ chaosBagChaosTokens
+    <> chaosBagSetAsideChaosTokens
+    <> chaosBagRevealedChaosTokens
+    <> map debugRevealedToken chaosBagDebugRevealedChaosTokens
 
-$(deriveToJSON (aesonOptions $ Just "chaosBag") ''ChaosBag)
+mconcat
+  [ deriveJSON (aesonOptions $ Just "debugRevealed") ''DebugRevealedChaosToken
+  , deriveToJSON (aesonOptions $ Just "chaosBag") ''ChaosBag
+  ]
 
 instance FromJSON ChaosBag where
   parseJSON = withObject "ChaosBag" \o -> do
@@ -33,10 +53,12 @@ instance FromJSON ChaosBag where
     chaosBagSetAsideChaosTokens <- o .: "setAsideChaosTokens"
     chaosBagRevealedChaosTokens <- o .: "revealedChaosTokens"
     chaosBagChoice <- o .:? "choice"
-    chaosBagForceDraw <- o .:? "forceDraw"
+    -- old exports stored a single face
+    chaosBagForceDraw <- (o .:? "forceDraw" .!= []) <|> (maybeToList <$> (o .:? "forceDraw"))
     chaosBagTokenPool <- o .: "tokenPool"
     chaosBagTotalRevealedChaosTokens <- o .:? "totalRevealedChaosTokens" .!= []
     chaosBagPendingRequests <- o .:? "pendingRequests" .!= mempty
+    chaosBagDebugRevealedChaosTokens <- o .:? "debugRevealedChaosTokens" .!= []
     pure ChaosBag {..}
 
 emptyChaosBag :: ChaosBag
@@ -46,10 +68,11 @@ emptyChaosBag =
     , chaosBagSetAsideChaosTokens = []
     , chaosBagRevealedChaosTokens = []
     , chaosBagChoice = Nothing
-    , chaosBagForceDraw = Nothing
+    , chaosBagForceDraw = []
     , chaosBagTokenPool = []
     , chaosBagTotalRevealedChaosTokens = []
     , chaosBagPendingRequests = mempty
+    , chaosBagDebugRevealedChaosTokens = []
     }
 
 instance HasField "revealed" ChaosBag [ChaosToken] where
@@ -64,7 +87,7 @@ chaosTokensL = lens chaosBagChaosTokens $ \m x -> m {chaosBagChaosTokens = x}
 tokenPoolL :: Lens' ChaosBag [ChaosToken]
 tokenPoolL = lens chaosBagTokenPool $ \m x -> m {chaosBagTokenPool = x}
 
-forceDrawL :: Lens' ChaosBag (Maybe ChaosTokenFace)
+forceDrawL :: Lens' ChaosBag [ChaosTokenFace]
 forceDrawL = lens chaosBagForceDraw $ \m x -> m {chaosBagForceDraw = x}
 
 pendingRequestsL :: Lens' ChaosBag (Map Source [ChaosToken])
@@ -81,6 +104,10 @@ revealedChaosTokensL =
 totalRevealedChaosTokensL :: Lens' ChaosBag [ChaosToken]
 totalRevealedChaosTokensL =
   lens chaosBagTotalRevealedChaosTokens $ \m x -> m {chaosBagTotalRevealedChaosTokens = x}
+
+debugRevealedChaosTokensL :: Lens' ChaosBag [DebugRevealedChaosToken]
+debugRevealedChaosTokensL =
+  lens chaosBagDebugRevealedChaosTokens $ \m x -> m {chaosBagDebugRevealedChaosTokens = x}
 
 choiceL :: Lens' ChaosBag (Maybe ChaosBagStepState)
 choiceL = lens chaosBagChoice $ \m x -> m {chaosBagChoice = x}

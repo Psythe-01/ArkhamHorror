@@ -1,5 +1,9 @@
 {
   "label": {
+    "abyssalTome2": {
+      "placeDoom": "Place 1 doom on Abyssal Tome",
+      "doNotPlaceDoom": "Do not place doom on Abyssal Tome"
+    },
     "acridMiasma": {
       "hunter": "Resolve the hunter keyword on each enemy in play"
     },
@@ -99,6 +103,10 @@
       "putBackInjuryIntoPlayInYourThreatArea": "Put Back Injury into play in your threat area",
       "take1DamageAndShuffleItIntoYourDeck": "Take 1 damage and shuffle it into your deck"
     },
+    "baitAndSwitch": {
+      "evadeAndMove": "Evade. If you succeed and the enemy is non-Elite, evade the enemy and move it to a connecting location.",
+      "evadeAndSwitch": "Evade. Use only on a non-Elite enemy at a connecting location. If you succeed, evade that enemy and switch locations with it."
+    },
     "baseballBat2": {
       "returnToHand": "Return baseball Bat to your hand after this attack",
       "extraDamage": "This attack deals an additional +1 damage. Discard Baseball Bat after this attack"
@@ -131,7 +139,7 @@
       "exhaust": "Exhaust Blessed Blade (4) to add 1 {'{'}bless{'}'} token | Exhaust Blessed Blade (4) to add {count} {'{'}bless{'}'} tokens"
     },
     "blessedBlade4": {
-      "exhaustForBless": "Exhaust Blessed Blade (4) to add 1 {'{'}bless{'}'} token | Exhaust Blessed Blade (4) to add {'{'}count{'}'} {'{'}bless{'}'} tokens"
+      "exhaustForBless": "Exhaust Blessed Blade (4) to add 1 {'{'}bless{'}'} token | Exhaust Blessed Blade (4) to add {count} {'{'}bless{'}'} tokens"
     },
     "bloodRite": {
       "gainResource": "Gain Resource",
@@ -146,6 +154,9 @@
     "blur4": {
       "useAgility": "Use agility",
       "useWillpower": "Use willpower"
+    },
+    "boardingParty5": {
+      "doNotAttackAgain": "Do not exhaust an Ally to attack again"
     },
     "bonesaw": {
       "doNotTakeDamage": "Do not take damage",
@@ -168,7 +179,9 @@
     "butterflySwords5": {
       "doNotFightAgain": "Do not fight again",
       "exhaustToDo1Damage": "Exhaust to do +1 damage",
-      "fightAgain": "Fight again"
+      "fightAgain": "Fight again",
+      "doNotExhaust": "Do not exhaust",
+      "exhaustForDamage": "Exhaust to do +1 damage"
     },
     "callForBackup": {
       "rogue": "{'{'}rogue{'}'} card, you may move to a connecting location",
@@ -186,6 +199,10 @@
     },
     "callOfMadness": {
       "shuffleTekelili": "Shuffle the top 3 cards of the Tekeli-li deck into your deck"
+    },
+    "callOfTheDreamlands": {
+      "reduceCost": "Play it, reducing its cost by 1",
+      "reduceDreaming": "Play it, reducing its dreaming value by 1"
     },
     "carolynFern": {
       "doNotHeal": "Do not heal anything"
@@ -222,6 +239,10 @@
     "corrosiveSlime": {
       "devourResource": "Subject 8L-08 devours one of your resources",
       "devourRandomCardFromHand": "Subject 8L-08 devours a random card from your hand"
+    },
+    "corsairsCache": {
+      "addToHand": "Add it to your hand",
+      "discardForResources": "Discard it and gain resources equal to its printed cost"
     },
     "cosmicFlame": {
       "spendChargeForDamage": "Spend 1 charge to deal +1 damage"
@@ -285,6 +306,18 @@
     "delayTheInevitable": {
       "discard": "Discard Delay the Inevitable"
     },
+    "denyExistence": {
+      "cancelDiscardFromHand": "Cancel discarding cards from your hand",
+      "cancelLoseResources": "Cancel losing 1 resource | Cancel losing {count} resources",
+      "cancelLoseActions": "Cancel losing 1 action | Cancel losing {count} actions"
+    },
+    "denyExistence5": {
+      "drawInstead": "Draw that many cards instead of discarding",
+      "gainResourcesInstead": "Gain 1 resource instead | Gain {count} resources instead",
+      "gainActionsInstead": "Gain 1 action instead | Gain {count} actions instead",
+      "healDamageInstead": "Heal 1 damage instead | Heal {count} damage instead",
+      "healHorrorInstead": "Heal 1 horror instead | Heal {count} horror instead"
+    },
     "detectivesColt1911s": {
       "doNotMoveAnInsight": "Do not move an insight"
     },
@@ -322,6 +355,9 @@
       "moveToLocationOfDoppelganger": "Move to location of doppelganger",
       "evadeEnemy": "Evade enemy"
     },
+    "doubleDown2": {
+      "spendResources": "Spend resources on Double Down"
+    },
     "dowsingRod": {
       "exhaustForBoost": "Exhaust Dowsing Rod and place 1 doom on it to move to a connecting location.",
       "onLastClue": "If this investigation discovers the last clue at a location, remove 1 doom from Dowsing Rod."
@@ -337,8 +373,14 @@
       "draw1Card": "Draw 1 card",
       "take2Resources": "Take 2 resources"
     },
+    "dreamQuest": {
+      "drawCard": "Draw 1 card"
+    },
     "dreamersChronicle": {
       "takeHorror": "Take 1 horror to discover 1 additional clue at your location"
+    },
+    "dreamsOfPeace": {
+      "healDamageAndHorror": "Heal 1 damage and 1 horror"
     },
     "earthlySerenity1": {
       "doNotSpendAChargeToHeal": "Do not spend a charge to heal",
@@ -367,12 +409,26 @@
       "takeResource": "Take Resource",
       "addSupply": "Add Supply"
     },
+    "empiricalHypothesis": {
+      "failBy2": "You fail a test by 2 or more.",
+      "succeedBy3": "You succeed at a test by 3 or more.",
+      "runOutOfCards": "You run out of cards in your hand.",
+      "dealtDamageOrHorror": "You are dealt damage or horror.",
+      "discardTreacheryOrEnemy": "You discard a treachery or enemy from play.",
+      "enterLocationWithShroud3": "You enter a location with 3 or more shroud."
+    },
     "encephalonSignal": {
       "damage": "Deal 2 damage to an investigator or Humanoid enemy at your location"
     },
     "enchantedBladeGuardian3": {
       "doNotSpendUse": "Do not spend use",
       "spend1UseToEmpower": "Spend 1 use to empower"
+    },
+    "enchantingFife": {
+      "spendCharge": "Spend 1 charge",
+      "placeDream": "Place 1 dream on a dreaming card you control",
+      "drawACard": "Draw 1 card",
+      "doNotDrawACard": "Do not draw a card"
     },
     "enervation": {
       "discardHighestCost": "Choose the card with the highest printed cost in your hand and discard it"
@@ -382,6 +438,9 @@
     },
     "everVigilant1": {
       "doNotPlayAsset": "Do not play asset"
+    },
+    "explorersSextant": {
+      "exhaustForClue": "Exhaust Explorer's Sextant to discover 1 additional clue at your location"
     },
     "extraRations1": {
       "heal1DamageFromYourself": "Heal 1 damage from yourself"
@@ -471,6 +530,9 @@
       "move1ClueFrom2": "Move 1 clue from your location to a connecting location",
       "moveAnEnemy": "Move an enemy from a connecting location to your location",
       "moveAnEnemy2": "Move an enemy from your location to a connecting location"
+    },
+    "georgeBarnaby": {
+      "donePlacingCards": "Done placing cards underneath George Barnaby"
     },
     "ghastlyPossession": {
       "placeDoom": "Place 1 doom on that asset. Ghastly Posession gains {'{'}wild{'}'}{'{'}wild{'}'}",
@@ -630,8 +692,8 @@
       "take2Resources": "Take 2 Resources"
     },
     "joeDiamond": {
-      "chooseHunchCards": "Choose 10 more cards for hunch deck",
-      "chooseHunch": "Choose 10 more cards for hunch deck",
+      "chooseHunchCards": "Set aside 11 _Insight_ events to form your hunch deck. _Unsolved Case_ is already in it.",
+      "chooseHunch": "Set aside 11 _Insight_ events to form your hunch deck. _Unsolved Case_ is already in it.",
       "doNotMove": "Do not move an insight"
     },
     "katana": {
@@ -647,6 +709,9 @@
     "knightOfSwords3": {
       "discardKnightOfSwordsToGet3Instead": "Discard Knight of Swords to get +3 instead"
     },
+    "knightsLongsword": {
+      "doNotExhaust": "Do not exhaust Knight's Longsword"
+    },
     "knowledgeIsPower": {
       "discardToDraw": "Discard to draw 1 card",
       "discard": "Discard to draw 1 card"
@@ -654,12 +719,15 @@
     "kohakuNarukami": {
       "addBless": "Add 1 {'{'}bless{'}'} token",
       "addCurse": "Add 1 {'{'}curse{'}'} token",
-      "removeAction": "Remove 2 {'{'}bless{'}'} tokens and 2 {'{'}curse{'}'} tokens from the chaos bag to take an additional action this turn"
+      "removeAction": "<span>Remove 2 {'{'}bless{'}'} tokens and 2 {'{'}curse{'}'} tokens from the chaos bag to take an additional action this turn</span>"
     },
     "kukri": {
       "spendActionForDamage": "Spend 1 action to deal +1 damage",
       "skipAdditionalKukriDamage": "Skip additional Kukri damage",
       "spend1ActionToDeal1Damage": "Spend 1 action to deal +1 damage"
+    },
+    "lashOfUlthar2": {
+      "exhaustToEvade": "Exhaust Lash of Ulthar to automatically evade that enemy"
     },
     "leadingLadyEnchantress": {
       "removeDoom": "Remove 1 doom from a player card at your location"
@@ -682,6 +750,13 @@
     "logicalReasoning": {
       "discardTerror": "Discard a Terror"
     },
+    "ltWilsonStewart": {
+      "healDamage": "Heal 1 damage from Lt. Wilson Stewart",
+      "healHorror": "Heal 1 horror from Lt. Wilson Stewart",
+      "plus1SkillValue": "You get +1 skill value for your next skill test",
+      "drawCard": "Draw 1 card",
+      "gainResource": "Gain 1 resource"
+    },
     "luckyCharm": {
       "move1Damage": "Move 1 damage",
       "move1Horror": "Move 1 horror"
@@ -689,6 +764,13 @@
     "lukeRobinson": {
       "currentLocation": "Play at current location",
       "connectingLocation": "Play at connecting location"
+    },
+    "lunarCharts": {
+      "doNotMoveDream": "Do not move a dream"
+    },
+    "lunarSight3": {
+      "spendChargeForShroudAndClue": "Spend 1 charge to reduce your location's shroud by 2 and discover 1 additional clue",
+      "takeHorrorAndDiscard": "Take 1 horror and discard Lunar Sight"
     },
     "machete": {
       "doNotExhaustMachete": "Do not exhaust Machete",
@@ -770,7 +852,7 @@
       "top": "Top {count}"
     },
     "mysteriesRemain": {
-      "placeClue": "Place 1 clue (from the token bank) on your location"
+      "placeClue": "Place 1 clue *(from the token bank)* on your location"
     },
     "nathanielCho": {
       "elderSign": "{'{'}elderSign{'}'}: return an event from your discard pile to your hand."
@@ -838,6 +920,9 @@
     "outerFieldsDesolateHills": {
       "doneDiscarding": "Done discarding"
     },
+    "parlorHemlockHouse": {
+      "testForAdditionalDamage": "Test {'{'}intellect{'}'} (4) for 1 additional damage"
+    },
     "patriceHathaway": {
       "shuffleDiscardKeepOne": "Shuffle all but 1 card from your discard pile into your deck",
       "chooseOneCardToLeave": "Choose 1 card to leave in discard",
@@ -903,6 +988,10 @@
       "return": "Return that asset to its owner's hand",
       "draw": "Its owner draws 3 cards"
     },
+    "protectingTheAnirniq2": {
+      "returnAssetToOwner": "Return that asset to its owner's hand",
+      "ownerDraws3": "Its owner draws 3 cards"
+    },
     "protectiveIncantation1": {
       "discardProtectiveIncantation": "Discard Protective Incantation",
       "spend1Resource": "Spend 1 resource"
@@ -933,7 +1022,13 @@
     },
     "ravenousMyconidNurturingStrain4": {
       "heal": "Heal that much damage/horror from Ravenous Myconid",
-      "moveThatMuch": "Move that much damage/horror from investigator or Ally assets at your location to Ravenous Myconid"
+      "moveThatMuch": "Move that much damage/horror from investigator or Ally assets at your location to Ravenous Myconid",
+      "healFromMyconid": "Heal that much damage/horror from Ravenous Myconid",
+      "moveDamageToMyconid": "Move that much damage/horror from investigator or Ally assets at your location to Ravenous Myconid"
+    },
+    "realityFracture3": {
+      "spendChargeForFightAndDamage": "Spend 1 charge to reduce the attacked enemy's fight by 2 and deal +1 damage",
+      "takeDamageAndDiscard": "Take 1 damage and discard Reality Fracture"
     },
     "rexMurphy": {
       "fail": "Automatically fail to draw 3"
@@ -1067,6 +1162,10 @@
       "deck": "Search deck",
       "discard": "Search discard"
     },
+    "songOfTheMagahBird": {
+      "resistTheCall": "Resist the call",
+      "driveAwayTheBirds": "Drive away the birds"
+    },
     "spiritSpeaker": {
       "moveChargesToResources": "Move all charges to your resource pool",
       "moveAllChargesToYourResourcePool": "Move all charges to your resource pool",
@@ -1084,6 +1183,7 @@
       "fail": "Automatically fail this skill test to heal 1 damage and 1 horror"
     },
     "stickToThePlan3": {
+      "chooseCards": "Set aside up to 3 _Tactic_ or _Supply_ events from your deck.",
       "chooseNoMoreEvents": "Choose no more events"
     },
     "stormRuler": {
@@ -1092,6 +1192,10 @@
     "stouthearted": {
       "done": "Done moving damage/horror",
       "doneMovingDamageHorror": "Done moving damage/horror"
+    },
+    "stringOfCurses": {
+      "evadeAndPlaceDoom": "Automatically evade that enemy and place 1 doom on it. It cannot take damage for the remainder of the round. Discover 1 clue at your location.",
+      "defeatForResources": "If that enemy has 1 or more doom on it, defeat it. Gain 1 resource for each doom that was on it."
     },
     "strokeOfLuck": {
       "exile": "Exile Stroke of Luck to automatically succeed",
@@ -1122,11 +1226,6 @@
       "resolveAbilityNoCost": "...resolve an {'{'}action{'}'} ability on an asset they control without paying its {'{'}action{'}'} cost.",
       "moveToConnecting": "...move to a connecting location.",
       "discoverClueAtTheirLocation": "...discover 1 clue at their location"
-    },
-    "teachingsOfTheOrder": {
-      "defeatANon_elite_EnemyAtYourLocation": "Defeat a non-_Elite_ enemy at your location.",
-      "removeAFlood": "Remove a flood token from a non-_Sanctum_ location.",
-      "removeAllCurseTokensFromTheChaosBag": "Remove all {'{'}curse{'}'} tokens from the chaos bag."
     },
     "terribleSecret": {
       "keepRemainingCards": "Keep Remaining Cards"
@@ -1192,6 +1291,16 @@
       "useAgility": "Use {'{'}agility{'}'}",
       "useIntellect": "Use {'{'}intellect{'}'}"
     },
+    "throughTheCracks": {
+      "disengage": "Disengage from each enemy engaged with you.",
+      "move": "Move to a revealed connecting location.",
+      "disengageAndMove": "Disengage from each enemy engaged with you and move to a revealed connecting location."
+    },
+    "throughTheCracks2": {
+      "disengage": "Disengage from each enemy engaged with you.",
+      "move": "Move to a revealed connecting location.",
+      "disengageAndMove": "Disengage from each enemy engaged with you and move to a revealed connecting location."
+    },
     "throwTheBookAtThem": {
       "automaticallyEvade": "Automatically evade the attacked enemy",
       "resolveAbilityOnTome": "After the attack ends, you may resolve an {'{'}action{'}'} or {'{'}fast{'}'} ability on the chosen asset (ignoring its {'{'}action{'}'} cost, if any)"
@@ -1238,11 +1347,16 @@
       "continue": "Continue"
     },
     "underworldMarket2": {
+      "chooseMarketDeck": "Set aside 10 _Illicit_ cards from your deck to form your market deck.",
       "placeTheRestOnTheBottomInAnyOrder": "Place the rest on the bottom, in any order",
       "spend1ResourceToDraw1OfThem": "Spend 1 resource to draw 1 of them"
     },
     "unrelenting1": {
       "doneSealingTokens": "Done sealing tokens"
+    },
+    "untimelyTransaction1": {
+      "noOnePays": "No one pays",
+      "playCard": "Play Card"
     },
     "virgilGray": {
       "heal1HorrorFromVirgilGray": "Heal 1 horror from Virgil Gray"
@@ -1276,6 +1390,18 @@
       "putIntoPlayFromDiscard": "Put into play from discard"
     }
   },
+  "title": {
+    "joeDiamond": {
+      "chooseHunchCards": "Hunch Deck",
+      "chooseHunch": "Hunch Deck"
+    },
+    "stickToThePlan3": {
+      "chooseCards": "Stick to the Plan"
+    },
+    "underworldMarket2": {
+      "chooseMarketDeck": "Market Deck"
+    }
+  },
   "tooltips": {
     "agencyBackup5": {
       "fastExhaustAgency": "{'{'}fast{'}'} Exhaust Agency Backup and deal 1 damage to it: Deal 1 damage to an enemy at your location.",
@@ -1301,10 +1427,6 @@
     "bloodPact3": {
       "fastAdd1Doom": "{'{'}fast{'}'} Add 1 doom to Blood Pact: You get +3 {'{'}combat{'}'} for this skill test. (Limit once per test.)",
       "fastAdd1Doom2": "{'{'}fast{'}'} Add 1 doom to Blood Pact: You get +3 {'{'}willpower{'}'} for this skill test. (Limit once per test.)"
-    },
-    "butterflySwords5": {
-      "doNotExhaust": "Do not exhaust",
-      "exhaustForDamage": "Exhaust to do +1 damage"
     },
     "combatTraining1": {
       "spendForCombat": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}combat{'}'} for this skill test.",
@@ -1358,6 +1480,10 @@
       "fastSpend1Resource": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}agility{'}'} for this skill test. (+2 {'{'}agility{'}'} instead if this is an attack or evasion).",
       "fastSpend1Resource2": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}combat{'}'} for this skill test. (+2 {'{'}combat{'}'} instead if this is an attack or evasion)."
     },
+    "grislyMask": {
+      "disengage": "{'{'}fast{'}'} Exhaust Grisly “Mask”: Disengage from each enemy. Until the beginning of your next turn, you cannot move and cannot damage enemies or engage them.",
+      "horrorForDamage": "{'{'}fast{'}'} Take 1 direct horror and exhaust Grisly “Mask”: Deal 2 damage to an enemy at your location."
+    },
     "hardKnocks": {
       "fastSpend1Resource": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}agility{'}'} for this skill test.",
       "fastSpend1Resource2": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}combat{'}'} for this skill test."
@@ -1382,6 +1508,9 @@
       "fightWithSealBless": "{'{'}action{'}'} Search the chaos bag for 2 {'{'}bless{'}'} tokens and seal them on Holy Spear: _Fight_. You get +4{'{'}combat{'}'} and deal +2 damage for this attack.",
       "actionSearchThe": "{'{'}action{'}'} Search the chaos bag for 2 {'{'}bless{'}'} tokens and seal them on Holy Spear: _Fight_. You get +4{'{'}combat{'}'} and deal +2 damage for this attack.",
       "actionYouGet2": "{'{'}action{'}'}: _Fight_. You get +2 {'{'}willpower{'}'} and deal +1 damage for this attack. When you initiate this ability, you may release a {'{'}bless{'}'} token sealed on Holy Spear."
+    },
+    "horrorInClay": {
+      "blankOrMove": "{'{'}fast{'}'} Exhaust Horror in Clay: Either treat this asset’s printed text box as if it were blank until the end of the round (except for <b>Traits</b>), or move a _Star Spawn_ enemy once in any direction."
     },
     "hyperawareness": {
       "fastSpend1Resource": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}agility{'}'} for this skill test.",
@@ -1460,10 +1589,6 @@
       "fastSpend1Resource": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}intellect{'}'} for this skill test.",
       "fastSpend1Resource2": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}willpower{'}'} for this skill test."
     },
-    "protectingTheAnirniq2": {
-      "returnAssetToOwner": "Return that asset to its owner's hand",
-      "ownerDraws3": "Its owner draws 3 cards"
-    },
     "quickdrawHolster4": {
       "fastChooseA": "{'{'}fast{'}'}: Choose a _Firearm_ asset taking up only 1 hand slot in your play area. Attach it to Quickdraw Holster, or switch it with the attached asset. The attached asset takes up no hand slots. (Limit 1 attached asset.)",
       "fastExhaustQuickdraw": "{'{'}fast{'}'} Exhaust Quickdraw Holster: Perform a fight action on the attached asset without paying its {'{'}action{'}'} cost."
@@ -1471,8 +1596,6 @@
     "ravenousMyconidNurturingStrain4": {
       "searchForUncannyGrowth": "Search your bonded cards for Uncanny Growth and add it to your hand.",
       "healOrMoveDamageHorror": "Either heal that much damage/horror from Ravenous Myconid, or move that much damage/horror from investigators or _Ally_ assets at your location to Ravenous Myconid",
-      "healFromMyconid": "Heal that much damage/horror from Ravenous Myconid",
-      "moveDamageToMyconid": "Move that much damage/horror from investigator or Ally assets at your location to Ravenous Myconid",
       "eitherHealThat": "Either heal that much damage/horror from Ravenous Myconid, or move that much damage/horror from investigators or _Ally_ assets at your location to Ravenous Myconid",
       "search": "Search your bonded cards for Uncanny Growth and add it to your hand."
     },
@@ -1502,6 +1625,10 @@
     "secondSight5": {
       "spendChargeForClue": "Spend 1 charge to discover 1 additional clue",
       "doNotSpendCharge": "Do not spend charge"
+    },
+    "shardOfYchlecht": {
+      "ignoreAttack": "{'{'}reaction{'}'} You may ignore the first attack made against you by a _Star Spawn_ or _Deep One_ enemy each round.",
+      "exhaustEnemy": "{'{'}reaction{'}'} When a _Star Spawn_ or _Deep One_ enemy enters your location, exhaust this card: Exhaust that enemy."
     },
     "sharpRhetoric": {
       "fastSpend1Resource": "{'{'}fast{'}'} Spend 1 resource: You get +1 {'{'}intellect{'}'} for this skill test. (+2 {'{'}intellect{'}'} instead if this is an investigation or parley).",
@@ -1576,6 +1703,10 @@
       "ifYouAre": "If you are this vehicle's driver: Draw the top card of the encounter deck. Then, move this vehicle to a connecting _Road_ location. (Max once per round.)",
       "ifYouAre2": "If you are this vehicle's driver: You stop the car. Flip this vehicle over."
     },
+    "tidalTablet": {
+      "moveOnFlood": "{'{'}reaction{'}'} When your location’s flood level is increased: Move to a connecting location.",
+      "shiftFloodLevel": "{'{'}fast{'}'} Exhaust Tidal Tablet: Increase the flood level of your location. Then, choose another flooded location and decrease its flood level."
+    },
     "timewornBrand5": {
       "actionExhaustTimeworn": "{'{'}action{'}'} Exhaust Timeworn Brand: _Fight_. Add your {'{'}willpower{'}'} to your skill value for this attack. This attack deals +3 damage. If this attack defeats an _Elite_ enemy, draw 3 cards. (Max once per game.)",
       "actionIfTimeworn": "{'{'}action{'}'} If Timeworn Brand is ready: _Fight_. You get +2 {'{'}combat{'}'} and deal +1 damage for this attack."
@@ -1591,17 +1722,13 @@
     "trueMagickReworkingReality5": {
       "useTrueMagick": "Use True Magick"
     },
-    "untimelyTransaction1": {
-      "noOnePays": "No one pays",
-      "playCard": "Play Card"
-    },
     "winchesterModel522": {
       "actionDiscardWinchester": "{'{'}action{'}'}: Discard Winchester Model 52: _Fight ({'{'}combat{'}'})_. You get +3 {'{'}combat{'}'} for this attack. If you succeed, automatically evade the targeted enemy.",
       "actionSpend1Ammo": "{'{'}action{'}'}: Spend 1 ammo: _Fight ({'{'}combat{'}'})_. You get +3 {'{'}combat{'}'} and deal +1 damage for this attack."
     },
     "yaotl1": {
       "fastDiscardThe": "{'{'}fast{'}'}: Discard the top card of your deck. (Limit once per phase.)",
-      "fastExhaustYaotl": "{'{'}fast{'}'} Exhaust Yaotl: During this skill test, you get a bonus to each skill equal to the number of matching skill icons on the top card of your discard pile (not counting {'{'}skillWild{'}'} icons)."
+      "fastExhaustYaotl": "{'{'}fast{'}'} Exhaust Yaotl: During this skill test, you get a bonus to each skill equal to the number of matching skill icons on the top card of your discard pile (not counting {'{'}wild{'}'} icons)."
     }
   }
 }

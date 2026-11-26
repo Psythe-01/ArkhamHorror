@@ -1,15 +1,15 @@
 module Arkham.Asset.Assets.SummonedServitor (summonedServitor) where
 
 import Arkham.Ability
-import Arkham.ForMovement
 import Arkham.Action (Action)
 import Arkham.Action qualified as Action
 import Arkham.Asset.Cards qualified as Cards
 import Arkham.Asset.Import.Lifted
 import Arkham.Card
+import Arkham.ForMovement
 import Arkham.Helpers.Customization
 import Arkham.Helpers.Location (onSameLocation)
-import Arkham.Helpers.Modifiers (ModifierType (..), modifySelectWhen, modifySelfWhen)
+import Arkham.Helpers.Modifiers (ModifierType (..), modifySelectWhen, modifySelfConditional)
 import Arkham.Helpers.SkillTest.Lifted (investigateLocation_)
 import Arkham.I18n
 import Arkham.Investigator.Types (Field (..))
@@ -28,11 +28,7 @@ summonedServitor = asset SummonedServitor Cards.summonedServitor
 
 instance HasModifiersFor SummonedServitor where
   getModifiersFor (SummonedServitor a) = do
-    let indexes = [i | ChosenIndex i <- concatMap snd (toList a.customizations)]
-    modifySelfWhen
-      a
-      (a `hasCustomization` Dominance)
-      [DoNotTakeUpSlot $ if 0 `elem` indexes then #arcane else #ally]
+    for_ (dominanceSlot a) \slot -> modifySelfConditional a [DoNotTakeUpSlot slot]
     modifySelectWhen
       a
       (a `hasCustomization` ArmoredCarapace)
@@ -73,10 +69,7 @@ instance RunMessage SummonedServitor where
       case mlid of
         Nothing -> toDiscardBy iid attrs attrs
         Just lid -> push $ PlaceAsset attrs.id (AtLocation lid)
-      pure
-        $ if attrs `hasCustomization` ArmoredCarapace
-          then SummonedServitor $ attrs & healthL ?~ 3
-          else a
+      pure . SummonedServitor $ withCarapaceHealth attrs
     UseThisAbility iid (isSource attrs -> True) 1 -> do
       locations <- select $ RevealedLocation <> connectedFrom (locationWithAsset attrs.id)
       when (notNull locations) do
@@ -93,7 +86,7 @@ instance RunMessage SummonedServitor where
       pure . SummonedServitor $ overMeta (<>) [Action.Move] attrs
     HandleTargetChoice iid (isSource attrs -> True) (LocationTarget lid) -> do
       chooseOneM iid do
-        (cardI18n $ labeled' "summonedServitor.moveToLocation")
+        (cardI18n $ labeled "summonedServitor.moveToLocation")
           $ moveTo (attrs.ability 1) iid lid
         labeledI "doNotMove" nothing
       pure a
@@ -123,4 +116,12 @@ instance RunMessage SummonedServitor where
       pure . SummonedServitor $ overMeta (<>) [Action.Investigate] attrs
     BeginTurn iid | attrs `controlledBy` iid -> do
       pure . SummonedServitor $ setMeta @[Action] [] attrs
-    _ -> SummonedServitor <$> liftRunMessage msg attrs
+    _ -> SummonedServitor . withCarapaceHealth <$> liftRunMessage msg attrs
+
+-- Refine can check Armored Carapace while the Servitor is already in play, so
+-- the health cannot be applied once at enter-play; treat it as an invariant of
+-- the attrs instead. Cheap because it stops at the first `Just`.
+withCarapaceHealth :: AssetAttrs -> AssetAttrs
+withCarapaceHealth attrs
+  | isNothing (assetHealth attrs), attrs `hasCustomization` ArmoredCarapace = attrs & healthL ?~ 3
+  | otherwise = attrs

@@ -1,13 +1,24 @@
 <script lang="ts" setup>
 import { computed, ref, watch } from 'vue'
-import type { Scenario, Campaign } from '@/arkham/data'
-import { imgsrc } from '@/arkham/helpers'
+import { useI18n } from 'vue-i18n'
+import { useDbCardStore } from '@/stores/dbCards'
+import { localizedScenarioName } from '@/arkham/scenarioNames'
+import { deckRequirementDescriptions } from '@/arkham/deckRestrictions'
+import { sideStoryGroup, campaignChapter, type Scenario, type Campaign } from '@/arkham/data'
+import { imgsrc, campaignBox, scenarioBox } from '@/arkham/helpers'
+
+const { t, te } = useI18n()
+const dbCards = useDbCardStore()
+const campaignTitle = (campaign: Campaign) => te(`campaignNames.${campaign.id}`) ? t(`campaignNames.${campaign.id}`) : campaign.name
+function requirementsFor(scenario: Scenario): string[] {
+  const translated = deckRequirementDescriptions(scenario.id, undefined, t)
+  if (scenario.requiredInvestigator) translated.shift()
+  return translated.length ? translated : scenario.deckRequirements ?? []
+}
 
 type GameMode = 'Campaign' | 'SideStory'
 type CampaignGroup = 'chapter1' | 'chapter2' | 'homebrew'
 type ScenarioGroup = 'sideStories' | 'challengeScenarios'
-
-const CHAPTER_2_CAMPAIGN_IDS = new Set(['12'])
 
 const props = defineProps<{
   campaigns: Campaign[]
@@ -23,37 +34,40 @@ const campaignGroup = defineModel<CampaignGroup>('campaignGroup', { required: tr
 const scenarioGroup = ref<ScenarioGroup>('sideStories')
 const emits = defineEmits(['go'])
 
-const isChapter2 = (id: string) => id.startsWith('12')
-const isHomebrew = (id: string) => id.startsWith(':')
 const isChallengeScenario = (scenario: Scenario) =>
   Boolean(scenario.requiredInvestigator) || Boolean(scenario.deckRequirements?.length)
 
+/* Which chapter a campaign belongs to is campaignChapter's call, shared with
+ * the "as if" default so the two cannot drift. Homebrew is filtered out of
+ * both: it has a tab of its own, and a homebrew box declaring `chapter: 2`
+ * would otherwise show up twice. */
 const chapter1Campaigns = computed(() =>
-  props.campaigns.filter((c) => !CHAPTER_2_CAMPAIGN_IDS.has(c.id) && !c.homebrew)
+  props.campaigns.filter((c) => !c.homebrew && campaignChapter(c) === 1)
 )
 const chapter2Campaigns = computed(() =>
-  props.campaigns.filter((c) => CHAPTER_2_CAMPAIGN_IDS.has(c.id))
+  props.campaigns.filter((c) => !c.homebrew && campaignChapter(c) === 2)
 )
 const homebrewCampaigns = computed(() =>
   props.campaigns.filter((c) => c.homebrew)
 )
+/* Which chapter a side story belongs to is declared in its entry (the ids are
+ * their own series and don't order by chapter), shared with the in-campaign
+ * side-story chooser. */
 const chapter1SideStories = computed(() =>
-  props.sideStories.filter((s) => !isChapter2(s.id) && !isHomebrew(s.id))
+  props.sideStories.filter((s) => sideStoryGroup(s) === 'chapter1')
 )
 const chapter2SideStories = computed(() =>
-  props.sideStories.filter((s) => isChapter2(s.id))
+  props.sideStories.filter((s) => sideStoryGroup(s) === 'chapter2')
 )
 const homebrewSideStories = computed(() =>
-  props.sideStories.filter((s) => isHomebrew(s.id))
+  props.sideStories.filter((s) => sideStoryGroup(s) === 'homebrew')
 )
 
 // Homebrew box art may not be present yet; fall back to a styled placeholder tile.
 const missingBoxArt = ref<Record<string, boolean>>({})
 
 function campaignBoxSrc(campaign: Campaign) {
-  if (!campaign.homebrew) return imgsrc(`boxes/${campaign.id}.jpg`)
-  const homebrewId = campaign.id.replace(/^:/, '')
-  return imgsrc(`homebrew/${homebrewId}/boxes/${homebrewId}.jpg`)
+  return campaignBox(campaign.id)
 }
 
 const chapterGroups = computed(() => [
@@ -69,12 +83,12 @@ const chapterGroups = computed(() => [
     campaigns: chapter2Campaigns.value,
     sideStories: chapter2SideStories.value,
   },
-  ...(!import.meta.env.PROD ? [{
+  {
     id: 'homebrew' as const,
     label: 'create.homebrewHeading',
     campaigns: homebrewCampaigns.value,
     sideStories: homebrewSideStories.value,
-  }] : []),
+  },
 ].filter((group) => group.campaigns.length || group.sideStories.length))
 
 const activeGroup = computed(() =>
@@ -185,24 +199,25 @@ function selectGameMode(mode: 'Campaign' | 'SideStory') {
           <img
             class="scenario-box"
             :class="{ 'selected-scenario': selectedScenario == s.id }"
-            :src="imgsrc(`boxes/${s.id}.jpg`)"
+            :src="scenarioBox(s.id)"
+            :alt="localizedScenarioName(s.id, s.name, t, te)"
+            :title="localizedScenarioName(s.id, s.name, t, te)"
             @click="selectedScenario = s.id; emits('go')"
           />
         </div>
         <span v-if="s.requiredInvestigator" class="requires-investigator">
-          {{ $t('create.requiresInvestigator', { name: s.requiredInvestigator }) }}
+          {{ $t('create.requiresInvestigator', { name: dbCards.getCardName(s.requiredInvestigator, 'investigator') }) }}
         </span>
-        <span v-for="requirement in s.deckRequirements" :key="requirement" class="requires-investigator">
+        <span v-for="requirement in requirementsFor(s)" :key="requirement" class="requires-investigator">
           {{ requirement }}
+        </span>
+        <span v-if="s.designer" class="designer-credit">
+          {{ $t('create.designedBy', { name: s.designer }) }}
         </span>
       </div>
     </div>
   </template>
   <template v-else>
-    <div v-if="campaignGroup === 'homebrew'" class="homebrew-warning">
-      If you are seeing this, do not start one of these campaigns, they will break.
-    </div>
-
     <div class="campaigns">
       <template v-for="c in activeCampaigns" :key="c.id">
         <div class="campaign">
@@ -217,6 +232,8 @@ function selectGameMode(mode: 'Campaign' | 'SideStory') {
               class="campaign-box"
               :class="{ 'selected-campaign': selectedCampaign == c.id }"
               :src="campaignBoxSrc(c)"
+              :alt="campaignTitle(c)"
+              :title="campaignTitle(c)"
               @error="missingBoxArt[c.id] = true"
               @click.prevent="selectedCampaign = c.id; emits('go')"
             />
@@ -227,7 +244,7 @@ function selectGameMode(mode: 'Campaign' | 'SideStory') {
               :class="{ 'selected-campaign': selectedCampaign == c.id }"
               @click.prevent="selectedCampaign = c.id; emits('go')"
             >
-              {{ c.name }}
+              {{ campaignTitle(c) }}
             </button>
           </div>
           <span v-if="c.designer" class="designer-credit">

@@ -2,7 +2,6 @@
 
 module Arkham.Message.Lifted.Damage where
 
-
 import Arkham.Helpers.FetchCard as X
 
 import Arkham.Ability
@@ -50,7 +49,8 @@ import Arkham.Evade qualified as Evade
 import Arkham.Exhaust qualified as Exhaust
 import Arkham.Fight
 import Arkham.Fight qualified as Fight
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.Game.Outcome
+import Arkham.GameEnv
 import Arkham.Helpers
 import Arkham.Helpers.Act
 import Arkham.Helpers.Agenda
@@ -91,8 +91,8 @@ import Arkham.Location.Types (Field (..), Location)
 import Arkham.Matcher hiding (PerformAction)
 import Arkham.Message hiding (story)
 import Arkham.Message as X (AndThen (..), getChoiceAmount, optionWhenExists, preOriginalOption)
-import Arkham.Message.Lifted.Queue as X
 import Arkham.Message.Lifted.Base
+import Arkham.Message.Lifted.Queue as X
 import Arkham.Modifier
 import Arkham.Name
 import Arkham.Phase (Phase)
@@ -139,6 +139,32 @@ gameOverIf t = when t gameOver
 gameOver :: ReverseQueue m => m ()
 gameOver = push GameOver
 
+{- | End the game on a verdict the printed ending states. 'gameOver' leaves the
+verdict to be inferred instead.
+-}
+gameOverWith :: ReverseQueue m => Verdict -> m ()
+gameOverWith = push . GameOverWith
+
+-- | "The investigators win the campaign!"
+gameOverWon :: ReverseQueue m => m ()
+gameOverWon = gameOverWith $ plainly Won
+
+-- | "The investigators lose the campaign."
+gameOverLost :: ReverseQueue m => m ()
+gameOverLost = gameOverWith $ plainly Lost
+
+{- | "The investigators win the campaign\8230?" -- a win the Campaign Guide will
+not commit to. Into the Maelstrom 6 and 7 are the only printings of it.
+-}
+gameOverWonUncertain :: ReverseQueue m => m ()
+gameOverWonUncertain = gameOverWith $ Verdict Won Uncertain Nothing
+
+{- | A win with the clause the guide attaches to it, as an i18n key:
+"\8230and are never seen or heard from in the waking world again".
+-}
+gameOverWonNoting :: ReverseQueue m => Text -> m ()
+gameOverWonNoting note = gameOverWith $ Verdict Won Certain (Just note)
+
 kill :: (Sourceable source, ReverseQueue m) => source -> InvestigatorId -> m ()
 kill (toSource -> source) iid = do
   push $ InvestigatorKilled source iid
@@ -171,8 +197,24 @@ applyHealing source = push $ Msg.ApplyHealing (toSource source)
 checkDefeated :: (ReverseQueue m, Sourceable source, Targetable target) => source -> target -> m ()
 checkDefeated source target = push $ Msg.checkDefeated source target
 
+{- | Reduce the damage being dealt to an enemy while it is still pending.
+
+For use inside a When damage window's responder -- including one resolving via a nested
+skill test, whose pending 'Damaged'/'CheckDefeated' ride behind the test in
+'MoveWithSkillTest' (see 'Arkham.Helpers.Window.pendingWindowEffect'). Rewrites the
+queued assignment itself: the only form that reaches direct and delayed damage, whose
+amounts bypass modifiers by design.
+-}
+reduceDamageDealt :: (MonadTrans t, HasQueue Message m) => EnemyId -> Int -> t m ()
+reduceDamageDealt eid n = lift $ overMessagesM $ rewriteQueuedM \case
+  Damaged target@(EnemyTarget eid') assignment
+    | eid == eid' ->
+        pure [Damaged target assignment {damageAssignmentAmount = max 0 (assignment.amount - n)}]
+  other -> pure [other]
+
 addCurseTokens :: ReverseQueue m => Maybe InvestigatorId -> Int -> m ()
 addCurseTokens mWho n = do
+  -- the window carries the full intent, unclamped, so parallel Rex can convert it
   batchId <- getId
   would <-
     Msg.checkWindows

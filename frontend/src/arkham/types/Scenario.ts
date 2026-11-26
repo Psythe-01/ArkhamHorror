@@ -3,7 +3,7 @@ import { homebrewCampaignScope, homebrewScenarioI18n } from '@/arkham/homebrewDa
 import { type Search, searchDecoder } from '@/arkham/types/Search';
 import { type Name, nameDecoder } from '@/arkham/types/Name';
 import { CampaignStep, campaignStepDecoder} from '@/arkham/types/CampaignStep';
-import { v2Optional } from '@/arkham/parser';
+import { v2Optional, withDefault } from '@/arkham/parser';
 import {
   Card,
   cardDecoder,
@@ -17,6 +17,27 @@ import { Difficulty, difficultyDecoder } from '@/arkham/types/Difficulty';
 import { Tokens, tokensDecoder } from '@/arkham/types/Token';
 import { TarotCard, tarotCardDecoder, tarotScopeDecoder } from '@/arkham/types/TarotCard';
 import { XpEntry, xpEntryDecoder} from '@/arkham/types/Xp';
+import { chaosTokenDecoder, customTokenKey, type ChaosToken, type TokenFace } from '@/arkham/types/ChaosToken';
+
+/** A set of locations the map draws as one box, routing connections to the box. */
+export type GroupLayout = 'GroupRow' | 'GroupColumn' | 'GroupSquare'
+
+export type LocationGroup = {
+  key: string;
+  layout: GroupLayout;
+}
+
+export const locationGroupDecoder = JsonDecoder.object<LocationGroup>(
+  {
+    key: JsonDecoder.string(),
+    layout: JsonDecoder.oneOf<GroupLayout>([
+      JsonDecoder.literal('GroupRow'),
+      JsonDecoder.literal('GroupColumn'),
+      JsonDecoder.literal('GroupSquare'),
+    ], 'GroupLayout'),
+  },
+  'LocationGroup',
+)
 
 export type ScenarioName = {
   title: string;
@@ -49,12 +70,15 @@ export type Scenario = {
   reference: string;
   additionalReferences: string[];
   difficulty: Difficulty;
+  useHardExpertReference: boolean;
   locationLayout: string[] | null;
+  locationGroups: LocationGroup[];
   usesGrid: boolean;
   decksLayout: string[];
   decks: [string, Card[]][];
   deckDiscards: [string, Card[]][];
   cardsUnderScenarioReference: Card[];
+  sealedChaosTokens: ChaosToken[];
   cardsUnderAgendaDeck: Card[];
   cardsUnderActDeck: Card[];
   cardsNextToActDeck: Card[];
@@ -68,6 +92,7 @@ export type Scenario = {
   setAsideKeys: ArkhamKey[];
   keys: ArkhamKey[];
   chaosBag: ChaosBag;
+  customChaosBags: Record<string, unknown>;
   discard: CardContents[];
   victoryDisplay: Card[];
   standaloneCampaignLog: LogContents | null;
@@ -98,12 +123,63 @@ export const scenarioDetailsDecoder = JsonDecoder.object<ScenarioDetails>({
   variant: v2Optional(JsonDecoder.string()),
 }, 'ScenarioDetails');
 
+/* A homebrew campaign's own remembered key. `homebrewKey` is namespaced
+ * `<campaignScope>.KeyName`, exactly like `HomebrewCampaignLogKey`, so the scope
+ * travels with the key instead of being read off whichever scenario is showing.
+ * `name` is the investigator it was remembered about (`...For`), `payload` the
+ * arbitrary value it carries (`...With`); the locale entry may interpolate
+ * either. */
+export type HomebrewRemembered = {
+  tag: "HomebrewRemembered"
+  homebrewKey: string
+  name?: Name
+  payload?: Record<string, unknown>
+}
+
 export type Remembered=
     { tag: "YouOweBiancaResources", contents: number } |
     { tag: "RememberNamed" | "RememberedName", actualTag: string, name: Name } |
-    { tag: string, contents?: undefined, actualTag?: undefined, name?: undefined }
+    HomebrewRemembered |
+    { tag: string, contents?: undefined, actualTag?: undefined, name?: undefined, homebrewKey?: undefined, payload?: undefined }
+
+const labeledDecoder = JsonDecoder.object(
+  { getLabel: nameDecoder, unLabel: JsonDecoder.string() },
+  'labeled'
+)
 
 const rememberedDecoder = JsonDecoder.oneOf([
+  JsonDecoder.object(
+    {
+      tag: JsonDecoder.literal('HomebrewScenarioLogKeyFor'),
+      contents: JsonDecoder.tuple([JsonDecoder.string(), labeledDecoder], 'HomebrewScenarioLogKeyFor'),
+    },
+    'Remembered'
+  ).map<Remembered>(({ contents }) => ({
+    tag: 'HomebrewRemembered',
+    homebrewKey: contents[0],
+    name: contents[1].getLabel,
+  })),
+  JsonDecoder.object(
+    {
+      tag: JsonDecoder.literal('HomebrewScenarioLogKeyWith'),
+      contents: JsonDecoder.tuple(
+        [JsonDecoder.string(), JsonDecoder.succeed()],
+        'HomebrewScenarioLogKeyWith'
+      ),
+    },
+    'Remembered'
+  ).map<Remembered>(({ contents }) => ({
+    tag: 'HomebrewRemembered',
+    homebrewKey: contents[0],
+    payload:
+      typeof contents[1] === 'object' && contents[1] !== null && !Array.isArray(contents[1])
+        ? (contents[1] as Record<string, unknown>)
+        : undefined,
+  })),
+  JsonDecoder.object(
+    { tag: JsonDecoder.literal('HomebrewScenarioLogKey'), contents: JsonDecoder.string() },
+    'Remembered'
+  ).map<Remembered>(({ contents }) => ({ tag: 'HomebrewRemembered', homebrewKey: contents })),
   JsonDecoder.object<Remembered>(
     {
       tag: JsonDecoder.literal('YouOweBiancaResources'),
@@ -151,7 +227,9 @@ export const scenarioDecoder = JsonDecoder.object<DecodedScenario>({
   additionalReferences: JsonDecoder.array(JsonDecoder.string(), 'string[]'),
   log: JsonDecoder.array(rememberedDecoder, 'remembered[]'),
   difficulty: difficultyDecoder,
+  useHardExpertReference: withDefault(false, JsonDecoder.boolean()),
   locationLayout: JsonDecoder.nullable(JsonDecoder.array<string>(JsonDecoder.string(), 'GridLayout[]')),
+  locationGroups: JsonDecoder.failover([], JsonDecoder.array<LocationGroup>(locationGroupDecoder, 'LocationGroup[]')),
   usesGrid: JsonDecoder.boolean(),
   decksLayout: JsonDecoder.array<string>(JsonDecoder.string(), 'GridLayout[]'),
   decks: JsonDecoder.array<[string, Card[]]>(JsonDecoder.tuple([JsonDecoder.string(), JsonDecoder.array<Card>(cardDecoder, 'Card[]')], '[string, Card[]]'), '[string, Card[]][]'),
@@ -160,6 +238,7 @@ export const scenarioDecoder = JsonDecoder.object<DecodedScenario>({
     JsonDecoder.constant([] as [string, Card[]][]),
   ], 'deckDiscards'),
   cardsUnderScenarioReference: JsonDecoder.array<Card>(cardDecoder, 'UnderneathAgendaCards'),
+  sealedChaosTokens: JsonDecoder.array<ChaosToken>(chaosTokenDecoder, 'ChaosToken[]'),
   cardsUnderAgendaDeck: JsonDecoder.array<Card>(cardDecoder, 'UnderneathAgendaCards'),
   cardsUnderActDeck: JsonDecoder.array<Card>(cardDecoder, 'UnderneathActCards'),
   tarotCards: JsonDecoder.
@@ -195,6 +274,7 @@ export const scenarioDecoder = JsonDecoder.object<DecodedScenario>({
   keys: JsonDecoder.array<ArkhamKey>(arkhamKeyDecoder, 'Key[]'),
   setAsideCards: JsonDecoder.array<Card>(cardDecoder, 'SetAsideCards'),
   chaosBag: chaosBagDecoder,
+  customChaosBags: withDefault({}, JsonDecoder.record<unknown>(JsonDecoder.succeed(), 'CustomChaosBags')),
   discard: JsonDecoder.array<CardContents>(cardContentsDecoder, 'EncounterCardContents[]'),
   victoryDisplay: JsonDecoder.array<Card>(cardDecoder, 'Card[]'),
   standaloneCampaignLog: logContentsDecoder,
@@ -228,14 +308,16 @@ export function scenarioToKeyI18n(scenario: Scenario): string {
 }
 
 // Maps a campaign id (e.g. "07" or "7") to its i18n scope root, so campaign-wide
-// content can be looked up even when no scenario is currently active.
+// content can be looked up even when no scenario is currently active. A "Return
+// to" box has its own campaign id but reuses the campaign's locale scope, the
+// same way its scenarios do.
 export function campaignIdToI18n(campaignId: string): string | null {
   switch (campaignId.replace(/^0+/, '')) {
-    case "1": return "nightOfTheZealot"
-    case "2": return "theDunwichLegacy"
-    case "3": return "thePathToCarcosa"
-    case "4": return "theForgottenAge"
-    case "5": return "theCircleUndone"
+    case "1": case "50": return "nightOfTheZealot"
+    case "2": case "51": return "theDunwichLegacy"
+    case "3": case "52": return "thePathToCarcosa"
+    case "4": case "53": return "theForgottenAge"
+    case "5": case "54": return "theCircleUndone"
     case "6": return "theDreamEaters"
     case "7": return "theInnsmouthConspiracy"
     case "8": return "edgeOfTheEarth"
@@ -243,11 +325,56 @@ export function campaignIdToI18n(campaignId: string): string | null {
     case "10": return "theFeastOfHemlockVale"
     case "11": return "theDrownedCity"
     case "12": return "brethrenOfAsh"
+    case "13": return "childrenOfBlood"
     case "83": return "standalone.guardiansOfTheAbyss"
     default:
       if (campaignId.startsWith(":")) return homebrewCampaignScope(campaignId)
       return null
   }
+}
+
+// The only faces with `tokens.<difficulty>.<face>` entries in the locale files.
+export const symbolChaosTokenFaces = ['Skull', 'Cultist', 'Tablet', 'ElderThing'] as const
+
+/**
+ * Mirrors the backend's isHardExpert: Ultimatum of Malevolence sets
+ * useHardExpertReference so an Easy/Standard game uses the Hard/Expert side.
+ * Pass `difficulty` to honor an optimistic (not yet round-tripped) difficulty change.
+ */
+export function usesHardExpertReference(scenario: Scenario, difficulty?: string): boolean {
+  return scenario.useHardExpertReference
+    || ['Hard', 'Expert'].includes(difficulty ?? scenario.difficulty)
+}
+
+/**
+ * i18n key for a symbol token's scenario effect text, or null when the face has none
+ * or the scenario has no i18n scope (unknown homebrew).
+ */
+export function chaosTokenEffectKey(scenario: Scenario, face: TokenFace): string | null {
+  let scope: string
+  try {
+    scope = scenarioToI18n(scenario)
+  } catch {
+    return null
+  }
+
+  /* A homebrew token's effect is a campaign rule rather than a scenario one -- the
+     moon reads the same in all eight Circus scenarios -- so it is keyed off the
+     campaign scope and has no difficulty tier. */
+  const custom = customTokenKey(face)
+  if (custom) return `${scope.split('.')[0]}.tokens.${custom}`
+
+  if (!(symbolChaosTokenFaces as readonly string[]).includes(face)) return null
+
+  const difficulty = usesHardExpertReference(scenario) ? 'hardExpert' : 'easyStandard'
+  const baseRef = scenario.reference.replace(/b$/, '')
+  const tokenScope =
+    baseRef === 'c10501' || baseRef === 'c10502'
+      ? (scenario.reference.endsWith('b') ? '.act2' : '.act1')
+      : ''
+  const lowerFace = face.charAt(0).toLowerCase() + face.slice(1)
+
+  return `${scope}${tokenScope}.tokens.${difficulty}.${lowerFace}`
 }
 
 export function scenarioToI18n(scenario: Scenario): string {
@@ -387,6 +514,7 @@ export function scenarioIdToI18n(scenarioId: string): string {
     case "70001": return "standalone.theLabyrinthsOfLunacy"
     case "71001": return "standalone.theMidwinterGala"
     case "72001": return "standalone.filmFatale"
+    case "73001": return "standalone.tracesToNowhere"
     case "81001": return "standalone.curseOfTheRougarou"
     case "82001": return "standalone.carnevaleOfHorrors"
     case "83001": return "standalone.theEternalSlumber"
@@ -405,9 +533,6 @@ export function scenarioIdToI18n(scenarioId: string): string {
     case "90054": return "standalone.laidToRest"
     case "90065": return "standalone.relicsOfThePast"
     case "90094": return "standalone.enthrallingEncore"
-    case "12105": return "brethrenOfAsh.spreadingFlames"
-    case "12133": return "brethrenOfAsh.smokeAndMirrors"
-    case "12168": return "brethrenOfAsh.queenOfAsh"
     case "11501": return "theDrownedCity.oneLastJob"
     case "11517": return "theDrownedCity.theWesternWall"
     case "11536": return "theDrownedCity.theDrownedQuarter"
@@ -418,6 +543,12 @@ export function scenarioIdToI18n(scenarioId: string): string {
     case "11673": return "theDrownedCity.sepulchreOfTheSleeper"
     case "11682": return "theDrownedCity.theDoomOfArkhamPartI"
     case "11688a": return "theDrownedCity.theDoomOfArkhamPartII"
+    case "12105": return "brethrenOfAsh.spreadingFlames"
+    case "12133": return "brethrenOfAsh.smokeAndMirrors"
+    case "12168": return "brethrenOfAsh.queenOfAsh"
+    case "13001": return "childrenOfBlood.riverOfBlood"
+    case "13031": return "childrenOfBlood.newHorizons"
+    case "13068": return "childrenOfBlood.bloodMoney"
     default: throw new Error(`Unknown scenario id: ${scenarioId}`)
   }
 }

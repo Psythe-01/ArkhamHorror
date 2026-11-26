@@ -5,7 +5,6 @@ import Arkham.Cost.Status
 import Arkham.Helpers.Playable
 import Arkham.I18n
 import Arkham.Message.Lifted.Choose
-import Arkham.PlayerCard
 import Arkham.Skill.Cards qualified as Cards
 import Arkham.Skill.Import.Lifted hiding (PaidCost)
 import Arkham.Window (defaultWindows)
@@ -22,8 +21,8 @@ instance RunMessage MemoriesOfAnotherLife5 where
     PassedSkillTest _ _ _ (isTarget attrs -> True) _ _ -> do
       skillTestCardOption attrs do
         chooseOneM attrs.owner $ cardI18n $ scope "memoriesOfAnotherLife5" do
-          labeled' "removeFromGame" (doStep 1 msg)
-          labeled' "doNotRemove" nothing
+          labeled "removeFromGame" (doStep 1 msg)
+          labeled "doNotRemove" nothing
       pure s
     DoStep 1 (PassedSkillTest _ _ _ (isTarget attrs -> True) _ _) -> do
       let iid = attrs.owner
@@ -32,18 +31,18 @@ instance RunMessage MemoriesOfAnotherLife5 where
               && (def.level == Just 0)
               && not def.permanent
               && isJust def.cost
-      let cards =
-            filter filterIt
-              $ mapMaybe lookupCardDef
-              $ toList allPlayerCards
+      cards <- filter filterIt <$> collectionCardDefs
 
-      chooseOneM attrs.owner do
-        for_ cards \def -> do
-          card <- genCard def
-          playable <- getIsPlayable iid attrs PaidCost (defaultWindows iid) card
-          removeCard card.id
-          when playable do
-            cardLabeled card $ handleTarget iid attrs (CardCodeTarget card.cardCode)
+      playable <-
+        filterM
+          ( \def -> do
+              card <- genCard def
+              canPlay <- getIsPlayable iid attrs PaidCost (defaultWindows iid) card
+              removeCard card.id
+              pure canPlay
+          )
+          cards
+      chooseCollectionCards iid attrs playable
       pure s
     HandleTargetChoice iid (isSource attrs -> True) (CardCodeTarget cardCode) -> do
       removeFromGame attrs

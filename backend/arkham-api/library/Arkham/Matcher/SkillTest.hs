@@ -35,6 +35,12 @@ data SkillTestMatcher
   | SkillTestWants SkillType
   | AnySkillTest
   | SkillTestWasFailed
+  | {- | The result of the test, with result modifiers applied -- "if you
+    succeeded by 2 or more". The margin is on the skill test, but nothing
+    could ask about it, so a card reacting to how *well* a test went had no
+    way to say so.
+    -}
+    SkillTestWithResult SkillTestResultMatcher
   | YourSkillTest SkillTestMatcher
   | SkillTestAtYourLocation
   | SkillTestAt LocationMatcher
@@ -60,6 +66,12 @@ data SkillTestMatcher
   | IfSkillTestMatcher SkillTestMatcher SkillTestMatcher SkillTestMatcher
   | SkillTestBeforeRevealingChaosTokens
   | SkillTestWithCommittedCards CardListMatcher
+  | {- | How many icons of the listed kinds are committed to the test: "a test
+    with 6 or more {combat} and/or {wild} icons committed". Counted off the
+    cards as they stand, icon modifiers and all, which is what a card asking
+    the question means -- not off what they were printed with.
+    -}
+    SkillTestWithCommittedIcons [SkillIcon] ValueMatcher
   deriving stock (Show, Eq, Ord, Data, Generic)
 
 instance IsLabel "willpower" SkillTestMatcher where

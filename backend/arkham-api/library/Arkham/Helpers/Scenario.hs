@@ -1,7 +1,10 @@
 module Arkham.Helpers.Scenario where
 
 import Arkham.Calculation
-import Arkham.Campaign.Types
+import Arkham.Campaign.Types hiding (
+  addRandomBasicWeaknessIfNeeded,
+  addRandomBasicWeaknessIfNeededWithCustom,
+ )
 import Arkham.Card
 import Arkham.ChaosToken.Types
 import Arkham.ClassSymbol
@@ -29,7 +32,6 @@ import Arkham.Scenario.Types
 import Arkham.Target
 import Arkham.Token (Token, countTokens)
 import Control.Lens (non, _1, _2)
-import Control.Monad.Writer
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types
 import Data.Map.Strict qualified as Map
@@ -41,9 +43,10 @@ standaloneI18n s a = withI18n $ scope "standalone" $ scope s a
 getIsReturnTo :: HasGame m => m Bool
 getIsReturnTo = selectJust TheScenario <&> \(ScenarioId c) -> T.take 1 (unCardCode c) == "5"
 
--- | True when the active scenario is a prelude (e.g. Feast of Hemlock Vale's
--- day preludes). Used to skip per-scenario effects that would otherwise
--- double-count across a prelude and the scenario it leads into.
+{- | True when the active scenario is a prelude (e.g. Feast of Hemlock Vale's
+day preludes). Used to skip per-scenario effects that would otherwise
+double-count across a prelude and the scenario it leads into.
+-}
 getIsPrelude :: HasGame m => m Bool
 getIsPrelude = fromMaybe False <$> scenarioFieldMaybe ScenarioIsPrelude
 
@@ -61,14 +64,35 @@ scenarioFieldMapM fld f = selectJust TheScenario >>= fieldMapM fld f
 scenarioFieldMaybe :: (HasCallStack, HasGame m) => Field Scenario a -> m (Maybe a)
 scenarioFieldMaybe fld = selectOne TheScenario >>= traverse (field fld)
 
+{- | The card codes a replacement answers to, keyed by its own: the reverse of the
+'substitute' pairs the scenario recorded during setup.
+-}
+getCardCodeAliases :: HasGame m => m (Map CardCode CardCode)
+getCardCodeAliases =
+  scenarioFieldMaybe ScenarioSubstitutions <&> \case
+    Nothing -> mempty
+    Just subs -> mapFromList [(new, old) | (old, new) <- mapToList subs]
+
 getInResolution :: HasGame m => m Bool
-getInResolution = fromMaybe False <$> scenarioFieldMaybe ScenarioInResolution
+getInResolution = fromMaybe False <$> getInResolutionMaybe
+
+{- | 'Nothing' when there is no scenario at all: a campaign step, interlude or
+prelude. Callers that only want to know whether a resolution is running can read
+'getInResolution', but anything reading per-scenario state -- the elimination
+flags above all -- needs to tell "mid-scenario" from "no scenario", because that
+state is a leftover of the scenario that just ended rather than a fact about now.
+-}
+getInResolutionMaybe :: HasGame m => m (Maybe Bool)
+getInResolutionMaybe = scenarioFieldMaybe ScenarioInResolution
 
 getIsStandalone :: HasGame m => m Bool
 getIsStandalone = isNothing <$> selectOne TheCampaign
 
 getEncounterDeck :: HasGame m => m (Deck EncounterCard)
 getEncounterDeck = scenarioField ScenarioEncounterDeck
+
+peekEncounterDeck :: HasGame m => Int -> m [EncounterCard]
+peekEncounterDeck n = take n . unDeck <$> scenarioField ScenarioEncounterDeck
 
 getVictoryDisplay :: HasGame m => m [Card]
 getVictoryDisplay = scenarioField ScenarioVictoryDisplay
@@ -78,23 +102,33 @@ inVictoryDisplay matcher = any (`cardMatch` matcher) <$> getVictoryDisplay
 unlessStandalone :: HasGame m => m () -> m ()
 unlessStandalone = unlessM getIsStandalone
 
+{- | Standalone counterpart to 'Arkham.Campaign.Types.addRandomBasicWeaknessIfNeeded'. As
+there, each draw excludes the earlier draws and the deck's existing basic weaknesses,
+since only one physical copy of each exists (#5424).
+-}
 addRandomBasicWeaknessIfNeeded
-  :: MonadRandom m => ClassSymbol -> Int -> Maybe ArkhamDBDecklist -> Deck PlayerCard -> m (Deck PlayerCard, [CardDef])
-addRandomBasicWeaknessIfNeeded investigatorClass playerCount mDecklist deck = do
-  runWriterT do
-    Deck <$> flip filterM (unDeck deck) \card -> do
-      when
-        (toCardDef card == randomWeakness)
-        (sampleRandomBasicWeakness context >>= tell . pure)
-      pure $ toCardDef card /= randomWeakness
+  :: MonadRandom m
+  => ClassSymbol -> Int -> Maybe ArkhamDBDecklist -> Deck PlayerCard -> m (Deck PlayerCard, [CardDef])
+addRandomBasicWeaknessIfNeeded = addRandomBasicWeaknessIfNeededWithCustom []
+
+addRandomBasicWeaknessIfNeededWithCustom
+  :: MonadRandom m
+  => [CardDef]
+  -> ClassSymbol
+  -> Int
+  -> Maybe ArkhamDBDecklist
+  -> Deck PlayerCard
+  -> m (Deck PlayerCard, [CardDef])
+addRandomBasicWeaknessIfNeededWithCustom custom investigatorClass playerCount mDecklist deck = do
+  let (placeholders, rest) = partition ((== randomWeakness) . toCardDef) (unDeck deck)
+  weaknesses <- foldM drawWeakness [] placeholders
+  pure (Deck rest, weaknesses)
  where
-  context =
-    RandomBasicWeaknessContext
-      { rbwInvestigatorClass = investigatorClass
-      , rbwPlayerCount = playerCount
-      , rbwDecklist = mDecklist
-      , rbwStandalone = True
-      }
+  inDeck = basicWeaknessCodes $ unDeck deck
+  drawWeakness acc _ = do
+    cardDef <- sampleRandomBasicWeaknessExcluding (inDeck <> basicWeaknessCodes acc) context
+    pure $ acc <> [cardDef]
+  context = (decklistWeaknessContext investigatorClass playerCount True mDecklist) {rbwCustomCards = custom}
 
 toChaosTokenValue :: ScenarioAttrs -> ChaosTokenFace -> Int -> Int -> ChaosTokenValue
 toChaosTokenValue attrs t esVal heVal =
@@ -117,6 +151,18 @@ isHardExpert ScenarioAttrs {scenarioDifficulty, scenarioUseHardExpertReference} 
 
 getScenarioDeck :: HasGame m => ScenarioDeckKey -> m [Card]
 getScenarioDeck k = scenarioFieldMap ScenarioDecks (Map.findWithDefault [] k)
+
+{- | The cards making up act deck @n@, top first. The act currently in play is
+the head of the list, so anything after it is still below it in the deck.
+-}
+getActDeckCards :: HasGame m => Int -> m [Card]
+getActDeckCards n = scenarioFieldMap ScenarioActStack (findWithDefault [] n)
+
+{- | The cards making up agenda deck @n@, top first. As with 'getActDeckCards',
+the agenda in play is the head of the list.
+-}
+getAgendaDeckCards :: HasGame m => Int -> m [Card]
+getAgendaDeckCards n = scenarioFieldMap ScenarioAgendaStack (findWithDefault [] n)
 
 getScenarioMeta :: forall a m. (HasCallStack, HasGame m, FromJSON a) => m a
 getScenarioMeta = scenarioFieldMap ScenarioMeta toResult
@@ -223,3 +269,33 @@ inScenario = selectAny TheScenario
 
 setScenarioMeta :: (ReverseQueue m, ToJSON a) => a -> m ()
 setScenarioMeta = push . SetScenarioMeta . toJSON
+
+{- | Write one key of @scenarioMeta@, leaving the rest of the object alone.
+
+'setScenarioMeta' replaces the whole value, so this reads the current object
+first -- which means one call per handler: two would both read the pre-write
+value and the second would drop the first's key.
+-}
+setScenarioMetaKey :: (ReverseQueue m, ToJSON a) => Key -> a -> m ()
+setScenarioMetaKey k v = do
+  meta <- scenarioField ScenarioMeta
+  let object' = case meta of
+        Object o -> o
+        _ -> KeyMap.empty
+  setScenarioMeta $ Object $ KeyMap.insert k (toJSON v) object'
+
+{- | The treacheries beside the agenda deck, in the order they were placed.
+
+Publishing this is what makes the agenda lay them out as a row of their own,
+oldest first, instead of stacking them in with its attachments -- a scenario
+whose cards are "placed next to the agenda deck" rather than attached to it.
+Leave it unset and nothing changes.
+-}
+nextToAgendaOrderKey :: Key
+nextToAgendaOrderKey = "nextToAgendaOrder"
+
+getNextToAgendaOrder :: HasGame m => m [TreacheryId]
+getNextToAgendaOrder = getScenarioMetaKeyDefault nextToAgendaOrderKey []
+
+setNextToAgendaOrder :: ReverseQueue m => [TreacheryId] -> m ()
+setNextToAgendaOrder = setScenarioMetaKey nextToAgendaOrderKey

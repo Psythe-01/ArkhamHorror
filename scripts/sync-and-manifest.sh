@@ -11,14 +11,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 echo "=== Step 1/2: Syncing images to S3 ==="
-cd "$ROOT_DIR/frontend/public"
-aws s3 sync . s3://arkham-horror-assets --acl public-read --exclude ".DS_Store"
+# Delegate to the Makefile so the bucket split (watermarked renditions to the
+# public bucket, clean masters to the private originals bucket) has one
+# definition rather than two that drift.
 cd "$ROOT_DIR"
-./scripts/sync-homebrew-images.sh
+make sync-images
 echo ""
 
 echo "=== Step 2/2: Regenerating image manifest ==="
 node "$ROOT_DIR/scripts/generate-manifest.cjs"
 echo ""
 
-echo "Done! Remember to commit the updated frontend/image-manifest.json"
+echo "Done! Remember to commit the updated frontend/image-manifest.json and frontend-3ed/image-manifest.json"

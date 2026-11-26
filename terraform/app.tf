@@ -242,6 +242,17 @@ resource "kubernetes_deployment" "app" {
             value = var.asset_host
           }
 
+          # How the custom-card MCP server describes itself in the 401 challenge it
+          # returns to an unauthenticated client (the `resource_metadata` hint an
+          # OAuth-capable client follows). It runs in this container on loopback
+          # :8420, behind the same nginx that serves /api -- see start.sh -- so it
+          # needs telling its own public address, which it cannot work out from a
+          # request it has not received yet.
+          env {
+            name  = "MCP_PUBLIC_URL"
+            value = "https://${var.domain}/mcp"
+          }
+
           # GHCRTS is honoured because the binary is built with -rtsopts, and it
           # is applied AFTER the baked-in -with-rtsopts, so it wins. See
           # local.app_ghc_rts for why -N must not be left to the RTS to guess.
@@ -265,12 +276,33 @@ resource "kubernetes_deployment" "app" {
             value = tostring(var.app_db_pool)
           }
 
-          # var.app_secrets keys become env var names here, so a GHCRTS or DB_POOL
-          # placed in there would collide with the two above. Kubernetes resolves
-          # an explicit `env` ahead of `env_from`, so these win -- which is the
-          # right way round (the derived -N should not be silently overridable by
-          # an ad-hoc secret), but it does mean setting either in app_secrets has
-          # no effect. Change the variable instead.
+          # The archive sweep's on/off switch, here rather than in app_secrets so
+          # that flipping it shows up as a readable diff in `terraform plan`. See
+          # variable "app_archive_sweep". Applying it still needs a rollout
+          # restart: env_from and env alike are resolved at container start.
+          env {
+            name  = "ARCHIVE_SWEEP"
+            value = tostring(var.app_archive_sweep)
+          }
+
+          # Closes registration, here rather than in app_secrets for the same
+          # reason as ARCHIVE_SWEEP: a flag that turns away new players should
+          # read as a plain diff in `terraform plan`. See variable
+          # "app_invite_only". Changing it rewrites the pod template, so the
+          # apply rolls the pods on its own.
+          env {
+            name  = "INVITE_ONLY"
+            value = tostring(var.app_invite_only)
+          }
+
+          # var.app_secrets keys become env var names here, so a GHCRTS, DB_POOL,
+          # ARCHIVE_SWEEP or INVITE_ONLY placed in there would collide with the
+          # four above.
+          # Kubernetes resolves an explicit `env` ahead of `env_from`, so these
+          # win -- which is the right way round (the derived -N should not be
+          # silently overridable by an ad-hoc secret), but it does mean setting
+          # any of them in app_secrets has no effect. Change the variable
+          # instead.
           env_from {
             secret_ref {
               name = kubernetes_secret.app.metadata[0].name

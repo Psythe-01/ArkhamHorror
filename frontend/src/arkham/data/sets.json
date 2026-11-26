@@ -428,7 +428,23 @@
     "code": "core2026",
     "cycle": 12
   },
-
+  {
+    "name": "Children of Blood",
+    "min": 13001,
+    "max": 13119,
+    "playerCards": 0,
+    "code": "cob",
+    "cycle": 13,
+    "previewUnimplemented": true
+  },
+  {
+    "name": "Power of the Dreamlands",
+    "min": 14001,
+    "max": 14999,
+    "playerCards": 27,
+    "code": "potd",
+    "cycle": 14
+  },
   {
     "name": "Return to Night of the Zealot",
     "min": 50001,
@@ -651,6 +667,16 @@
     "playerCards": 0,
     "code": "ff",
     "cycle": 70
+  },
+
+  {
+    "name": "Traces to Nowhere",
+    "min": 73001,
+    "max": 73059,
+    "playerCards": 0,
+    "code": "ttn",
+    "cycle": 73,
+    "previewUnimplemented": true
   },
 
   {

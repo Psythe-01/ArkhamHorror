@@ -73,6 +73,7 @@ import Language.Haskell.TH hiding (location)
 import Safe as X (fromJustNote)
 import System.Random.Shuffle as X hiding (shuffle)
 
+import Control.Monad.Fail (fail)
 import Control.Monad.Trans.Class
 import Data.Aeson.Key qualified as Key
 import Data.Char (isLower, isUpper)
@@ -397,6 +398,9 @@ filterMapM f = fmap mapFromList . filterM (f . snd) . mapToList
 filterBy :: [a -> Bool] -> [a] -> [a]
 filterBy fs = filter (and . sequence fs)
 
+noneBy :: [a -> Bool] -> [a] -> Bool
+noneBy fs = null . filterBy fs
+
 filterByM :: Monad m => [a -> m Bool] -> [a] -> m [a]
 filterByM fs = filterM (andM . sequence fs)
 
@@ -498,6 +502,9 @@ maybeResult x = case fromJSON x of
   Success a -> Just a
   Error _ -> Nothing
 
+withMaybeResult :: FromJSON a => Value -> x -> (a -> x) -> x
+withMaybeResult a x f = maybe x f (maybeResult a)
+
 countOccurrences :: Ord a => [a] -> Map a Int
 countOccurrences = foldr (\x acc -> Map.insertWith (+) x 1 acc) Map.empty
 
@@ -566,3 +573,24 @@ splitCamelCase (x : y : rest) =
   if isLower x && isUpper y
     then [x, ' ', y] <> splitCamelCase rest
     else [x] <> splitCamelCase (y : rest)
+
+newtype Enumerated a = Enumerated a
+
+instance Enum a => ToJSON (Enumerated a) where
+  toJSON (Enumerated a) = toJSON (fromEnum a)
+
+instance (Bounded a, Enum a) => FromJSON (Enumerated a) where
+  parseJSON v = do
+    n <- parseJSON v
+    case toEnumMaybe @a n of
+      Just x -> pure $ Enumerated x
+      Nothing -> fail "invalid enum value"
+
+toEnumMaybe :: forall a. (Enum a, Bounded a) => Int -> Maybe a
+toEnumMaybe n
+  | n >= fromEnum (minBound @a), n <= fromEnum (maxBound @a) = Just (toEnum n)
+  | otherwise = Nothing
+
+(|?) :: Maybe a -> a -> a
+mx |? def = fromMaybe def mx
+infixl 3 |?

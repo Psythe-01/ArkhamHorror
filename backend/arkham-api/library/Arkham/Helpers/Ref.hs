@@ -8,7 +8,7 @@ import Arkham.Classes.HasGame
 import Arkham.Effect.Types (Field (..))
 import Arkham.Enemy.Types (Field (..))
 import Arkham.Event.Types (Field (..))
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Location.Types (Field (..))
 import Arkham.Prelude
 import Arkham.Projection
@@ -37,6 +37,7 @@ targetToMaybeCard = \case
   LocationTarget aid -> fieldMay LocationCard aid
   SearchedCardTarget cId -> Just <$> getCard cId
   CardIdTarget cId -> getCardMaybe cId
+  DreamingCardTarget cId -> getCardMaybe cId
   BothTarget a b -> do
     aCard <- targetToMaybeCard a
     bCard <- targetToMaybeCard b
@@ -100,6 +101,7 @@ sourceToMaybeTarget = \case
   AssetMatcherSource {} -> Nothing
   LocationMatcherSource {} -> Nothing
   EnemyMatcherSource {} -> Nothing
+  TreacheryMatcherSource {} -> Nothing
   EnemyAttackSource a -> Just $ EnemyTarget a
   EnemyDefeatSource a -> Just $ EnemyTarget a
   StorySource code -> Just $ StoryTarget code
@@ -112,6 +114,7 @@ sourceToMaybeTarget = \case
   ActiveCostSource acId -> Just $ ActiveCostTarget acId
   ScarletKeySource kId -> Just $ ScarletKeyTarget kId
   ConcealedCardSource kId -> Just $ ConcealedCardTarget kId
+  DreamingCardSource cId -> Just $ DreamingCardTarget cId
   UltimatumOrBoonSource b -> Just $ UltimatumOrBoonTarget b
 
 targetToSource :: Target -> Source
@@ -165,3 +168,4 @@ targetToSource = \case
   LabeledTarget _ target -> targetToSource target
   ScarletKeyTarget kId -> ScarletKeySource kId
   ConcealedCardTarget kId -> ConcealedCardSource kId
+  DreamingCardTarget cId -> DreamingCardSource cId

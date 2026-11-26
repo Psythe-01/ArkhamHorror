@@ -8,17 +8,24 @@ instances enumerated by TH) — no edits here when adding a campaign.
 module Arkham.Homebrew.Defs where
 
 import Arkham.Action (Action, coreActions)
+import Arkham.Campaigns.TheScarletKeys.Concealed.Kind (ConcealedCardKind)
 import Arkham.Card.CardCode
 import Arkham.Card.CardDef
 import Arkham.Criteria (Criterion)
 import Arkham.Homebrew.DefsBase
-import Arkham.Homebrew.DefsEntries ()
+import Arkham.Homebrew.DefsEntries (DiscoveredModules)
 import Arkham.Homebrew.TH
 import Arkham.Prelude
 import Arkham.Trait (Trait, coreTraits)
 
 allHomebrewDefs :: HomebrewDefs
 allHomebrewDefs = $(discoverInstances ''IsHomebrewDefs 'homebrewDefs)
+
+{- | Unused; see 'discoveredModules'. Without it GHC does not rebuild this
+module when a campaign is added.
+-}
+discoveredDefsModules :: Text
+discoveredDefsModules = discoveredModules @DiscoveredModules
 
 {- | The full trait universe: core traits plus every trait every discovered
 homebrew campaign owns. Use in place of the old @[minBound .. maxBound]@.
@@ -38,6 +45,13 @@ action (defaulting to always-affordable when absent).
 -}
 homebrewActionAffordability :: Map Action Criterion
 homebrewActionAffordability = mapFromList (hdActionAffordability allHomebrewDefs)
+
+{- | The card def behind each homebrew concealed mini-card kind. Core
+'Arkham.Campaigns.TheScarletKeys.Concealed.Helpers.concealedKindToCardDef'
+resolves a homebrew kind here.
+-}
+homebrewConcealedCardDefs :: Map ConcealedCardKind CardDef
+homebrewConcealedCardDefs = mapFromList (hdConcealedCardKinds allHomebrewDefs)
 
 defMap :: (HomebrewDefs -> [CardDef]) -> Map CardCode CardDef
 defMap slot = mapFromList $ map (toCardCode &&& id) (slot allHomebrewDefs)
@@ -68,6 +82,12 @@ playerAssetsMap = defMap hdPlayerAssets
 
 playerSkillsMap :: Map CardCode CardDef
 playerSkillsMap = defMap hdPlayerSkills
+
+playerEventsMap :: Map CardCode CardDef
+playerEventsMap = defMap hdPlayerEvents
+
+investigatorsMap :: Map CardCode CardDef
+investigatorsMap = defMap hdInvestigators
 
 storiesMap :: Map CardCode CardDef
 storiesMap = defMap hdStories

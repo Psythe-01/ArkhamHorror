@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { computed } from 'vue';
 import { Game } from '@/arkham/types/Game';
-import { imgsrc, pluralize } from '@/arkham/helpers';
+import { imgsrc } from '@/arkham/helpers';
 import { ChaosBagStep, type ChaosBagStepState } from '@/arkham/types/ChaosBag';
 import Token from '@/arkham/components/Token.vue';
 
@@ -93,13 +93,13 @@ const allResolved = computed(() => {
   <div class="token-choices">
 
     <div class="token-prompt" v-if="isCancel && allResolved">
-      Choose {{pluralize("token", count)}} to cancel
+      {{ $t('gameUi.chooseTokensToCancel', { count }, count) }}
     </div>
     <div class="token-prompt" v-else-if="isIgnore && allResolved">
-      Choose {{pluralize("token", count)}} to ignore
+      {{ $t('gameUi.chooseTokensToIgnore', { count }, count) }}
     </div>
     <div class="token-prompt" v-else-if="isResolve && allResolved">
-      Choose {{pluralize("token", count)}} to resolve
+      {{ $t('gameUi.chooseTokensToResolve', { count }, count) }}
     </div>
 
     <div class="token-choices-inner">
@@ -109,21 +109,21 @@ const allResolved = computed(() => {
           <Token v-for="(token, idx) in tokenChoice.tokens" :key="idx" :token="token" :game="game" :playerId="playerId" @choose="choose" />
         </template>
         <template v-else-if="'step' in tokenChoice && tokenChoice.step.tag === 'Draw'">
-          <img :src="imgsrc('chaos-tokens/ct_blank.png')" class="token" v-if="tokenChoice.tag === 'Decided'" />
-          <img :src="imgsrc('chaos-tokens/ct_blank.png')" class="token deciding" v-if="tokenChoice.tag === 'Deciding'" />
-          <img :src="imgsrc('chaos-tokens/ct_choose.png')" class="token" v-if="tokenChoice.tag === 'Undecided'" />
+          <img :src="imgsrc('chaos-tokens/ct-blank.png')" class="token" v-if="tokenChoice.tag === 'Decided'" />
+          <img :src="imgsrc('chaos-tokens/ct-blank.png')" class="token deciding" v-if="tokenChoice.tag === 'Deciding'" />
+          <img :src="imgsrc('chaos-tokens/ct-choose.png')" class="token" v-if="tokenChoice.tag === 'Undecided'" />
         </template>
         <template v-else-if="'step' in tokenChoice">
           <ChaosBagChoice :choice="tokenChoice.step" :game="game" :playerId="playerId" @choose="choose" />
         </template>
         <template v-else-if="tokenChoice.tag === 'Draw'">
-          <img :src="imgsrc('chaos-tokens/ct_blank.png')" class="token" />
+          <img :src="imgsrc('chaos-tokens/ct-blank.png')" class="token" />
         </template>
         <template v-else-if="tokenChoice.tag === 'DrawUntil'">
-          <img :src="imgsrc('chaos-tokens/ct_blank.png')" class="token" />
+          <img :src="imgsrc('chaos-tokens/ct-blank.png')" class="token" />
         </template>
         <template v-else>
-          <div class="error"> Token choice was unhandled, please report with: {{tokenChoice}}</div>
+          <div class="error"> {{ $t('gameUi.unhandledTokenChoice') }} {{tokenChoice}}</div>
         </template>
       </div>
       <template v-if="allResolved">

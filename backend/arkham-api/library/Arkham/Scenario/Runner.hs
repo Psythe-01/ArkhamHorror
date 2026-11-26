@@ -24,7 +24,12 @@ import Arkham.Agenda.Sequence qualified as Agenda
 import Arkham.Agenda.Types (Field (..))
 import Arkham.Asset.Cards qualified as Assets
 import Arkham.Asset.Types (Field (..))
-import Arkham.Campaign.Types (Field (..), getRandomBasicWeakness)
+import Arkham.Campaign.Types (
+  Field (..),
+  basicWeaknessCodes,
+  getRandomBasicWeaknessExcludingWithCustom,
+  getRandomBasicWeaknessWithCustom,
+ )
 import Arkham.CampaignLog hiding (optionsL)
 import Arkham.CampaignLogKey
 import Arkham.CampaignStep
@@ -54,18 +59,20 @@ import Arkham.Enemy.Creation
 import Arkham.Enemy.Types (Enemy, Field (..), enemyHealth)
 import Arkham.Event.Types (Field (..))
 import {-# SOURCE #-} Arkham.Game ()
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers
 import Arkham.Helpers.Calculation
 import Arkham.Helpers.Card
 import Arkham.Helpers.Deck
 import Arkham.Helpers.Enemy
+import Arkham.Helpers.History (getAllHistoryField)
 import Arkham.Helpers.Investigator
 import Arkham.Helpers.Log (getHasRecord)
 import Arkham.Helpers.Message qualified as Msg
 import Arkham.Helpers.Modifiers hiding (cardResolutionModifiers)
 import Arkham.Helpers.Playable
 import Arkham.Helpers.Query
+import Arkham.Helpers.Ref (sourceToTarget)
 import Arkham.Helpers.Scenario
 import Arkham.Helpers.SkillTest (getIsCommittable)
 import Arkham.Helpers.Window hiding (checkAfter, checkWhen, checkWindows)
@@ -74,8 +81,10 @@ import Arkham.Homebrew.Tokens
 import Arkham.I18n (countVar, withI18n)
 import Arkham.Id
 import Arkham.Investigator.Types (Field (..))
+import Arkham.Keyword qualified as Keyword
 import Arkham.Location.Grid
 import Arkham.Location.Types (Field (..))
+import Arkham.Log.Refs (placeConcealedBlockKey)
 import Arkham.Matcher qualified as Matcher
 import Arkham.Message.Lifted hiding (discard)
 import Arkham.Message.Lifted.Choose
@@ -92,7 +101,9 @@ import Arkham.Skill.Types qualified as Field
 import Arkham.Story.Types (Field (..))
 import Arkham.Tarot
 import Arkham.Token
-import Arkham.Treachery.Cards qualified as Treacheries
+import Arkham.TokenBag (editTokenBag)
+import Arkham.Treachery.CardDefs.TheDreamEaters.DarkSideOfTheMoon qualified as DarkSideOfTheMoon
+import Arkham.Treachery.CardDefs.TheDreamEaters.PointOfNoReturn qualified as PointOfNoReturn
 import Arkham.Treachery.Types (Field (..))
 import Arkham.UltimatumsAndBoons (
   Boon (..),
@@ -107,6 +118,7 @@ import Arkham.Window qualified as Window
 import Arkham.Zone (Zone)
 import Arkham.Zone qualified as Zone
 import Control.Lens (each, non, over, _1, _2)
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Data.Lens (biplate)
 import Data.IntMap.Strict qualified as IntMap
 import Data.List.NonEmpty qualified as NE
@@ -181,22 +193,15 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
         push $ LoadDeck iid (Deck $ unDeck deck <> mapMaybe (preview _PlayerCard) investigatorStoryCards)
     pure $ overAttrs (inResolutionL .~ False) a
   BeginGame -> do
-    mFalseAwakeningPointOfNoReturn <-
-      getMaybeCampaignStoryCard Treacheries.falseAwakeningPointOfNoReturn
-    for_ mFalseAwakeningPointOfNoReturn \falseAwakening -> do
-      tid <- getRandom
-      pushAll
-        [ AttachStoryTreacheryTo tid (toCard falseAwakening) AgendaDeckTarget
-        , PlaceDoom (toSource tid) (toTarget tid) 1
-        ]
-
-    mFalseAwakening <- getMaybeCampaignStoryCard Treacheries.falseAwakening
-    for_ mFalseAwakening \falseAwakening -> do
-      tid <- getRandom
-      pushAll
-        [ AttachStoryTreacheryTo tid (toCard falseAwakening) AgendaDeckTarget
-        , PlaceDoom (toSource tid) (toTarget tid) 1
-        ]
+    -- both Dream-Eaters printings of False Awakening begin next to the agenda deck
+    for_ [DarkSideOfTheMoon.falseAwakening, PointOfNoReturn.falseAwakening] \def -> do
+      mFalseAwakening <- getMaybeCampaignStoryCard def
+      for_ mFalseAwakening \falseAwakening -> do
+        tid <- getRandom
+        pushAll
+          [ AttachStoryTreacheryTo tid (toCard falseAwakening) AgendaDeckTarget
+          , PlaceDoom (toSource tid) (toTarget tid) 1
+          ]
 
     pure a
   BeginRound -> do
@@ -236,17 +241,30 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
                   Nothing -> do
                     pid <- getPlayer iid
                     let cards = nub $ map toCardCode $ filterCards (card_ $ #asset <> #spell) (unDeck deck)
-                    pure $ Just $ Ask pid $ QuestionLabel "$cards.label.eldritchBrand5.chooseCard" Nothing $ ChooseOne $ flip map cards \c ->
+                    pure $ Just $ Ask pid $ QuestionLabel "$cards.label.eldritchBrand5.chooseCard" [] $ ChooseOne $ flip map cards \c ->
                       CardLabel c False [UpdateCardSetting iid "11080" (SetCardSetting CardAttachments [c])]
                   Just _ -> pure Nothing
               else pure Nothing
+          customWeaknesses <- getCustomRandomWeaknessCards =<< getPlayer iid
           (deck', baseRandomWeaknesses) <-
-            addRandomBasicWeaknessIfNeeded investigatorClass playerCount mDecklist deck
+            addRandomBasicWeaknessIfNeededWithCustom
+              customWeaknesses
+              investigatorClass
+              playerCount
+              mDecklist
+              deck
           -- Ultimatum of Disaster: 1 additional random basic weakness.
           disaster <- hasUltimatumOrBoon (Ultimatum UltimatumOfDisaster)
           extraWeakness <-
             if disaster
-              then (: []) <$> getRandomBasicWeakness investigatorClass playerCount mDecklist
+              then
+                (: [])
+                  <$> getRandomBasicWeaknessExcludingWithCustom
+                    customWeaknesses
+                    (basicWeaknessCodes baseRandomWeaknesses)
+                    investigatorClass
+                    playerCount
+                    mDecklist
               else pure []
           let randomWeaknesses = baseRandomWeaknesses <> extraWeakness
           morrigan <- hasBoon BoonOfTheMorrigan
@@ -257,7 +275,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
                   concat <$> for randomWeaknesses \_ ->
                     morriganWeaknessMessages
                       iid
-                      (genCard =<< getRandomBasicWeakness investigatorClass playerCount mDecklist)
+                      ( genCard
+                          =<< getRandomBasicWeaknessWithCustom customWeaknesses investigatorClass playerCount mDecklist
+                      )
                 pure ([], msgs)
               else do
                 ws <- traverse (`genPlayerCardWith` setPlayerCardOwner iid) randomWeaknesses
@@ -293,9 +313,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
         physicalTrauma <- field InvestigatorPhysicalTrauma iid
         chooseOrRunOneM iid $ withI18n $ countVar 1 do
           when (physicalTrauma > 0) do
-            labeled' "healPhysicalTrauma" $ push $ HealTrauma iid 1 0
+            labeled "healPhysicalTrauma" $ push $ HealTrauma iid 1 0
           when (mentalTrauma > 0) do
-            labeled' "healMentalTrauma" $ push $ HealTrauma iid 0 1
+            labeled "healMentalTrauma" $ push $ HealTrauma iid 0 1
     pure a
   EndSetup -> do
     -- Preludes are the same game as the scenario that follows them, so the
@@ -325,12 +345,12 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     locationId <- getRandom
     case filterCards (Matcher.CardWithType LocationType <> cardMatcher) scenarioSetAsideCards of
       [] -> error "There were no locations with that name"
-      (card : _) -> push (PlaceLocation locationId card)
+      (card : _) -> push (PlaceLocation locationId card Nothing)
     pure a
-  PlaceDoomOnAgenda n canAdvance -> do
+  PlaceDoomOnAgenda source n canAdvance -> do
     select Matcher.UnflippedAgenda >>= \case
       [] -> pure ()
-      [x] -> push (PlaceTokens (toSource a) (AgendaTarget x) Doom n)
+      [x] -> push (PlaceTokens source (AgendaTarget x) Doom n)
       _ -> error "multiple agendas should be handled by the scenario"
     pushWhen (canAdvance == CanAdvance) AdvanceAgendaIfThresholdSatisfied
     pure a
@@ -511,6 +531,11 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     pure $ a & noRemainingInvestigatorsHandlerL .~ target
   HandleNoRemainingInvestigators target | isTarget a target -> do
     clearQueue
+    -- inResolution is set below so a resolution that kills an investigator does
+    -- not re-enter here. That also makes the ScenarioResolution wrapper take its
+    -- already-resolving branch, which never opens the end-of-game window, so
+    -- open it here instead.
+    checkWhen Window.EndOfGame
     push (ScenarioResolution NoResolution)
     pure $ a & inResolutionL .~ True -- must set to avoid redundancy when scenario kills investigator
   InvestigatorWhenEliminated _ iid mmsg -> do
@@ -550,7 +575,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
         then push FailSkillTest
         else do
           let shouldRevealAnother = DoNotRevealAnotherChaosToken `notElem` mods
-          when (token `elem` [#curse, #bless, #frost]) do
+          when (token `elem` [#curse, #bless, #frost, #blood]) do
             pushWhen shouldRevealAnother (DrawAnotherChaosToken iid)
           -- Homebrew custom tokens: engine-level reveal behavior comes from the
           -- token's registered 'CustomTokenReveal'. ResolveChaosToken only
@@ -623,7 +648,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     pure a
   SetCardAside card -> pure $ a & setAsideCardsL %~ (card :)
   ReplaceAgenda _ card -> pure $ a & setAsideCardsL %~ delete card
-  PlaceLocation _ card ->
+  PlaceLocation _ card _ ->
     pure
       $ a
       & setAsideCardsL
@@ -633,7 +658,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       %~ delete card
       & discardL
       %~ filter ((/= card) . EncounterCard)
-  ReplaceLocation _ card _ -> pure $ a & setAsideCardsL %~ delete card
+  ReplaceLocation _ card _ _ -> pure $ a & setAsideCardsL %~ delete card
   CreateWeaknessInThreatArea card _ -> pure $ a & setAsideCardsL %~ delete card
   ShuffleCardsIntoTopOfDeck Deck.EncounterDeck n (onlyEncounterCards -> cards) -> do
     let (cards', rest) = draw n scenarioEncounterDeck
@@ -730,7 +755,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       & (encounterDeckL %~ withDeck (filter (/= ec)))
       & (victoryDisplayL %~ filter (/= EncounterCard ec))
       & (setAsideCardsL %~ filter (/= EncounterCard ec))
-  AddToVictory _ (SkillTarget sid) -> do
+  Do (AddToVictory _ (SkillTarget sid)) -> do
     card <- field Field.SkillCard sid
     pure $ a & (victoryDisplayL %~ (card :))
   AddToVictory _ (EventTarget eid) -> do
@@ -745,8 +770,11 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     card <- field AssetCard tid
     pure $ a & (victoryDisplayL %~ nub . (card :))
   AddToVictory _ (TreacheryTarget tid) -> do
-    card <- field TreacheryCard tid
-    pure $ a & (victoryDisplayL %~ nub . (card :))
+    selectAny (Matcher.TreacheryWithId tid) >>= \case
+      False -> pure a
+      True -> do
+        card <- field TreacheryCard tid
+        pure $ a & (victoryDisplayL %~ nub . (card :))
   AddToVictory _ (ActTarget aid) -> do
     flipped <- field ActFlipped aid
     card <- field ActCard aid
@@ -813,6 +841,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
   AttachStoryTreacheryTo _ card _ -> do
     pure $ a & setAsideCardsL %~ deleteFirstMatch (== card) & victoryDisplayL %~ filter (/= card)
   CreateEnemy creation@(enemyCreationCard -> card) | not creation.leaveEnemyWhereItIs -> do
+    let
+      notThisCard :: [EncounterCard] -> [EncounterCard]
+      notThisCard = filter ((/= toCardId card) . toCardId)
     pure
       $ a
       & (setAsideCardsL %~ deleteFirstMatch (== card))
@@ -820,6 +851,12 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       & (cardsUnderScenarioReferenceL %~ filter (/= card))
       & (encounterDeckL %~ withDeck (filter ((/= card) . EncounterCard)))
       & (discardL %~ filter ((/= card) . EncounterCard))
+      {- An enemy taken into play out of an extra encounter deck (the Wages of Sin
+      spectral deck) has to leave that deck *and* its discard. Bane of the Living files
+      the Geist it finds into the spectral discard before spawning it, and with the card
+      still sitting there it is reshuffled and drawn again while the enemy is in play --
+      six Wraiths off two cards, #6056. -}
+      & (encounterDecksL . each %~ bimap (withDeck notThisCard) notThisCard)
   PlaceUnderneath AgendaDeckTarget cards -> do
     for_ cards \card ->
       pushAll
@@ -838,6 +875,23 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     pure $ a & setAsideCardsL %~ filter (`notElem` cards)
   PlaceUnderneath ScenarioTarget cards -> do
     pure $ a & cardsUnderScenarioReferenceL <>~ cards & setAsideCardsL %~ filter (`notElem` cards)
+  RemoveFromUnderneath ScenarioTarget cards -> do
+    let removedIds = map toCardId cards
+    pure $ a & cardsUnderScenarioReferenceL %~ filter ((`notElem` removedIds) . toCardId)
+  {- Chaos tokens sealed on the scenario reference card. Mirrors the asset,
+  enemy, location and investigator seal targets: a token sealed elsewhere is
+  dropped from here, and releasing one raises the usual released windows. -}
+  SealedChaosToken token _ ScenarioTarget -> do
+    pure $ a & sealedChaosTokensL %~ addSealedChaosToken token
+  SealedChaosToken token _ _ -> do
+    pure $ a & sealedChaosTokensL %~ filter (/= token)
+  UnsealChaosToken token -> do
+    when (token `elem` scenarioSealedChaosTokens) do
+      checkWhen $ Window.ChaosTokenReleased ScenarioTarget token
+      checkAfter $ Window.ChaosTokenReleased ScenarioTarget token
+    pure $ a & sealedChaosTokensL %~ filter (/= token)
+  RemoveAllChaosTokens face -> do
+    pure $ a & sealedChaosTokensL %~ filter ((/= face) . (.face))
   PlaceUnderneath _ cards -> do
     pure $ a & setAsideCardsL %~ filter (`notElem` cards)
   CardEnteredPlay _ card -> liftRunMessage (ObtainCard card.id) a
@@ -881,9 +935,12 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     pure a
   ShuffleCardsIntoDeck (Deck.EncounterDeckByKey deckKey) cards -> do
     let encounterCards = mapMaybe (preview _EncounterCard) cards
+    -- A card cannot be in a deck twice, so a card already in this deck moves
+    -- rather than doubling: filterOutCards below cannot do it, since the deck
+    -- it clears is overwritten by deck'.
     deck' <-
       withDeckM
-        (shuffleM . (<> encounterCards))
+        (shuffleM . (<> encounterCards) . filter ((`notElem` cards) . toCard))
         (a ^. encounterDeckLensFromKey deckKey)
     pure
       $ filterOutCards cards a
@@ -945,9 +1002,12 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
   Discarded (TreacheryTarget _) _ card -> do
     case card of
       PlayerCard _ -> pure a
-      EncounterCard ec -> do
-        handler <- getEncounterDeckHandler $ toCardId card
-        pure $ a & discardLens handler %~ (ec :) . filter (/= ec)
+      -- only single sided encounter cards should end up in discard
+      EncounterCard ec
+        | card.singleSided -> do
+            handler <- getEncounterDeckHandler $ toCardId card
+            pure $ a & discardLens handler %~ (ec :) . filter (/= ec)
+        | otherwise -> pure a
       VengeanceCard _ -> error "vengeance card"
   DrewCards iid drew | isNothing drew.target -> do
     for_ (toList drew.rules) \case
@@ -957,7 +1017,11 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
 
     let playerCards = onlyPlayerCards drew.cards
     when (notNull playerCards) do
-      pushAll $ InvestigatorDrewPlayerCardFrom iid <$> playerCards <*> pure (Just drew.deck)
+      pushAll
+        $ InvestigatorDrewPlayerCardFrom iid
+        <$> playerCards
+        <*> pure (Just drew.deck)
+        <*> pure (Just drew.source)
 
     let encounterCards = onlyEncounterCards drew.cards
     when (notNull encounterCards) do
@@ -993,8 +1057,12 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
         other -> encounterDecksL . at other . non (Deck [], []) . _2
     case unDeck (a ^. deckL') of
       [] -> do
-        when (notNull (a ^. discardL')) $ do
-          pushAll [ShuffleEncounterDiscardBackInByKey key, Do (DrawCards iid drawing)]
+        -- With nothing left to draw from we still report the draw, carrying whatever
+        -- was drawn before the deck ran dry, so that scenarios which replace an
+        -- impossible encounter draw (Lost Quantum) can react to it.
+        if notNull (a ^. discardL')
+          then pushAll [ShuffleEncounterDiscardBackInByKey key, Do (DrawCards iid drawing)]
+          else push $ DrewCards iid $ finalizeDraw drawing drawing.alreadyDrawn
         pure a
       xs -> do
         let (drew, rest) = splitAt drawing.amount xs
@@ -1020,8 +1088,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     key <- getEncounterDeckKey iid
     case unDeck (a ^. deckLens handler) of
       [] -> do
-        when (notNull (a ^. discardLens handler)) $ do
-          pushAll [ShuffleEncounterDiscardBackInByKey key, Do (DrawCards iid drawing)]
+        if notNull (a ^. discardLens handler)
+          then pushAll [ShuffleEncounterDiscardBackInByKey key, Do (DrawCards iid drawing)]
+          else push $ DrewCards iid $ finalizeDraw drawing drawing.alreadyDrawn
         pure a
       xs -> do
         let (drew, rest) = splitAt drawing.amount xs
@@ -1042,13 +1111,30 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
               $ DrawCards iid
               $ drawing {cardDrawAlreadyDrawn = map toCard drew, cardDrawAmount = drawing.amount - length drew}
         pure $ a & (deckLens handler .~ Deck rest) & (inShuffleL .~ null rest)
-  Search (MkSearch searchType iid _ (toScenarioHandleDeck -> Just (deck, _)) _ _ _ _ _) -> do
+  Search (MkSearch searchType iid source (toScenarioHandleDeck -> Just (deck, _)) _ matcher _ _ _) -> do
     case searchType of
-      Searching -> wouldDo msg (Window.WouldSearchDeck iid deck) (Window.SearchedDeck iid deck)
+      {- Searching the encounter deck is also a dig through it for a card, so it
+      raises 'WouldFindEncounterCard' beside 'WouldSearchDeck' in the one batch:
+      an ability worded "instead" then catches every way of reaching the deck,
+      not just the 'FindEncounterCard' one. -}
+      Searching ->
+        wouldDoAny
+          msg
+          ( Window.WouldSearchDeck iid deck
+              : [ Window.WouldFindEncounterCard iid (sourceToTarget source) matcher
+                | isJust (encounterDeckToDigThrough deck)
+                ]
+          )
+          (Window.SearchedDeck iid deck)
       Looking -> wouldDo msg (Window.WouldLookAtDeck iid deck) (Window.LookedAtDeck iid deck)
-      Revealing -> do
-        batchId <- getRandom
-        push $ DoBatch batchId msg
+      {- Revealing raises no window of its own, but revealing from the encounter
+      deck to find a card is the same dig as searching it. -}
+      Revealing ->
+        wouldOnly
+          msg
+          [ Window.WouldFindEncounterCard iid (sourceToTarget source) matcher
+          | isJust (encounterDeckToDigThrough deck)
+          ]
     pure a
   DoBatch _ (Search (MkSearch _ iid _ (toScenarioHandleDeck -> Just (deck, _)) _ _ foundStrategy _ _)) -> do
     let isDrawing = isSearchDraw foundStrategy
@@ -1104,7 +1190,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
 
       when (searchType == Searching) $ do
         pushBatch batchId
-          $ CheckWindows [Window.Window #when (Window.AmongSearchedCards batchId iid) (Just batchId)]
+          $ CheckWindows [Window.Window #when (Window.AmongSearchedCards batchId iid) (Just batchId) Nothing]
 
       pushBatch batchId $ ResolveSearch (toTarget a)
       pushBatch batchId $ EndSearch iid source t cardSources
@@ -1151,6 +1237,14 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
                   let windows' = [mkWhen Window.NonFast, mkWhen (Window.DuringTurn iid)]
                   playableCards <- concatForM (mapToList targetCards) $ \(_, cards) ->
                     filterM (getIsPlayable who source (UnpaidCost NoAction) windows') cards
+                  -- playCardPayingCostMessages, not a bare PayCardCost: the bare message
+                  -- opens no PlayCard window, so "when/after you play a card" reactions
+                  -- never see this play (#5998). Built out here because the choice body
+                  -- below only assembles messages.
+                  playMsgs <-
+                    Map.fromList
+                      <$> for playableCards \card ->
+                        (toCardId card,) <$> playCardPayingCostMessages iid card windows'
                   chooseNM iid n do
                     for_ (mapToList targetCards) \(zone, cards) -> do
                       for_ cards \card -> do
@@ -1161,7 +1255,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
                               chooseOne
                                 iid
                                 [ Label "$label.addToHandSimple" [addFoundToHand]
-                                , Label "$label.playCard" [addFoundToHand, PayCardCost iid card windows']
+                                , Label "$label.playCard"
+                                    $ addFoundToHand
+                                    : findWithDefault [] (toCardId card) playMsgs
                                 ]
                             else push addFoundToHand
             DrawOrCommitFound who n -> do
@@ -1228,12 +1324,11 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
               playableCards <- for (mapToList targetCards) $ \(zone, cards) -> do
                 cards' <- filterM (getIsPlayable who source (UnpaidCost NoAction) windows') cards
                 pure (zone, cards')
-              let
-                choices =
-                  [ targetLabel (toCardId card) [PayCardCost iid card windows']
-                  | (_, cards) <- playableCards
-                  , card <- cards
-                  ]
+              -- playCardPayingCostMessages, not a bare PayCardCost: the bare message opens
+              -- no PlayCard window, so "when/after you play a card" reactions never see
+              -- this play (#5998)
+              choices <- for [card | (_, cards) <- playableCards, card <- cards] \card ->
+                targetLabel (toCardId card) <$> playCardPayingCostMessages iid card windows'
               chooseN iid n $ if null choices then [Label "$label.noCardsFound" []] else choices
             PlayFoundNoCost who n -> do
               let windows' = [mkWhen Window.NonFast, mkWhen (Window.DuringTurn iid)]
@@ -1357,8 +1452,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
               remaining
       ShuffleBackIn -> do
         when (foundKey cardSource /= Zone.FromDeck) (error "Expects a deck: Investigator<ShuffleBackIn>")
-        for_ scenarioSearch \MkSearch {searchType} ->
-          pushWhen (searchType == Searching) $ ShuffleDeck deck
+        push $ ShuffleDeck deck
       PutBack -> pure () -- Nothing moves while searching
       DoNothing -> pure () -- Nothing moves while searching
       RemoveRestFromGame -> do
@@ -1489,10 +1583,20 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
             encounterDeck <- withDeckM (shuffle . (card :)) scenarioEncounterDeck
             pure $ a & encounterDeckL .~ encounterDeck
       _ -> pure a
-  DiscardUntilFirst iid source Deck.EncounterDeck matcher -> do
-    push $ DiscardUntilFirst iid source (Deck.EncounterDeckByKey RegularEncounterDeck) matcher
-    pure a
-  DiscardUntilFirst iid source (Deck.EncounterDeckByKey RegularEncounterDeck) matcher -> do
+  {- "Discard from the encounter deck to find a card" is the same digging as a
+  search, so it raises 'WouldFindEncounterCard' in a batch of its own and an
+  ability worded "instead" can cancel it. The deck alias is resolved here rather
+  than re-pushed, or the re-push would frame a second batch. -}
+  DiscardUntilFirst iid source deck matcher
+    | Just deck' <- encounterDeckToDigThrough deck -> do
+        (batchId, wouldWindowMsgs) <-
+          wouldWindows (Window.WouldFindEncounterCard iid (sourceToTarget source) matcher)
+        push
+          $ Would batchId
+          $ wouldWindowMsgs
+          <> [DoBatch batchId $ DiscardUntilFirst iid source deck' matcher]
+        pure a
+  DoBatch _ (DiscardUntilFirst iid source (Deck.EncounterDeckByKey RegularEncounterDeck) matcher) -> do
     (discards, remainingDeck) <- breakM (`extendedCardMatch` matcher) (unDeck scenarioEncounterDeck)
     let len = length discards + if null remainingDeck then 0 else 1
     push $ DiscardTopOfEncounterDeckWithDiscardedCards iid len source Nothing []
@@ -1500,7 +1604,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       [] -> push (RequestedEncounterCard source (Just iid) Nothing)
       x : _ -> push (RequestedEncounterCard source (Just iid) (Just x))
     pure a
-  DiscardUntilFirst iid source (Deck.EncounterDeckByKey k) matcher -> do
+  DoBatch _ (DiscardUntilFirst iid source (Deck.EncounterDeckByKey k) matcher) -> do
     (discards, remainingDeck) <-
       breakM (`extendedCardMatch` matcher) (unDeck $ a ^. encounterDeckLensFromKey k)
     case remainingDeck of
@@ -1512,8 +1616,16 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
         pure $ a & encounterDecksL . at k . non (Deck [], []) .~ (Deck encounterDeck, mempty)
       (x : xs) -> do
         push $ RequestedEncounterCard source (Just iid) (Just x)
-        -- pure $ a & encounterDeckL .~ Deck xs & discardL %~ (reverse discards <>)
-        pure $ a & encounterDecksL . at k . non (Deck [], []) %~ (\(_, zs) -> (Deck xs, x : zs))
+        {- The cards turned over before the match are *discarded*, not removed from the
+        game; only the regular-deck branch had a message doing that on its behalf. The
+        match itself is discarded last, and leaves the discard again under `CreateEnemy`
+        once whatever asked for it puts it into play. -}
+        pure
+          $ a
+          & encounterDecksL
+          . at k
+          . non (Deck [], [])
+          %~ (\(_, zs) -> (Deck xs, x : reverse discards <> zs))
   DiscardUntilN n iid source target Deck.EncounterDeck matcher -> do
     push $ DiscardUntilN n iid source target (Deck.EncounterDeckByKey RegularEncounterDeck) matcher
     pure a
@@ -1546,15 +1658,22 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
   FoundAndDrewEncounterCard iid cardSource card -> do
     let
       cardId = toCardId card
+      withoutCard = filter ((/= cardId) . toCardId)
       discard = case cardSource of
-        FromDiscard -> filter ((/= cardId) . toCardId) scenarioDiscard
+        FromDiscard -> withoutCard scenarioDiscard
         _ -> scenarioDiscard
       encounterDeck = case cardSource of
-        FromEncounterDeck ->
-          filter ((/= cardId) . toCardId) (unDeck scenarioEncounterDeck)
+        FromEncounterDeck -> withoutCard (unDeck scenarioEncounterDeck)
         _ -> unDeck scenarioEncounterDeck
       encounterDecksF = case cardSource of
-        FromEncounterDeck -> encounterDecksL . each . _1 %~ withDeck (filter ((/= cardId) . toCardId))
+        FromEncounterDeck -> encounterDecksL . each . _1 %~ withDeck withoutCard
+        {- A keyed deck (the spectral deck in /The Wages of Sin/) is the deck
+        the card actually came out of, so it is the one that loses it and, just
+        below, the one that gets shuffled. Both used to fall on the regular
+        deck, which left the drawn card sitting in the keyed deck -- now plain
+        to see, since the search shows that deck in full. -}
+        FromKeyedEncounterDeck key ->
+          deckLens (specificEncounterDeckHandler key) %~ withDeck withoutCard
         _ -> id
       signifier = case cardSource of
         FromEncounterDeck -> Just Deck.EncounterDeck
@@ -1562,7 +1681,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
         FromDiscard -> Just Deck.EncounterDiscard
         _ -> Nothing
     shuffled <- shuffleM encounterDeck
-    push $ InvestigatorDrewEncounterCardFrom iid card signifier
+    pushAll
+      $ [ShuffleDeck (Deck.EncounterDeckByKey key) | FromKeyedEncounterDeck key <- [cardSource]]
+      <> [InvestigatorDrewEncounterCardFrom iid card signifier]
     pure $ a & (encounterDeckL .~ Deck shuffled) & (discardL .~ discard) & encounterDecksF
   FoundEncounterCardFrom iid target cardSource card -> do
     let
@@ -1577,7 +1698,16 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     shuffled <- shuffleM encounterDeck
     push (FoundEncounterCard iid target card)
     pure $ a & (encounterDeckL .~ Deck shuffled) & (discardL .~ discard)
-  FindEncounterCard iid target zones matcher strategy -> do
+  {- Framed in a batch that raises 'WouldFindEncounterCard' first, so an ability
+  worded "instead" (Ages Unwound's /Just One Man/) can cancel the search and put
+  its own card in the treachery's hands. The work itself moved to the 'DoBatch'
+  case below. -}
+  FindEncounterCard iid target _ matcher _ -> do
+    (batchId, wouldWindowMsgs) <-
+      wouldWindows (Window.WouldFindEncounterCard iid target (Matcher.BasicCardMatch matcher))
+    push $ Would batchId $ wouldWindowMsgs <> [DoBatch batchId msg]
+    pure a
+  DoBatch _ (FindEncounterCard iid target zones matcher strategy) -> do
     let
       matchingDiscards =
         if Zone.FromEncounterDiscard `elem` zones
@@ -1662,9 +1792,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
         RegularEncounterDeck -> FromEncounterDeck
         other -> FromKeyedEncounterDeck other
       handler = specificEncounterDeckHandler deckKey'
+      deckCards = unDeck $ a ^. deckLens handler
       matchingDiscards = filter (`cardMatch` matcher) (a ^. discardLens handler)
-      matchingDeckCards =
-        filter (`cardMatch` matcher) (unDeck $ a ^. deckLens handler)
+      matchingDeckCards = filter (`cardMatch` matcher) deckCards
 
     let
       matches =
@@ -1680,21 +1810,37 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
              | card <- matchingDeckCards
              ]
 
+    {- The whole deck, not only what matched: looking for a card means looking
+    at every card, so the search is also how a player learns what is left to
+    come. Only the matches are offered as choices and the rest draw
+    unselectable, the same reveal 'FindEncounterCard' already does. The discard
+    stays filtered to the matches, since a discard pile is face up and showing
+    all of it would reveal nothing. -}
+    let
+      deckEntry = [(Zone.FromDeck, map EncounterCard deckCards) | notNull deckCards]
+      discardEntry =
+        [ (Zone.FromDiscard, map EncounterCard matchingDiscards)
+        | includeDiscard == IncludeDiscard
+        , notNull matchingDiscards
+        ]
+    push $ FoundCards $ Map.fromList (deckEntry <> discardEntry)
+
     if null matches
-      then chooseOne iid [Label "$label.noMatchesFound" []]
-      else do
-        let
-          deckEntry =
-            [ (Zone.FromDeck, map EncounterCard matchingDeckCards)
-            | not (null matchingDeckCards)
-            ]
-          discardEntry =
-            [ (Zone.FromDiscard, map EncounterCard matchingDiscards)
-            | includeDiscard == IncludeDiscard
-            , not (null matchingDiscards)
-            ]
-        push $ FoundCards $ Map.fromList (deckEntry <> discardEntry)
-        chooseOne iid matches
+      then
+        {- The deck was read whether or not anything matched, so it is shuffled
+        either way; the branch that draws gets its shuffle from
+        'FoundAndDrewEncounterCard'. -}
+        chooseOne
+          iid
+          [ Label
+              "$label.noMatchesFound"
+              [ ClearFound Zone.FromDeck
+              , ShuffleDeck $ case deckKey' of
+                  RegularEncounterDeck -> Deck.EncounterDeck
+                  other -> Deck.EncounterDeckByKey other
+              ]
+          ]
+      else chooseOne iid matches
     pure a
   DrawEncounterCards target n -> do
     let (cards, encounterDeck) = draw n scenarioEncounterDeck
@@ -1777,11 +1923,40 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       $ if isStandalone
         then a & standaloneCampaignLogL . recordedL %~ insertSet key
         else a
+  CrossOutRecord key -> do
+    isStandalone <- getIsStandalone
+    pure
+      $ if isStandalone
+        then
+          let wasRecorded = key `member` (a ^. standaloneCampaignLogL . recordedL)
+           in a
+                & standaloneCampaignLogL
+                . recordedL
+                %~ deleteSet key
+                & standaloneCampaignLogL
+                . crossedOutL
+                %~ (if wasRecorded then insertSet key else id)
+                & standaloneCampaignLogL
+                . recordedSetsL
+                %~ deleteMap key
+                & standaloneCampaignLogL
+                . recordedCountsL
+                %~ deleteMap key
+                & standaloneCampaignLogL
+                . orderedKeysL
+                %~ (if wasRecorded then filter (/= key) else id)
+        else a
   RecordCount key n -> do
     isStandalone <- getIsStandalone
     pure
       $ if isStandalone
         then a & standaloneCampaignLogL . recordedCountsL %~ insertMap key n
+        else a
+  ForgetRecord key -> do
+    isStandalone <- getIsStandalone
+    pure
+      $ if isStandalone
+        then a & standaloneCampaignLogL %~ forgetCampaignLogKey key
         else a
   IncrementRecordCount key n -> do
     isStandalone <- getIsStandalone
@@ -1812,6 +1987,12 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
             let set' = map (\x -> if x == v then v' else x) set
              in a & standaloneCampaignLogL . recordedSetsL %~ insertMap key set'
       else pure a
+  RemoveRecordSetEntries key recs -> do
+    isStandalone <- getIsStandalone
+    pure
+      $ if isStandalone
+        then a & standaloneCampaignLogL . recordedSetsL %~ adjustMap (filter (`notElem` recs)) key
+        else a
   ShuffleDeck (Deck.ScenarioDeckByKey deckKey) -> do
     deck' <- shuffleM $ fromMaybe [] (view (decksL . at deckKey) a)
     pure $ a & decksL . at deckKey ?~ deck'
@@ -1821,7 +2002,9 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       $ map
         (mkWhen . Window.InvestigatorWouldBeDefeated (DefeatedByOther $ LocationSource lid))
         investigatorIds
-    push $ RemovedLocation lid
+    -- pushes the deletion of the location entity behind the announcement, so
+    -- everything standing on the location gets to leave play first, #5426
+    pushAll [RemovedLocation lid, Do (RemovedLocation lid)]
     pure $ a & gridL %~ deleteInGrid lid
   RemoveEnemyLocation lid ->
     pure $ a & gridL %~ deleteInGrid lid
@@ -1847,6 +2030,20 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
   EnemiesAttack -> do
     eachInvestigator (`forInvestigator` EnemiesAttack)
     do_ EnemiesAttack
+    pure a
+  -- Enemy phase, after framework step 3.3: each relentless enemy that attacked
+  -- this phase (even if that attack was cancelled) readies and attacks the
+  -- investigator(s) it is engaged with a second time.
+  RelentlessEnemiesAttack -> do
+    attacked <- getAllHistoryField PhaseHistory HistoryEnemiesAttackedBy
+    relentless <-
+      select
+        $ Matcher.EnemyWithKeyword Keyword.Relentless
+        <> Matcher.mapOneOf Matcher.EnemyWithId attacked
+    pushAll
+      =<< concatForM relentless \eid -> do
+        exhausted <- eid <=~> Matcher.ExhaustedEnemy
+        pure $ [Ready (EnemyTarget eid) | exhausted] <> [ForTarget (EnemyTarget eid) (Do EnemiesAttack)]
     pure a
   LoadScenario opts -> do
     for_ (challengeScenarioInvestigator scenarioId) \title -> do
@@ -1897,6 +2094,20 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       checkWhen (Window.DrawingStartingHand iid)
       push $ DrawStartingHand iid
     pure a
+  SetCustomChaosBag key bag ->
+    pure $ a {scenarioCustomChaosBags = Map.insert key bag scenarioCustomChaosBags}
+  RemoveCustomChaosBag key ->
+    pure $ a {scenarioCustomChaosBags = Map.delete key scenarioCustomChaosBags}
+  ScenarioSpecific "debugTokenBag" (Object payload)
+    | Just (String key) <- KeyMap.lookup "key" payload
+    , Just choice <- KeyMap.lookup "next" payload
+    , Just bag <- Map.lookup key scenarioCustomChaosBags -> do
+        updated <- editTokenBag choice (toJSON bag)
+        pure
+          $ maybe
+            a
+            (\b -> a {scenarioCustomChaosBags = Map.insert key (toResult b) scenarioCustomChaosBags})
+            updated
   SetScenarioMeta v -> do
     pure $ a & metaL .~ v
   LoadTarotDeck -> do
@@ -1924,6 +2135,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     pure $ a & setAsideKeysL %~ insertSet k & keysL %~ deleteSet k
   PlaceKey target k | not (isTarget a target) -> do
     pure $ a & (setAsideKeysL %~ deleteSet k)
+  MoveTokens s source _ tType n | isSource a source -> liftRunMessage (RemoveTokens s ScenarioTarget tType n) a
   MoveTokens s _ target tType n | isTarget a target -> liftRunMessage (PlaceTokens s target tType n) a
   PlaceTokens _ ScenarioTarget token amount -> do
     pure $ a & tokensL %~ addTokens token amount
@@ -1996,9 +2208,11 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
       Nothing -> pure a
       Just enemy -> do
         let eattrs = toAttrs enemy
+        -- Printed, not EnemyHealth: every reader of this record (Bounty,
+        -- Ancestral Token, Autopsy Report (3), Twisting Catwalks) says
+        -- "printed health". Turn history keeps the modified value.
         printedHealth <- calculatePrinted (enemyHealth eattrs)
-        enemyHealth <- fieldWithDefault printedHealth EnemyHealth eid
-        pure $ a & defeatedEnemiesL %~ insertMap eid (DefeatedEnemyAttrs eattrs enemyHealth)
+        pure $ a & defeatedEnemiesL %~ insertMap eid (DefeatedEnemyAttrs eattrs printedHealth)
   SetAsideCards cards -> do
     for_ cards obtainCard
     do_ msg
@@ -2008,7 +2222,17 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
   SetLayout layout -> do
     pure $ a & locationLayoutL .~ layout
   ChooseLeadInvestigator -> do
-    getInvestigators >>= \case
+    -- A simultaneous "each investigator is defeated" queues one defeat per
+    -- investigator, and the first one to resolve pushes this message ahead of the
+    -- rest. Promoting a candidate who is already queued to be defeated makes the
+    -- promotion stick once the queue drains, so the resolution ends up addressing
+    -- whoever happened to be defeated last instead of the lead (#5779). Wait
+    -- behind the queued eliminations instead: by then there is nobody left and
+    -- the recorded lead stands. Should one of those defeats be prevented after
+    -- all, the deferred re-check still promotes the survivor.
+    pending <- lift getPendingEliminations
+    candidates <- filter (`notElem` pending) <$> getInvestigators
+    case candidates of
       [x] -> push $ ChoosePlayer x SetLeadInvestigator
       xs@(x : _) -> do
         questionLabel' "chooseLeadInvestigator" x
@@ -2016,6 +2240,7 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
             [ PortraitLabel iid [ChoosePlayer iid SetLeadInvestigator]
             | iid <- xs
             ]
+      [] | notNull pending -> lift $ insertAfterLastMatching [ChooseLeadInvestigator] isPendingElimination
       [] -> pure ()
     pure a
   ReportXp breakdown -> do
@@ -2073,8 +2298,28 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     pure $ a & setAsideCardsL %~ filter (/= card)
   SetDecksLayout layout -> do
     pure $ a & decksLayoutL .~ layout
-  PlaceConcealedCards _iid _cards lids -> do
+  PlaceConcealedCards iid cards lids -> do
+    {- A log block around the whole batch, so the placements read as one unit.
+
+    It has to live in game state rather than in the narrator: a batch of more
+    than one card asks for a location per card, and the narrator ref is rebuilt
+    every action. See 'Arkham.Log.Refs.placeConcealedBlockKey' for what the key
+    carries and why.
+
+    Only for more than one card -- a single placement is one line and a block
+    around it would be two rows saying the same thing. -}
+    mLogBlock <-
+      if length cards > 1
+        then do
+          token <- getRandom
+          let key = placeConcealedBlockKey iid (length cards) token
+          push $ OpenLogBlock key
+          pure (Just key)
+        else pure Nothing
     forTargets lids msg
+    -- Queued last, so it resolves behind every placement the chain queues
+    -- ahead of it, which is what makes it the end of the batch.
+    for_ mLogBlock $ push . CloseLogBlock
     pure a
   ForTargets ls (PlaceConcealedCards iid (card : cards) lids) -> do
     let
@@ -2130,3 +2375,14 @@ runScenarioAttrs msg a@ScenarioAttrs {..} = runQueueT $ case msg of
     pushEnd $ EndOfScenario mNextCampaignStep
     pure a
   _ -> pure a
+
+{- | The encounter deck a "dig through the deck until you find one" message is
+aimed at, with the plain alias resolved to the regular deck's key. 'Nothing' for
+any other deck: an investigator's own deck is not the encounter deck, so digging
+through it raises no 'WouldFindEncounterCard'.
+-}
+encounterDeckToDigThrough :: Deck.DeckSignifier -> Maybe Deck.DeckSignifier
+encounterDeckToDigThrough = \case
+  Deck.EncounterDeck -> Just $ Deck.EncounterDeckByKey RegularEncounterDeck
+  Deck.EncounterDeckByKey k -> Just $ Deck.EncounterDeckByKey k
+  _ -> Nothing

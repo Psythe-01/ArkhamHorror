@@ -8,8 +8,9 @@ ending, which is what every "win the campaign" achievement keys on.
 -}
 module Arkham.Achievements.TheScarletKeysSpec (spec) where
 
-import Arkham.Act.Cards qualified as Acts
-import Arkham.Agenda.Cards qualified as Agendas
+import Arkham.Act.CardDefs.TheScarletKeys.DealingsInTheDark qualified as Acts
+import Arkham.Act.CardDefs.TheScarletKeys.DogsOfWar qualified as Acts
+import Arkham.Agenda.CardDefs.TheScarletKeys.SanguineShadows qualified as Agendas
 import Arkham.Asset.Cards qualified as Assets
 import Arkham.Campaign.Types qualified as Campaign
 import Arkham.CampaignLogKey (toCampaignLogKey)
@@ -20,20 +21,25 @@ import Arkham.Campaigns.TheScarletKeys.Key.Id (ScarletKeyId (..))
 import Arkham.Campaigns.TheScarletKeys.Meta
 import Arkham.ChaosToken
 import Arkham.Difficulty
-import Arkham.Enemy.Cards qualified as Enemies
+import Arkham.Enemy.CardDefs.TheScarletKeys.DancingMad qualified as Enemies
+import Arkham.Enemy.CardDefs.TheScarletKeys.DogsOfWar qualified as Enemies
+import Arkham.Enemy.CardDefs.TheScarletKeys.OnThinIce qualified as Enemies
+import Arkham.Enemy.CardDefs.TheScarletKeys.ShadesOfSuffering qualified as Enemies
 import Arkham.Enemy.Types (EnemyAttrs (..))
 import Arkham.Enemy.Types qualified as Enemy
 import Arkham.Event.Cards qualified as Events
-import Arkham.Location.Cards qualified as Locations
+import Arkham.Location.CardDefs.TheScarletKeys.DancingMad qualified as Locations
+import Arkham.Location.CardDefs.TheScarletKeys.ShadesOfSuffering qualified as Locations
 import Arkham.Matcher qualified as Matcher
 import Arkham.Message.Story qualified as Story
 import Arkham.Placement
 import Arkham.Projection
 import Arkham.ScenarioLogKey (ScenarioCountKey (CiviliansSlain))
 import Arkham.Source
-import Arkham.Story.Cards qualified as Stories
+import Arkham.Story.CardDefs.TheScarletKeys.DealingsInTheDark qualified as Stories
 import Arkham.Token qualified as Token
-import Arkham.Treachery.Cards qualified as Treacheries
+import Arkham.Treachery.CardDefs.NightOfTheZealot.TheMidnightMasks qualified as Treacheries
+import Arkham.Treachery.CardDefs.TheScarletKeys.StrangeHappenings qualified as Treacheries
 import Helpers.Achievements
 import Helpers.UltimatumsAndBoons (Ultimatum (..), withUltimatums)
 import TestImport.New
@@ -289,6 +295,8 @@ spec = describe "The Scarlet Keys achievements" $ do
   context "Gift of Gab" $ do
     -- Interlude 37's two intel-handover branches; 2 and 4 are the hand-back.
     let taylorTalks n = run $ DoStep n $ CampaignStep (InterludeStep 37 Nothing)
+        -- The Foundation 1: "'Talk,' the woman commands."
+        theFoundation = run $ CampaignStep (InterludeStep 1 Nothing)
 
     it "is earned the third time Taylor says talk" . gameTest $ \_ -> do
       asTheScarletKeys
@@ -315,6 +323,43 @@ spec = describe "The Scarlet Keys achievements" $ do
       taylorTalks 2
       taylorTalks 4
       taylorTalks 2
+      earned `refShouldBe` False
+
+    -- The Foundation 1 and Epilogue 1 are the other two times Taylor says "Talk";
+    -- both are automatic, so one Special Delivery handover is enough.
+    it "counts The Foundation 1" . gameTest $ \_ -> do
+      asTheScarletKeys
+      withVisited []
+      earned <- didEarnScarletKeys GiftOfGab
+      theFoundation
+      taylorTalks 1
+      taylorTalks 3
+      earned `refShouldBe` True
+
+    it "counts the epilogue" . gameTest $ \_ -> do
+      asTheScarletKeys
+      withVisited []
+      earned <- didEarnScarletKeys GiftOfGab
+      taylorTalks 1
+      taylorTalks 3
+      finishTheCampaign
+      earned `refShouldBe` True
+
+    it "is earned with a single handover on a won campaign" . gameTest $ \_ -> do
+      asTheScarletKeys
+      withVisited []
+      earned <- didEarnScarletKeys GiftOfGab
+      theFoundation
+      taylorTalks 3
+      finishTheCampaign
+      earned `refShouldBe` True
+
+    it "is not earned from the two automatic talks alone" . gameTest $ \_ -> do
+      asTheScarletKeys
+      withVisited []
+      earned <- didEarnScarletKeys GiftOfGab
+      theFoundation
+      finishTheCampaign
       earned `refShouldBe` False
 
   context "All Hollow" $ do

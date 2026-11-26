@@ -1,9 +1,10 @@
 <script lang="ts" setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Dropdown } from 'floating-vue'
 import { BugAntIcon } from '@heroicons/vue/20/solid'
 import { useI18n } from 'vue-i18n'
 import { handleEmbeddedI18n } from '@/arkham/i18n'
+import { CARD_FLIGHT_ATTR, useCardFlight } from '@/arkham/cardFlight'
 import { useDebug } from '@/arkham/debug'
 import { Game } from '@/arkham/types/Game'
 import { keyToId } from '@/arkham/types/Key'
@@ -14,6 +15,9 @@ import { useGameChoices, useStickyChoicesSource, useGameChoicesTooltip } from '@
 import { useCardFlip } from '@/arkham/composables/useCardFlip'
 import { AbilityLabel, AbilityMessage, Message, MessageType } from '@/arkham/types/Message'
 import AbilitiesMenu from '@/arkham/components/AbilitiesMenu.vue'
+import MissingCardBadge from '@/arkham/components/MissingCardBadge.vue';
+import ModifierPip from '@/arkham/components/ModifierPip.vue'
+import { enemyStatReadings, presentableModifiers, toWireModifiers, wireModifierRows } from '@/arkham/modifierDisplay'
 import DebugEnemy from '@/arkham/components/debug/Enemy.vue'
 import PoolItem from '@/arkham/components/PoolItem.vue'
 import TokenPool from '@/arkham/components/TokenPool.vue'
@@ -22,7 +26,8 @@ import Treachery from '@/arkham/components/Treachery.vue'
 import Asset from '@/arkham/components/Asset.vue'
 import Event from '@/arkham/components/Event.vue'
 import Skill from '@/arkham/components/Skill.vue'
-import Token from '@/arkham/components/Token.vue'
+import SealedChaosTokens from '@/arkham/components/SealedChaosTokens.vue'
+import { enemyTarget, cardDropHandlers } from '@/arkham/debugCardDrop'
 import Story from '@/arkham/components/Story.vue'
 import ScarletKey from '@/arkham/components/ScarletKey.vue';
 import * as Arkham from '@/arkham/types/Enemy'
@@ -30,6 +35,7 @@ import { Source } from '@/arkham/types/Source'
 import { isManifestedSpiritEnemy } from '@/arkham/spiritVisuals';
 import { type Card as ArkhamCard, toCardContents } from '@/arkham/types/Card';
 import { isUnvaluedCalculation } from '@/arkham/types/Calculation'
+import { useCardStore } from '@/stores/cards'
 
 const props = withDefaults(defineProps<{
   game: Game
@@ -40,8 +46,12 @@ const props = withDefaults(defineProps<{
   sourceHighlighted?: boolean
 }>(), { atLocation: false, attached: false, sourceHighlighted: false })
 
+// Where a revealed enemy lands when the revelation overlay hands it over.
+const cardFlightStyle = useCardFlight(() => props.enemy.cardId)
+
 const emits = defineEmits<{
   choose: [value: number]
+  'abilities-hover': [value: boolean]
 }>()
 
 
@@ -58,9 +68,30 @@ const isTrueForm = computed(() => {
   return cardCode === 'cxnyarlathotep'
 })
 
-const imageId = computed(() => cardArt(props.enemy.cardCode, props.enemy.flipped ? 'b' : ''))
+/* An enemy's art is normally its card code, but a def can name a different one
+ * -- the Roman Soldier has no number in the pack, so its art is
+ * `:ages-unwound:xsoldier` after the core `xpolyp`/`xreanimated`. Read the def
+ * when the store has it; the code is the right answer for every other enemy
+ * and the right fallback before the store loads. */
+const cardStore = useCardStore()
+onMounted(() => {
+  if (!cardStore.loaded) cardStore.fetchCards()
+})
+const enemyCardDef = computed(() => cardStore.cards.find((c) => c.cardCode === props.enemy.cardCode))
+const artCode = computed(() => enemyCardDef.value?.art ?? props.enemy.cardCode)
 
-const image = computed(() => cardImage(props.enemy.cardCode, props.enemy.flipped ? 'b' : ''))
+/* A def naming art other than its own card code is giving an enemy with no
+ * printed card a face of its own, the way the core special enemies have one
+ * (`xpolyp`, `xreanimated`). That face belongs on the table, not just in the
+ * hover magnifier. A swarm card and The Myriad Gentleman's copies name no art
+ * of their own, so they are untouched by this. */
+const hasOwnArt = computed(
+  () => !!enemyCardDef.value && enemyCardDef.value.art !== props.enemy.cardCode.replace(/^c/, '')
+)
+
+const imageId = computed(() => cardArt(artCode.value, props.enemy.flipped ? 'b' : ''))
+
+const image = computed(() => cardImage(artCode.value, props.enemy.flipped ? 'b' : ''))
 
 // A story placed on an enemy is its other side (e.g. the Squamous Parasite's
 // glyph back), so turn it over on the enemy's own <img> rather than swapping
@@ -120,6 +151,22 @@ const swarmBackImage = imgsrc('backs/back_player.jpg')
 const swarmEnemyDamage = (enemy: typeof props.enemy) => (enemy.tokens[TokenType.Damage] || 0) + enemy.assignedDamage
 
 const isSwarm = computed(() => props.enemy.placement.tag === 'AsSwarm')
+/* An enemy standing on a card out of someone's deck: its entity sits on that
+ * card's id while being a different card, so game.cards answers with the deck
+ * card. A swarm card and The Myriad Gentleman's copies both work this way, and
+ * both show a player back on the table. A weakness enemy IS its player card --
+ * the codes match -- so its own art still shows. */
+const standsOnDeckCard = computed(() => {
+  const physical = props.game.cards[props.enemy.cardId]
+  if (!physical) return false
+  return physical.tag === 'PlayerCard' && toCardContents(physical).cardCode !== props.enemy.cardCode
+})
+/* `isSwarm` stands alone and is checked first, so a swarm card keeps its player
+ * back whatever its def says. A deck-card enemy yields the back only when it has
+ * no face of its own -- see `hasOwnArt`. */
+const showsPlayerBack = computed(
+  () => isSwarm.value || (standsOnDeckCard.value && !hasOwnArt.value)
+)
 
 const referenceCards = computed(() => props.enemy.referenceCards)
 const hasSpiritAura = computed(() => isManifestedSpiritEnemy(props.enemy, props.game))
@@ -202,6 +249,9 @@ const isExhausted = computed(() => props.enemy.exhausted)
 const keys = computed(() => props.enemy.keys)
 
 const debug = useDebug()
+// Debug: a chaos token dragged from the bag seals here; a token from the debug
+// token panel is placed here.
+const cardDrop = cardDropHandlers(props.game.id, () => enemyTarget(props.enemy.id))
 
 const enemyDamage = computed(() => (props.enemy.tokens[TokenType.Damage] || 0) + props.enemy.assignedDamage)
 const enemyTokens = computed(() => {
@@ -276,6 +326,28 @@ const cannotBeDamagedCardCode = computed<string | null>(() => {
 const health = computed(() => {
   return props.enemy.health?.tag == "Fixed" ? props.enemy.health.contents : null
 })
+
+/* Every modifier on this enemy that is worth showing, and the same list in the
+ * compact form the global magnifier reads off `data-modifiers`. */
+const modifierWire = computed(() =>
+  toWireModifiers(presentableModifiers(props.enemy.modifiers), props.game)
+)
+
+/* Printed vs. actual fight/health/evade, both resolved server-side. A stat the
+ * card prints as a dash or an X is not a number, and `isUnvaluedCalculation`
+ * is how the client already tells those apart. */
+const statRows = computed(() =>
+  enemyStatReadings(props.enemy, {
+    fight: isUnvaluedCalculation(props.enemy.fight),
+    health: isUnvaluedCalculation(props.enemy.health),
+    evade: isUnvaluedCalculation(props.enemy.evade),
+  })
+)
+const wireStats = computed(() => (statRows.value.length ? JSON.stringify(statRows.value) : undefined))
+const modifierDisplayRows = computed(() => wireModifierRows(modifierWire.value))
+const wireModifiers = computed(() =>
+  modifierWire.value.length ? JSON.stringify(modifierWire.value) : undefined
+)
 
 const evade = computed(() => {
   return props.enemy.evade?.tag == "Fixed" ? props.enemy.evade.contents : null
@@ -360,16 +432,28 @@ function onDrop(event: DragEvent) {
 </script>
 
 <template>
-  <div class="enemy--outer" :class="{showAbilities, oversized}">
+  <div class="enemy--outer" :class="{showAbilities, oversized}" v-bind="cardDrop">
     <div class="enemy">
       <Story v-if="enemyStory && !flipping" :story="enemyStory" :game="game" :playerId="playerId" @choose="choose"/>
       <template v-else>
-        <div class="card-frame" ref="frame">
+        <!-- The flight lands on the card frame, not the root: Location.vue and
+             Player.vue already put `enemy-<id>` on the root for board movement,
+             and one element can only carry one view-transition-name. -->
+        <div
+          class="card-frame"
+          ref="frame"
+          :[CARD_FLIGHT_ATTR]="enemy.cardId"
+          :style="cardFlightStyle"
+          @drop="onDrop"
+          @dragover.prevent="dragover"
+          @dragenter.prevent
+        >
           <div
             class="card-wrapper"
             :class="{ exhausted: isExhausted, 'enemy--objective': hasObjective, 'objective-ring': hasObjective }"
             :style="{ '--ui-rotation': `${uiRotation}deg` }"
           >
+            <MissingCardBadge :card-code="enemy.cardCode" />
             <font-awesome-icon v-if="hasSpiritAura" :icon="['fas', 'ghost']" class="spirit-icon" />
             <span class="important" v-if="important">
               <font-awesome-icon :icon="['fa', 'circle-exclamation']" />
@@ -377,6 +461,8 @@ function onDrop(event: DragEvent) {
             <span v-if="isCannotBeDamaged" class="cannot-be-damaged-badge" :data-image-id="cannotBeDamagedCardCode">
               <font-awesome-icon icon="shield-heart" />
             </span>
+            <ModifierPip :rows="modifierDisplayRows" :stats="statRows" />
+
             <img v-if="isTrueForm" :src="displayedImage"
               class="card enemy"
               v-tooltip="sourceTooltip"
@@ -394,12 +480,14 @@ function onDrop(event: DragEvent) {
               :data-victory="gainedVictory"
               :data-keywords="addedKeywords"
               :data-swarm="isSwarm"
+              :data-modifiers="wireModifiers"
+              :data-stats="wireStats"
               @click="clicked"
             />
             <img v-else
               :draggable="debug.active"
               @dragstart="startDrag($event, enemy)"
-              :src="isSwarm ? imgsrc('backs/back_player.jpg') : displayedImage"
+              :src="showsPlayerBack ? imgsrc('backs/back_player.jpg') : displayedImage"
               class="card enemy"
               v-tooltip="sourceTooltip"
               :class="{ 'enemy--can-interact': canInteract && !hasObjective, 'enemy--can-interact-cursor': canInteract, attached, 'source-highlight': isHighlighted || isAttacking, 'card--flipping': flipping }"
@@ -410,10 +498,9 @@ function onDrop(event: DragEvent) {
               :data-is-spirit="hasSpiritAura || undefined"
               :data-image-id="imageId"
               :data-swarm="isSwarm || undefined"
+              :data-modifiers="wireModifiers"
+              :data-stats="wireStats"
               @click="clicked"
-              @drop="onDrop"
-              @dragover.prevent="dragover"
-              @dragenter.prevent
             />
           </div>
 
@@ -422,16 +509,13 @@ function onDrop(event: DragEvent) {
               <KeyToken v-for="k in keys" :key="keyToId(k)" :keyToken="k" :game="game" :playerId="playerId" @choose="choose" />
             </div>
             <PoolItem v-if="!omnipotent && !attached && showDamage" type="health" :amount="enemyDamage" />
-            <TokenPool :tokens="enemyTokens" />
+            <TokenPool :tokens="enemyTokens" :target="enemyTarget(enemy.id)" />
             <PoolItem v-if="enemy.cardsUnderneath.length > 0" type="card" :amount="enemy.cardsUnderneath.length" />
-            <Token
-              v-for="(sealedToken, index) in enemy.sealedChaosTokens"
-              :key="index"
-              :token="sealedToken"
-              :playerId="playerId"
+            <SealedChaosTokens
+              :tokens="enemy.sealedChaosTokens"
               :game="game"
+              :playerId="playerId"
               @choose="choose"
-              class="sealed"
             />
           </div>
 
@@ -443,6 +527,7 @@ function onDrop(event: DragEvent) {
             :game="game"
             :host-has-swarm="swarmEnemies.length > 0"
             @choose="chooseAbility"
+            @hover="(value) => emits('abilities-hover', value)"
             />
         </div>
 
@@ -509,7 +594,7 @@ function onDrop(event: DragEvent) {
       />
 
       <template v-if="debug.active">
-        <button @click="debugging = true">{{ $t('enemy.debug') }}</button>
+        <button class="debug-open" @click="debugging = true">{{ $t('enemy.debug') }}</button>
       </template>
     </div>
 
@@ -553,7 +638,7 @@ function onDrop(event: DragEvent) {
 
         <template #popper>
         <div class="swarm-popover">
-          <div class="swarm-popover__header">Swarm Cards ({{ swarmCards.length }})</div>
+          <div class="swarm-popover__header">{{ $t('gameUi.swarmCards', { count: swarmCards.length }) }}</div>
           <div class="swarm-popover__cards">
             <Enemy
               v-for="swarmEnemy in swarmEnemies"
@@ -641,6 +726,14 @@ img.card.source-highlight {
   }
 }
 
+/* A fanned-open sealed-token group reaches well past the card, so lift the
+   enemy above its neighbours while it is expanded. */
+.enemy--outer:has(.sealed-chaos-tokens--expanded),
+.enemy--outer:has(.sealed-chaos-tokens--expanded) > .enemy,
+.card-frame:has(.sealed-chaos-tokens--expanded) {
+  z-index: var(--z-index-30000);
+}
+
 .card-wrapper {
   --ui-rotation: 0deg;
   --exhaust-rotation: 0deg;
@@ -681,6 +774,8 @@ img.card.source-highlight {
   isolation: isolate;
   position: relative;
   display: flex;
+  /* Attachment debug controls can widen the stack beyond the card art. */
+  align-self: flex-start;
   align-items: center;
   justify-content: center;
 }

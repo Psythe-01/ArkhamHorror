@@ -30,7 +30,7 @@ import Arkham.Target as X
 import Arkham.Action qualified as Action
 import Arkham.Capability
 import Arkham.Card
-import Arkham.ChaosToken.Types (ChaosToken (..))
+import Arkham.ChaosToken.Types (ChaosToken (..), addSealedChaosToken)
 import Arkham.Classes.HasGame
 import Arkham.Constants
 import Arkham.Direction
@@ -58,7 +58,6 @@ import Arkham.Matcher (
   EnemyMatcher (..),
   InvestigatorMatcher (..),
   LocationMatcher (..),
-  accessibleTo,
   be,
   enemyAt,
   investigatorAt,
@@ -67,7 +66,6 @@ import Arkham.Matcher (
  )
 import Arkham.Message (Message (MoveAction, RevealLocation))
 import Arkham.Message qualified as Msg
-import Arkham.Name (display, toName)
 import Arkham.Placement
 import Arkham.Prelude
 import Arkham.Projection
@@ -133,9 +131,10 @@ instance RunMessage LocationAttrs where
     InSearch msg'@(UseAbility _ ab _) | isSource a ab.source || isProxySource a ab.source -> do
       push $ Do msg'
       pure a
-    InDiscard iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
-      push $ Do msg'
-      pure a
+    -- NOTE: No InDiscard UseAbility handler here. In-discard entities also receive the raw
+    -- message (see RunMessage Game in Game/Runner.hs), so the bare handler above already
+    -- fires for them; a second one pushes `Do (UseAbility)` twice and resolves the ability
+    -- (and pays its cost) twice -- see #4764 and Monastic Training's doubled reaction.
     InHand iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
       push $ Do msg'
       pure a
@@ -144,14 +143,18 @@ instance RunMessage LocationAttrs where
       -- TODO: we may want life cycles around this, generally this might just be a bad idea
       pure $ updateLocation [upd] a
     SealedChaosToken token _ (isTarget a -> True) -> do
-      pure $ a & sealedChaosTokensL %~ (token :)
+      pure $ a & sealedChaosTokensL %~ addSealedChaosToken token
     SealedChaosToken token _ _ -> do
       pure $ a & sealedChaosTokensL %~ filter (/= token)
     PlacedChaosToken token lid | lid == locationId -> do
       pure $ a & placedChaosTokensL %~ (token {chaosTokenSealed = False} :)
     PlacedChaosToken token _ -> do
       pure $ a & placedChaosTokensL %~ filter (/= token)
-    UnsealChaosToken token -> pure $ a & sealedChaosTokensL %~ filter (/= token)
+    UnsealChaosToken token -> do
+      when (token `elem` locationSealedChaosTokens) do
+        pushM $ checkWhen $ Window.ChaosTokenReleased (toTarget a) token
+        pushM $ checkAfter $ Window.ChaosTokenReleased (toTarget a) token
+      pure $ a & sealedChaosTokensL %~ filter (/= token)
     RemovePlacedChaosToken token -> pure $ a & placedChaosTokensL %~ filter (/= token)
     RemoveAllChaosTokens face -> pure $ a & sealedChaosTokensL %~ filter ((/= face) . (.face))
     RemoveAllPlacedChaosTokens face -> pure $ a & placedChaosTokensL %~ filter ((/= face) . (.face))
@@ -170,16 +173,19 @@ instance RunMessage LocationAttrs where
       option <-
         withExposeInsteadOfInvestigating
           iid
+          source
           locationId
           [ UpdateHistory iid (HistoryItem HistorySuccessfulInvestigations 1)
           , Successful (Action.Investigate, toTarget a) iid source (toTarget a) n
           ]
+      lbl <- getInvestigateResultLabel source a
       push
         $ SkillTestResultOption
           ( SkillTestOption
-              { option = Label ("Discover Clue at " <> display (toName a)) option
+              { option = Label lbl option
               , kind = OriginalOptionKind
               , criteria = Nothing
+              , whenUnmet = Nothing
               }
           )
       pure a
@@ -187,14 +193,17 @@ instance RunMessage LocationAttrs where
       option <-
         withExposeInsteadOfInvestigating
           iid
+          source
           locationId
           [Successful (Action.Investigate, toTarget a) iid source actual n]
+      lbl <- getInvestigateResultLabel source a
       push
         $ SkillTestResultOption
           ( SkillTestOption
-              { option = Label ("Discover Clue at " <> display (toName a)) option
+              { option = Label lbl option
               , kind = OriginalOptionKind
               , criteria = Nothing
+              , whenUnmet = Nothing
               }
           )
       pure a
@@ -212,8 +221,13 @@ instance RunMessage LocationAttrs where
       pure a
     PlaceUnderneath (isTarget a -> True) cards -> do
       pure $ a & cardsUnderneathL %~ (nubBy ((==) `on` toCardId) . (<> cards))
+    RemoveFromUnderneath (isTarget a -> True) cards -> do
+      let removedIds = map toCardId cards
+      pure $ a & cardsUnderneathL %~ filter ((`notElem` removedIds) . toCardId)
     SetLocationLabel lid label' | lid == locationId -> do
       pure $ a & labelL .~ label'
+    SetLocationGroup lid membership | lid == locationId -> do
+      pure $ a & groupL ?~ membership
     PlacedLocationDirection lid direction lid2 | lid2 == locationId -> do
       pure $ a & (directionsL %~ Map.insertWith (<>) direction [lid])
     PlacedLocationDirection lid direction lid2 | lid == locationId -> do
@@ -264,7 +278,7 @@ instance RunMessage LocationAttrs where
         $ a
         & (revealedConnectedMatchersL <>~ [LocationWithId toLid])
         & (connectedMatchersL <>~ [LocationWithId toLid])
-    EnterLocation iid lid | lid == locationId -> do
+    EnterLocation iid lid _ | lid == locationId -> do
       unless locationRevealed $ push (RevealLocation (Just iid) lid)
       pure a
     PlaceAsset aid (AtLocation lid) | lid == locationId -> do
@@ -282,7 +296,7 @@ instance RunMessage LocationAttrs where
           Helpers.checkWindows [Window.mkAfter (Window.VehicleEnters aid lid)]
         pushAll
           $ [ WhenWillEnterLocation iid lid
-            , EnterLocation iid lid
+            , EnterLocation iid lid Nothing
             , afterMoveButBeforeEnemyEngagement
             ]
           <> map EnemyCheckEngagement enemies
@@ -380,15 +394,19 @@ instance RunMessage LocationAttrs where
             pushM $ checkAfter $ Window.LastClueRemovedFromLocation a.id
           pure $ a & tokensL %~ setTokens Clue clueCount & withoutCluesL .~ (clueCount == 0)
         else pure $ a & tokensL %~ subtractTokens tType n
-    PlacedLocation _ _ lid | lid == locationId -> do
+    PlacedLocation _ _ lid miid | lid == locationId -> do
       let
-        -- PlacedLocation carries no investigator: locations are put into play by
-        -- acts, agendas and other scenario cards, and the players advance those as
-        -- a group, so each investigator counts as having put it into play. Crediting
-        -- the active investigator instead fired "after you put a location into play"
-        -- for exactly one of them, and for nobody at all whenever that select came
-        -- back empty.
-        doPlace = pushM $ checkAfter $ Window.PutLocationIntoPlayByGroup lid
+        -- With no investigator behind the placement -- an act, agenda or other
+        -- scenario card, which the players advance as a group -- each investigator
+        -- counts as having put it into play (FAQ v2.5 Q&A 088), which is what the
+        -- ByGroup window means. An explore is one investigator's action, so only
+        -- that investigator put the location into play and the window names them;
+        -- otherwise Templo Mayor (175) shuffled and drew a weakness for whichever
+        -- seat its group-limited Forced ability happened to reach first (#6013).
+        doPlace =
+          pushM
+            $ checkAfter
+            $ maybe (Window.PutLocationIntoPlayByGroup lid) (`Window.PutLocationIntoPlay` lid) miid
       pushM $ checkAfter $ Window.LocationEntersPlay lid
       if locationRevealed
         then do
@@ -402,10 +420,13 @@ instance RunMessage LocationAttrs where
                   then locationClueCount' `div` 2
                   else locationClueCount'
           let currentClues = countTokens Clue locationTokens
+          -- A location re-entering play keeps the clues already on it and is topped up
+          -- to its clue value, not stocked afresh (FAQ 1.39), #5560
+          let cluesToPlace = max 0 (locationClueCount - currentClues)
 
           pushAll
-            $ [ PlaceClues (toSource a) (toTarget a) locationClueCount
-              | locationClueCount > 0
+            $ [ PlaceClues (toSource a) (toTarget a) cluesToPlace
+              | cluesToPlace > 0
               ]
           doPlace
           pure $ a & withoutCluesL .~ (locationClueCount + currentClues == 0)
@@ -476,18 +497,29 @@ instance RunMessage LocationAttrs where
       pure $ a & sealsL %~ insertSet k
     PlaceSeal (isTarget a -> False) k -> do
       pure $ a & sealsL %~ deleteSet k
+    {- Every change to a flood level goes through 'SetFloodLevel', in three phases:
+    the request raises the windows, @Do@ clamps and announces the change, and
+    'ApplyFloodLevel' writes it.
+
+    'IncreaseFloodLevel' and 'DecreaseFloodLevel' only work out the level being asked
+    for and hand off, so there is one place that raises "would be increased" and one
+    message for an ability to cancel. The level handed over is deliberately /not/
+    clamped: the window has to fire for a location that cannot actually rise (an
+    Underground River already at its cap), and clamping first would hide that. -}
     IncreaseFloodLevel lid | lid == locationId -> do
-      mods <- getModifiers a
-      let
-        newFloodLevel =
-          if
-            | CannotBeFlooded `elem` mods -> Unflooded
-            | CannotBeFullyFlooded `elem` mods -> PartiallyFlooded
-            | otherwise -> maybe PartiallyFlooded increaseFloodLevel locationFloodLevel
-      liftRunMessage (SetFloodLevel lid newFloodLevel) a
+      let currentFloodLevel = fromMaybe Unflooded locationFloodLevel
+      liftRunMessage (SetFloodLevel lid $ increaseFloodLevel currentFloodLevel) a
     DecreaseFloodLevel lid | lid == locationId -> do
       liftRunMessage (SetFloodLevel lid $ maybe Unflooded decreaseFloodLevel locationFloodLevel) a
     SetFloodLevel lid level | lid == locationId -> do
+      let currentFloodLevel = fromMaybe Unflooded locationFloodLevel
+      before <-
+        if level > currentFloodLevel
+          then pure <$> checkWhen (Window.WouldIncreaseFloodLevel lid currentFloodLevel level)
+          else pure []
+      pushAll $ before <> [Do (SetFloodLevel lid level)]
+      pure a
+    Do (SetFloodLevel lid level) | lid == locationId -> do
       mods <- getModifiers a
       let
         maxFloodLevel =
@@ -498,14 +530,12 @@ instance RunMessage LocationAttrs where
         newFloodLevel = min maxFloodLevel level
         currentFloodLevel = fromMaybe Unflooded locationFloodLevel
       when (currentFloodLevel /= newFloodLevel) do
-        before <-
-          checkWhen (Window.FloodLevelChanged lid (fromMaybe Unflooded locationFloodLevel) newFloodLevel)
-        -- Must defer the *clamped* level: `Do msg` would carry the original level
-        -- and write it unclamped, letting effects like The Water Rises fully flood
-        -- a location that cannot be fully flooded (e.g. Underground River).
-        pushAll [before, Do (SetFloodLevel lid newFloodLevel)]
+        before <- checkWhen (Window.FloodLevelChanged lid currentFloodLevel newFloodLevel)
+        -- The *clamped* level is what gets written: carrying the original would let
+        -- effects like The Water Rises fully flood a location that cannot be.
+        pushAll [before, ApplyFloodLevel lid newFloodLevel]
       pure a
-    Do (SetFloodLevel lid level) | lid == locationId -> do
+    ApplyFloodLevel lid level | lid == locationId -> do
       after <- checkAfter (Window.FloodLevelChanged lid (fromMaybe Unflooded locationFloodLevel) level)
       push after
       pure $ a & floodLevelL ?~ level
@@ -551,7 +581,7 @@ instance RunMessage LocationAttrs where
       pure $ a & cardsUnderneathL %~ filter ((/= ec.id) . (.id))
     InvestigatorDrewEncounterCardFrom _iid ec _ -> do
       pure $ a & cardsUnderneathL %~ filter ((/= ec.id) . (.id))
-    InvestigatorDrewPlayerCardFrom _iid pc _ -> do
+    InvestigatorDrewPlayerCardFrom _iid pc _ _ -> do
       pure $ a & cardsUnderneathL %~ filter ((/= pc.id) . (.id))
     UseDrawCardUnderneath iid source | isSource a source ->
       case locationCardsUnderneath of
@@ -610,17 +640,38 @@ locationInvestigatorsWithClues :: HasGame m => LocationAttrs -> m [InvestigatorI
 locationInvestigatorsWithClues attrs =
   filterM (fieldMap InvestigatorClues (> 0)) =<< select (investigatorAt $ toId attrs)
 
+applyBaseShroud :: ModifierType -> Int -> Int
+applyBaseShroud (BaseShroud m) _ = m
+applyBaseShroud _ n = n
+
+-- | The printed shroud, which for an "X" shroud location is whatever X works out to.
+getPrintedShroudValueFor :: (HasCallStack, HasGame m) => LocationAttrs -> m Int
+getPrintedShroudValueFor attrs = do
+  modifiers' <- getModifiers (toTarget attrs)
+  base <- getGameValue (fromJustNote "Missing shroud" $ locationShroud attrs)
+  pure $ max 0 $ foldr applyBaseShroud base modifiers'
+
 getModifiedShroudValueFor :: (HasCallStack, HasGame m) => LocationAttrs -> m Int
 getModifiedShroudValueFor attrs = do
   modifiers' <- getModifiers (toTarget attrs)
   base <- getGameValue (fromJustNote "Missing shroud" $ locationShroud attrs)
-  let modifiedBase = foldr applyBaseModifier base modifiers'
-  pure $ max 0 $ foldr applyModifier modifiedBase modifiers'
+  let modifiedBase = foldr applyBaseShroud base modifiers'
+  -- SetShroud is the "set the shroud value to X" effect, which overrides every
+  -- other modifier, so it has to be applied last. BaseShroud only replaces the
+  -- printed value and can still be modified afterwards.
+  -- Prevent each reduction rather than flooring the net result: a Flashlight
+  -- must not cancel a positive shroud modifier on Side Building.
+  let allowedModifiers =
+        if ShroudCannotBeReduced `elem` modifiers'
+          then filter (\case ShroudModifier n -> n >= 0; _ -> True) modifiers'
+          else modifiers'
+      shroudAfterModifiers = foldr applyModifier modifiedBase allowedModifiers
+  pure $ max 0 $ foldr applySetModifier shroudAfterModifiers modifiers'
  where
-  applyBaseModifier (SetShroud m) _ = m
-  applyBaseModifier _ n = n
   applyModifier (ShroudModifier m) n = n + m
   applyModifier _ n = n
+  applySetModifier (SetShroud m) _ = m
+  applySetModifier _ n = n
 
 getInvestigateAllowed :: HasGame m => InvestigatorId -> LocationAttrs -> m Bool
 getInvestigateAllowed iid attrs = do
@@ -653,13 +704,20 @@ withDrawCardUnderneathAction x =
 
 instance HasAbilities LocationAttrs where
   getAbilities l =
-    [ basicAbility $ investigateAbilityAt l (LocationWithId l.id) AbilityInvestigate mempty (onLocation l)
+    [ basicAbility
+        $ investigateAbilityAtWith
+          l
+          (LocationWithId l.id)
+          (locationInvestigateSkill l)
+          AbilityInvestigate
+          mempty
+          (onLocation l)
     , basicAbility
         $ restricted
           l
           AbilityMove
           ( CanMoveTo (LocationWithId l.id)
-              <> OnLocation (IncludeEmptySpace $ accessibleTo ForMovement l)
+              <> AccessibleToYou (LocationWithId l.id)
               <> exists (You <> can.move <> noModifier (CannotEnter l.id))
           )
         $ ActionAbility #move Nothing moveCost

@@ -1,4 +1,12 @@
 import { cardImg, imgsrc } from '@/arkham/helpers'
+import {
+  cardArtReference,
+  customCardArt,
+  customCardDef,
+  customCardFaceKnown,
+  customCardPortrait,
+  isCustomCardCode,
+} from '@/arkham/customCards'
 import type { CardDef } from '@/arkham/types/CardDef'
 import type { Game } from '@/arkham/types/Game'
 import type { Source } from '@/arkham/types/Source'
@@ -9,6 +17,25 @@ export function cardArt(cardCode: string, suffix: string = ''): string {
 
 export function cardImage(cardCode: string, suffix: string = ''): string {
   return cardImg(cardArt(cardCode, suffix))
+}
+
+// A handful of acts and agendas end their id in a letter that disambiguates two
+// printings rather than naming a side, so the generic strip-the-side rule below
+// would resolve them onto a different card's front.
+const RESOLVED_SIDE_OVERRIDES: Record<string, string> = {
+  '03276a': '03276ab',
+  '03276b': '03276bb',
+  '03279a': '03279ab',
+  '03279b': '03279bb',
+}
+
+// The side an act or agenda was resolved on as it advanced past. Ids carry the
+// side as a trailing letter (a/c/e/g are fronts) and every printed back shares
+// the same `…b` art — including the four-sided Threads of Fate acts, where side
+// d reuses side b's image.
+export function resolvedSideArt(art: string): string {
+  const base = art.replace(/^c/, '')
+  return RESOLVED_SIDE_OVERRIDES[base] ?? `${base.replace(/[aceg]$/, '')}b`
 }
 
 export function cardHasDistinctBack(card: CardDef): boolean {
@@ -42,7 +69,33 @@ export function cardFaceImages(card: CardDef): { front: string; back: string | n
   return { front, back }
 }
 
+/* Both of these read the portrait through `customCardPortrait`, which answers
+ * from a full def when the registry holds one and from a portrait-only entry
+ * otherwise -- so a game row can draw a face without having bought the card. */
+export function customInvestigatorUsesCardPortrait(cardCode: string, suffix: string = ''): boolean {
+  if (!isCustomCardCode(cardCode)) return false
+  if (!customCardFaceKnown(cardCode)) return false
+  if (customCardPortrait(cardCode, suffix)) return false
+  /* No portrait of its own, so the row draws the card's face instead -- but
+   * only if there is a face to draw. A def that has been deleted has neither,
+   * and falls through to the placeholder the way it did when the answer to
+   * "is there a def" was simply no. */
+  return !!customCardArt(cardCode)
+}
+
 export function portraitImage(cardCode: string, suffix: string = ''): string {
+  // A custom investigator carries its own portraits; there is nothing for it
+  // under the portrait directory.
+  if (isCustomCardCode(cardCode)) {
+    const portrait = customCardPortrait(cardCode, suffix)
+    // A slot may name a printed investigator rather than carry its own image,
+    // which here means that investigator's portrait, not their card.
+    const reference = cardArtReference(portrait)
+    if (reference) return imgsrc(`portraits/${reference}.jpg`)
+    if (portrait) return portrait
+    return cardImg(cardArt(cardCode, suffix))
+  }
+
   return imgsrc(`portraits/${cardArt(cardCode, suffix)}.jpg`)
 }
 
@@ -54,7 +107,7 @@ export function investigatorPortrait(
   investigatorId: string,
   suffix: string = ''
 ): string {
-  const player = game.investigators[investigatorId]
+  const player = game.investigators?.[investigatorId]
   const code = (player?.form.tag === 'YithianForm' || player?.form.tag === 'HomunculusForm' || player?.form.tag === 'ShatteredForm')
     ? investigatorId
     : (player?.cardCode ?? investigatorId)

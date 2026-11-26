@@ -3,6 +3,7 @@
 // branch maps onto an i18n key in `label.cost.*` (see locale files); unknown tags
 // fall back to a literal "X" so a missing case never breaks the UI.
 import type { Cost } from '@/arkham/types/Cost'
+import { chaosTokenTag, type TokenFace } from '@/arkham/types/ChaosToken'
 import { handleEmbeddedI18n } from '@/arkham/i18n'
 
 type Translate = (key: string, params?: Record<string, unknown>) => string
@@ -64,6 +65,8 @@ const withMultipliedCount = (cost: Cost, multiplier: number): Cost | undefined =
 
   switch (cost.tag) {
     case 'ResourceCost':
+    case 'DreamCost':
+    case 'PlaceDreamCost':
     case 'ScenarioResourceCost':
     case 'DiscardTopOfDeckCost':
     case 'DiscardCombinedCost':
@@ -105,6 +108,7 @@ const withMultipliedCount = (cost: Cost, multiplier: number): Cost | undefined =
     case 'DiscardFromCost':
     case 'ShuffleDiscardCost':
     case 'EnemyDoomCost':
+    case 'AssetDoomCost':
     case 'SpendTokenKeyCost':
     case 'SealMultiCost':
     case 'ReleaseChaosTokensCost':
@@ -116,12 +120,47 @@ const withMultipliedCount = (cost: Cost, multiplier: number): Cost | undefined =
       parts[0] = multiply(parts[0])
       return { ...cost, contents: parts }
     }
+    case 'SourcedCost': {
+      const parts = Array.isArray(contents) ? [...contents] : []
+      const inner = withMultipliedCount(parts[1] as Cost, multiplier)
+      if (!inner) return undefined
+      parts[1] = inner
+      return { ...cost, contents: parts }
+    }
     case 'ClueCost':
     case 'PlaceClueOnLocationCost': {
       if (!contents || typeof contents !== 'object') return undefined
       const gameValue = contents as { tag?: string; contents?: unknown }
       if (gameValue.tag !== 'Fixed' && gameValue.tag !== 'Static' && gameValue.tag !== 'PerPlayer') return undefined
       return { ...cost, contents: { ...gameValue, contents: multiply(gameValue.contents) } }
+    }
+    default:
+      return undefined
+  }
+}
+
+const skillName = (skillType: unknown): string | undefined => {
+  if (typeof skillType !== 'string' || !skillType.startsWith('Skill')) return undefined
+  return skillType.replace(/^Skill/, '').toLowerCase()
+}
+
+/* The skill a cost tests, when the whole cost tests exactly one.
+ *
+ * A compound cost that pairs a test with, say, an action cost still answers
+ * that skill; two different skills answer nothing, because there is no single
+ * color to paint the choice with.
+ */
+export function costSkill(cost: Cost | undefined): string | undefined {
+  if (!cost) return undefined
+
+  switch (cost.tag) {
+    case 'SkillTestCost':
+      return skillName(get<unknown[]>(cost, 'contents')?.[1])
+    case 'Costs':
+    case 'OrCost': {
+      const inner = get<Cost[]>(cost, 'contents') ?? []
+      const skills = new Set(inner.map(costSkill).filter((s): s is string => Boolean(s)))
+      return skills.size === 1 ? [...skills][0] : undefined
     }
     default:
       return undefined
@@ -143,8 +182,27 @@ export function formatCost(cost: Cost, t: Translate): string {
     case 'AdditionalActionsCost':
     case 'AdditionalActionsCostThatReducesResourceCostBy':
       return t('label.cost.additionalAction')
-    case 'ResourceCost':
-      return t('label.cost.resource', { count: num(cost, 'contents') })
+    case 'ResourceCost': {
+      const n = num(cost, 'contents')
+      if (n <= 0) return ''
+      return t('label.cost.resource', { count: n })
+    }
+    /* A plain `Int`, like `ResourceCost`: the number of dreams to place. */
+    case 'DreamCost': {
+      const n = num(cost, 'contents')
+      if (n <= 0) return ''
+      return t('label.cost.dream', { count: n })
+    }
+    /* Also a plain `Int`, but a different cost: dreams moved from the token pool
+     * onto a dreaming card that is already in the zone, rather than dreaming a
+     * new card into it. Every current use (Enchanting Fife) wraps this in a
+     * `LabeledCost`, which renders its label and discards the inner cost -- this
+     * branch is what keeps an unlabeled use from printing the bare tag name. */
+    case 'PlaceDreamCost': {
+      const n = num(cost, 'contents')
+      if (n <= 0) return ''
+      return t('label.cost.placeDream', { count: n })
+    }
     case 'ScenarioResourceCost':
       return t('label.cost.scenarioResource', { count: num(cost, 'contents') })
     case 'ClueCostX':
@@ -174,6 +232,11 @@ export function formatCost(cost: Cost, t: Translate): string {
     case 'ReturnAssetToHandCost':
     case 'ReturnMatchingAssetToHandCost':
       return t('label.cost.returnAssetToHand')
+    /* `[AssetMatcher, Int]`: the asset leaves play with that many dreams on it. */
+    case 'FlipAssetFacedownCost': {
+      const contents = get<unknown[]>(cost, 'contents') ?? []
+      return t('label.cost.flipAssetFacedown', { count: Number(contents[1] ?? 0) })
+    }
     case 'ReturnEventToHandCost':
       return t('label.cost.returnEventToHand')
     case 'ExileCost':
@@ -202,6 +265,7 @@ export function formatCost(cost: Cost, t: Translate): string {
     case 'CostWhenEnemy':
     case 'CostWhenTreachery':
     case 'CostOnlyWhen':
+    case 'SourcedCost':
     case 'AsIfAtLocationCost': {
       const contents = get<unknown[]>(cost, 'contents')
       const inner = Array.isArray(contents) ? (contents[1] as Cost | undefined) : undefined
@@ -259,9 +323,9 @@ export function formatCost(cost: Cost, t: Translate): string {
       const contents = get<unknown[]>(cost, 'contents') ?? []
       const skillType = contents[1] as string | undefined
       const gameValue = contents[2] as { tag: string; contents?: unknown } | undefined
-      const skill = skillType?.replace(/^Skill/, '').toLowerCase() ?? ''
+      const skill = skillName(skillType) ?? ''
       const count = gameValue?.tag === 'Fixed' ? Number(gameValue.contents) : 0
-      return t('label.test', { skill: `{${skill}}`, count })
+      return t('label.test', { skill, count })
     }
     case 'UnlessFastActionCost': {
       const n = num(cost, 'contents')
@@ -284,6 +348,9 @@ export function formatCost(cost: Cost, t: Translate): string {
       return t('label.cost.clue', { count: gameValueCount(contents[2]) })
     }
     case 'GroupClueCostX':
+    // The amount is a backend GameCalculation, so the client can only say that
+    // it varies.
+    case 'CalculatedGroupClueCost':
       return t('label.cost.groupClueX')
     case 'GroupClueCost':
     case 'SameLocationGroupClueCost': {
@@ -328,6 +395,15 @@ export function formatCost(cost: Cost, t: Translate): string {
           : 'label.cost.placeClueOnLocation'
       return t(key, { count })
     }
+    case 'GroupPlaceClueOnLocationCost': {
+      const contents = get<unknown[]>(cost, 'contents') ?? []
+      const gameValue = contents[0]
+      const key =
+        gameValueTag(gameValue) === 'PerPlayer'
+          ? 'label.cost.groupPlaceClueOnLocationPerPlayer'
+          : 'label.cost.groupPlaceClueOnLocation'
+      return t(key, { count: gameValueCount(gameValue) })
+    }
     case 'ShuffleTopOfScenarioDeckIntoYourDeck':
       return t('label.cost.shuffleTopOfScenarioDeck', { count: intAt(cost, 0) })
     case 'ChooseEnemyCost':
@@ -338,6 +414,11 @@ export function formatCost(cost: Cost, t: Translate): string {
     case 'ChooseExtendedCardCost':
     case 'ChosenCardCost':
       return t('label.cost.chooseCard')
+    case 'RevealChosenCardCost':
+      return t('label.cost.revealChosenCard')
+    case 'ChooseTraitOfChosenCardCost':
+    case 'ChosenTraitCost':
+      return t('label.cost.chooseTrait')
     case 'ExhaustXAssetCost':
       return t('label.cost.exhaustXAsset')
     case 'PlaceKeyCost':
@@ -364,6 +445,8 @@ export function formatCost(cost: Cost, t: Translate): string {
       return t('label.cost.shuffleDiscard', { count: intAt(cost, 0) })
     case 'EnemyDoomCost':
       return t('label.cost.enemyDoom', { count: intAt(cost, 0) })
+    case 'AssetDoomCost':
+      return t('label.cost.assetDoom', { count: intAt(cost, 0) })
     case 'EnemyAttackCost':
       return t('label.cost.enemyAttack')
     case 'RemoveEnemyDamageCost':
@@ -425,6 +508,11 @@ export function formatCost(cost: Cost, t: Translate): string {
       return t('label.cost.seal')
     case 'SealMultiCost':
       return t('label.cost.sealMulti', { count: intAt(cost, 0) })
+    case 'AddTokenCost':
+      return t('label.cost.addToken', {
+        count: intAt(cost, 0),
+        token: chaosTokenTag(get<unknown[]>(cost, 'contents')?.[1] as TokenFace),
+      })
     case 'AddFrostTokenCost':
       return t('label.cost.addFrostTokens', { count: num(cost, 'contents') })
     case 'AddCurseTokenCost':
@@ -455,6 +543,8 @@ export function formatCost(cost: Cost, t: Translate): string {
       return t('label.cost.shuffleAttachedIntoDeck')
     case 'DrawEncounterCardsCost':
       return t('label.cost.drawEncounterCards', { count: num(cost, 'contents') })
+    case 'DiscardEncounterUntilFirstCost':
+      return t('label.cost.discardEncounterUntilFirst')
     case 'GloriaCost':
     case 'ArchiveOfConduitsUnidentifiedCost':
       return t('label.cost.calculated')

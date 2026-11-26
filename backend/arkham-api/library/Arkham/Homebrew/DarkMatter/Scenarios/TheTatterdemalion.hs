@@ -1,6 +1,5 @@
 module Arkham.Homebrew.DarkMatter.Scenarios.TheTatterdemalion (theTatterdemalion) where
 
-import Arkham.Card (toCardDef)
 import Arkham.ChaosToken
 import Arkham.Helpers.FlavorText
 import Arkham.Homebrew.DarkMatter.CardDefs.Acts qualified as Acts
@@ -8,13 +7,18 @@ import Arkham.Homebrew.DarkMatter.CardDefs.Agendas qualified as Agendas
 import Arkham.Homebrew.DarkMatter.CardDefs.Assets qualified as Assets
 import Arkham.Homebrew.DarkMatter.CardDefs.Enemies qualified as Enemies
 import Arkham.Homebrew.DarkMatter.CardDefs.Locations qualified as Locations
-import Arkham.Homebrew.DarkMatter.CardDefs.Treacheries qualified as Treacheries
-import Arkham.Homebrew.DarkMatter.Helpers (addScanningDeck, earnXp, scenarioI18n)
+import Arkham.Homebrew.DarkMatter.Helpers (
+  addReminiscenceToken,
+  addScanningDeck,
+  earnXp,
+  scenarioI18n,
+ )
 import Arkham.Homebrew.DarkMatter.Key
 import Arkham.Homebrew.DarkMatter.Sets qualified as Set
 import Arkham.Homebrew.DarkMatter.Traits (pattern AI)
 import Arkham.Matcher
 import Arkham.Message.Lifted.Log
+import Arkham.Placement
 import Arkham.Resolution
 import Arkham.Scenario.Import.Lifted
 
@@ -45,10 +49,18 @@ location") is handled by the 'FailedSkillTest' case in 'RunMessage' below.
 instance HasChaosTokenValue TheTatterdemalion where
   getChaosTokenValue iid tokenFace (TheTatterdemalion attrs) = case tokenFace of
     Skull -> do
+      {- An [[AI]] *encounter card* is a treachery or an enemy, so both have to be
+      counted; see Electric Surge, which sums the same two queries. -}
       n <-
         if isEasyStandard attrs
-          then selectCount $ TreacheryWithTrait AI <> TreacheryInThreatAreaOf (InvestigatorWithId iid)
-          else selectCount $ TreacheryWithTrait AI <> InPlayTreachery
+          then
+            (+)
+              <$> selectCount (TreacheryWithTrait AI <> TreacheryInThreatAreaOf (InvestigatorWithId iid))
+              <*> selectCount (EnemyWithTrait AI <> EnemyWithPlacement (InThreatArea iid))
+          else
+            (+)
+              <$> selectCount (TreacheryWithTrait AI <> InPlayTreachery)
+              <*> selectCount (EnemyWithTrait AI)
       pure $ ChaosTokenValue Skull (NegativeModifier n)
     Cultist -> pure $ toChaosTokenValue attrs Cultist 2 3
     otherFace -> getChaosTokenValue iid otherFace attrs
@@ -117,20 +129,7 @@ instance RunMessage TheTatterdemalion where
             <> EnemyHiddenInHand (InvestigatorWithId iid)
         when infected $ recordForInvestigator iid HasBeenInfectedByTheCybervirus
 
-      {- "If at least 1 copy of the Reminiscence treachery is in the victory
-      display, add 1 [elder thing] token to the chaos bag for the remainder of
-      the campaign." -}
-      reminiscences <-
-        selectAny
-          $ VictoryDisplayCardMatch
-          $ basic
-          $ mapOneOf
-            (cardIs . toCardDef)
-            [ Treacheries.reminiscencePledge
-            , Treacheries.reminiscenceSecrets
-            , Treacheries.reminiscenceCovenant
-            ]
-      when reminiscences $ addChaosToken ElderThing
+      addReminiscenceToken
 
       earnXp attrs resolutionKey
       endOfScenario

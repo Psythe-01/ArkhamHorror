@@ -36,7 +36,12 @@
       "fiveOrSixNames": "If there are exactly 5 or 6 names, place 3 doom on Agenda 1a."
     },
     "pastMidnight": "Check Campaign Log. If *it is past midnight*: Each player discards 2 random cards from their starting hand.",
-    "ghoulPriest": "Check Campaign Log. If *the Ghoul Priest is still alive*: Shuffle it into the encounter deck."
+    "ghoulPriest": "Check Campaign Log. If *the Ghoul Priest is still alive*: Shuffle it into the encounter deck.",
+    "returnTo": {
+      "gatherSets": "Also gather all cards from the following encounter sets: *Return to The Devourer Below*, *Ghouls of Umôrdhoth*, and *The Devourer’s Cult*. These sets are indicated by the following icons:<section class='encounter-sets'><img src='{setImgPath}/return-to-the-devourer-below.png' /><img src='{setImgPath}/ghouls-of-umrdhoth.png' /><img src='{setImgPath}/the-devourers-cult.png' /></section>*Ghouls of Umôrdhoth* replaces *Ghouls* and *The Devourer’s Cult* replaces *Dark Cult*. Remove the replaced sets from the game.",
+      "placeLocations": "When choosing 4 Arkham Woods locations to put into play at random, include the 4 new Arkham Woods locations from this encounter set, for a total of 10 possibilities.",
+      "vaultOfEarthlyDemise": "After setting the Umôrdhoth enemy aside, attach *Vault of Earthly Demise* to it."
+    }
   },
   "resolutions": {
     "xp": {
@@ -51,7 +56,7 @@
     },
     "resolution1": {
       "title": "Resolution 1",
-      "body": "<p>_Resolution 1_: You have managed to prevent the cult from summoning its master. Although you’re unsure what would have happened had the cult succeeded, you’re relieved that—at least for the time being—Arkham is safe. You capture as many cultists as you can find, but very few townspeople believe your tale. Perhaps it was all in your head, after all. Æ Æ In your Campaign Log, record that the ritual to summon Umôrdhoth was broken.</p><ul><li>Each investigator suffers 2 mental trauma, as they never fully recover from their ordeal.</li><li>Each investigator earns experience equal to the Victory X value of each card in the victory display. Each investigator earns 5 bonus experience, as they have saved Arkham from a terrible fate.<ul><li>_Experience_: {xp}</li></ul></li><li>The investigators win!</li></ul>"
+      "body": "<p>_Resolution 1_: You have managed to prevent the cult from summoning its master. Although you’re unsure what would have happened had the cult succeeded, you’re relieved that—at least for the time being—Arkham is safe. You capture as many cultists as you can find, but very few townspeople believe your tale. Perhaps it was all in your head, after all.</p><ul><li>In your Campaign Log, record that *the ritual to summon Umôrdhoth was broken*.</li><li>Each investigator suffers 2 mental trauma, as they never fully recover from their ordeal.</li><li>Each investigator earns experience equal to the Victory X value of each card in the victory display. Each investigator earns 5 bonus experience, as they have saved Arkham from a terrible fate.<ul><li>_Experience_: {xp}</li></ul></li><li>The investigators win!</li></ul>"
     },
     "resolution2": {
       "title": "Resolution 2",

@@ -144,6 +144,50 @@ variable "app_db_pool" {
   default     = 20
 }
 
+variable "app_archive_sweep" {
+  description = <<-EOT
+    Whether the daily archive sweep runs (ARCHIVE_SWEEP), separately from
+    `ARCHIVE_BUCKET` being set: a bucket makes archiving possible, this is what
+    lets a job choose the games. One run drains the whole backlog in batches, so
+    turning this on is the decision to offload every eligible game's undo
+    history, not just the next few.
+
+    A typed variable rather than an `app_secrets` key so the switch is legible in
+    `terraform plan` -- `app_secrets` is sensitive and renders as
+    "(sensitive value)", which is the wrong thing for a flag that deletes rows.
+    Off is the kill switch, and it takes a rollout restart to apply like any
+    other env change.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "app_invite_only" {
+  description = <<-EOT
+    Closes the site to new accounts (INVITE_ONLY). `POST /api/v1/register`
+    refuses with 403, and `GET /api/v1/site-settings` tells the client so the
+    sign-up link disappears and the form says registration is closed instead of
+    failing on submit.
+
+    It also closes the door on dormant accounts: from INVITE_ONLY_DORMANT_FROM
+    onwards, a session may only begin or resume for an account seen in the last
+    INVITE_ONLY_DORMANT_AFTER_MONTHS months (6 by default; both are
+    `app_secrets` keys to change, like ARCHIVE_AFTER_MONTHS). Logging in and
+    resuming a session on a stored token both count as being seen, so an account
+    in continuous use never goes stale, and before that start date nothing is
+    refused -- it only records. A game in progress is untouched -- this is not
+    maintenance mode.
+
+    A typed variable rather than an `app_secrets` key so the switch is legible
+    in `terraform plan`; `app_secrets` is sensitive and renders as
+    "(sensitive value)". Changing it rewrites the pod template, so the apply
+    rolls the pods itself -- no separate `kubectl rollout restart`, unlike an
+    `app_secrets` change, which leaves the template untouched.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "app_memory_target_utilization" {
   description = "HPA memory target percent. Crossing this triggers scale-out."
   type        = number
@@ -171,11 +215,30 @@ variable "tls_enabled" {
 variable "http3_enabled" {
   description = "Advertise HTTP/3 (QUIC) on UDP 443 at the LB. Requires tls_enabled; the HTTPS rule on 443 stays either way, so clients that can't reach UDP 443 fall back to TCP."
   type        = bool
-  default     = true
+
+  # Off, because DO's QUIC endpoint for this LB is lossy. Measured 2026-08-23
+  # against arkhamhorror.app, same machine, back to back:
+  #
+  #   TCP  12/12 responses, 0.64-0.69s, no spread
+  #   h3   erratic 0.42-7.7s, one request with no response at all
+  #   h3 to cloudflare.com (control) 10/10 at 0.08s -- so not the local path
+  #
+  # The spread lands on ~1s/3s/7s, i.e. QUIC retransmission backoff: UDP
+  # packets are being dropped somewhere at the LB. Chrome hides this by racing
+  # h3 against TCP and abandoning h3 quickly; Firefox stays on the h3
+  # connection, so requests it cannot safely retry -- POSTs -- simply never
+  # return. That is how this surfaced: deck validation hanging in Firefox on
+  # production only.
+  #
+  # Note ma=86400 on the alt-svc header: clients that already cached it keep
+  # trying UDP 443 for up to a day after this is turned off. They fail fast to
+  # TCP once nothing is listening, but the first request after each cache entry
+  # expires may still be slow.
+  default = false
 }
 
 variable "tls_domains" {
-  description = "Domains for the LE cert. Defaults to [domain, www.<domain>] if left empty. Domains MUST be hosted on DigitalOcean DNS for LE issuance to succeed."
+  description = "Domains for the LE cert. Defaults to [domain, www.<domain>, 3ed.<domain>] if left empty. Domains MUST be hosted on DigitalOcean DNS for LE issuance to succeed."
   type        = list(string)
   default     = []
 }
@@ -184,6 +247,22 @@ variable "database_url" {
   description = "Full Postgres connection URL. Wire to your existing managed DB."
   type        = string
   sensitive   = true
+}
+
+variable "lb_sticky_sessions_ttl" {
+  description = "Seconds the LB pins a browser to one pod, via a cookie. 0 disables affinity."
+  type        = number
+
+  # Long enough to cover a page load and the lazy route chunks that follow it,
+  # short enough that affinity never shapes load: a pod the HPA has just added
+  # starts taking work within two minutes rather than only seeing new visitors.
+  #
+  # See the comment on local.sticky_annotations in ingress.tf for what this is
+  # protecting against. Residual cases -- a chunk imported after the cookie has
+  # lapsed -- are handled on the two layers below it: nginx falls back to the
+  # CDN for a bundle its pod lacks, and the client reloads once on a chunk that
+  # has gone missing entirely.
+  default = 120
 }
 
 variable "asset_host" {

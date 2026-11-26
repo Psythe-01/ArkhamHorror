@@ -5,14 +5,17 @@ module Arkham.History (module Arkham.History, module Arkham.History.Types) where
 import Arkham.Prelude
 import Arkham.Card
 import Arkham.Classes.Entity
+import Arkham.Cost (Payment (NoPayment))
 import Arkham.Enemy.Types.Attrs
 import Arkham.History.Types
 import Arkham.Id
 import Arkham.SkillTestResult
 import Arkham.SkillType
 import Arkham.Target
+import Arkham.Trait (HasTraits (..))
 import Control.Monad.Fail (fail)
 import Data.Aeson.TH
+import Data.Aeson.Types (Parser)
 import Data.Data
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -31,17 +34,54 @@ instance Entity DefeatedEnemyAttrs where
   toAttrs = defeatedEnemyAttrs
   overAttrs f a = a {defeatedEnemyAttrs = f (defeatedEnemyAttrs a)}
 
+data PlayedCard = PlayedCard
+  { playedCard :: Card
+  , playedCardLocation :: Maybe LocationId
+  , playedCardTarget :: Maybe Target
+  , playedCardPayment :: Payment
+  }
+  deriving stock (Show, Ord, Eq, Generic, Data)
+  deriving anyclass (FromJSON, ToJSON)
+
+-- | Games saved before 'PlayedCard' existed stored bare cards
+parsePlayedCard :: Value -> Parser PlayedCard
+parsePlayedCard v = parseJSON v <|> (\c -> PlayedCard c Nothing Nothing NoPayment) <$> parseJSON v
+
+instance HasCardCode PlayedCard where
+  toCardCode = toCardCode . playedCard
+
+instance HasCardDef PlayedCard where
+  toCardDef = toCardDef . playedCard
+
+instance HasTraits PlayedCard where
+  toTraits = toTraits . playedCard
+
+instance IsCard PlayedCard where
+  toCard = toCard . playedCard
+  toCardId = toCardId . playedCard
+  toCardOwner = toCardOwner . playedCard
+  toCustomizations = toCustomizations . playedCard
+  toTabooList = toTabooList . playedCard
+  toMutated = toMutated . playedCard
+
 data History = History
   { historyTreacheriesDrawn :: [CardCode]
   , historyEnemiesDrawn :: [CardCode]
   , historyDealtDamageTo :: [Target]
   , historyEnemiesDefeated :: [DefeatedEnemyAttrs]
   , historyMoved :: Int
+  , {- | Where those moves ended up. 'historyMoved' counts them; a card that
+    asks what KIND of place you went to -- "if you moved to a location with an
+    enemy this round" -- needs the locations themselves.
+    -}
+    historyMovedTo :: [LocationId]
+  , -- | Locations this investigator revealed, or put into play, this round.
+    historyLocationsRevealed :: [LocationId]
   , historyLocationsSuccessfullyInvestigated :: Set LocationId
   , historySuccessfulExplore :: Bool
   , historyActionsCompleted :: Int
   , historySkillTestsPerformed :: [([SkillType], SkillTestResult)]
-  , historyPlayedCards :: [Card]
+  , historyPlayedCards :: [PlayedCard]
   , historyCluesDiscovered :: Map LocationId Int
   , historyAttacksOfOpportunity :: Int
   , historySuccessfulAttacks :: Int
@@ -61,11 +101,13 @@ data HistoryField k where
   HistoryEnemiesDefeated :: HistoryField [DefeatedEnemyAttrs]
   HistoryEnemiesAttackedBy :: HistoryField [EnemyId]
   HistoryMoved :: HistoryField Int
+  HistoryMovedTo :: HistoryField [LocationId]
+  HistoryLocationsRevealed :: HistoryField [LocationId]
   HistoryLocationsSuccessfullyInvestigated :: HistoryField (Set LocationId)
   HistorySuccessfulExplore :: HistoryField Bool
   HistoryActionsCompleted :: HistoryField Int
   HistorySkillTestsPerformed :: HistoryField [([SkillType], SkillTestResult)]
-  HistoryPlayedCards :: HistoryField [Card]
+  HistoryPlayedCards :: HistoryField [PlayedCard]
   HistoryCluesDiscovered :: HistoryField (Map LocationId Int)
   HistoryAttacksOfOpportunity :: HistoryField Int
   HistorySuccessfulAttacks :: HistoryField Int
@@ -87,6 +129,8 @@ viewHistoryField = \case
   HistoryEnemiesDefeated -> historyEnemiesDefeated
   HistoryEnemiesAttackedBy -> historyEnemiesAttackedBy
   HistoryMoved -> historyMoved
+  HistoryMovedTo -> historyMovedTo
+  HistoryLocationsRevealed -> historyLocationsRevealed
   HistoryLocationsSuccessfullyInvestigated -> historyLocationsSuccessfullyInvestigated
   HistorySuccessfulExplore -> historySuccessfulExplore
   HistoryActionsCompleted -> historyActionsCompleted
@@ -161,9 +205,9 @@ instance FromJSON HistoryItem where
   parseJSON = withObject "HistoryItem" $ \o -> do
     sfld <- o .: "field"
     case sfld of
-      SomeHistoryField (fld :: HistoryField k) -> do
-        k <- o .: "value"
-        pure $ HistoryItem fld k
+      SomeHistoryField fld -> case fld of
+        HistoryPlayedCards -> HistoryItem fld <$> (o .: "value" >>= traverse parsePlayedCard)
+        _ -> HistoryItem fld <$> o .: "value"
 
 insertHistoryItem :: HistoryItem -> History -> History
 insertHistoryItem (HistoryItem fld k) h =
@@ -174,6 +218,8 @@ insertHistoryItem (HistoryItem fld k) h =
     HistoryEnemiesDefeated -> h {historyEnemiesDefeated = nub $ historyEnemiesDefeated h <> k}
     HistoryEnemiesAttackedBy -> h {historyEnemiesAttackedBy = nub $ historyEnemiesAttackedBy h <> k}
     HistoryMoved -> h {historyMoved = historyMoved h + k}
+    HistoryMovedTo -> h {historyMovedTo = historyMovedTo h <> k}
+    HistoryLocationsRevealed -> h {historyLocationsRevealed = historyLocationsRevealed h <> k}
     HistoryLocationsSuccessfullyInvestigated ->
       h
         { historyLocationsSuccessfullyInvestigated =
@@ -201,6 +247,8 @@ instance Semigroup History where
       , historyDealtDamageTo = historyDealtDamageTo h <> historyDealtDamageTo g
       , historyEnemiesDefeated = historyEnemiesDefeated h <> historyEnemiesDefeated g
       , historyMoved = historyMoved h + historyMoved g
+      , historyMovedTo = historyMovedTo h <> historyMovedTo g
+      , historyLocationsRevealed = historyLocationsRevealed h <> historyLocationsRevealed g
       , historyLocationsSuccessfullyInvestigated =
           historyLocationsSuccessfullyInvestigated h
             <> historyLocationsSuccessfullyInvestigated g
@@ -219,7 +267,7 @@ instance Semigroup History where
       }
 
 instance Monoid History where
-  mempty = History [] [] [] [] 0 mempty False 0 [] [] mempty 0 0 0 0 [] 0 0 0
+  mempty = History [] [] [] [] 0 [] [] mempty False 0 [] [] mempty 0 0 0 0 [] 0 0 0
 
 insertHistory
   :: InvestigatorId
@@ -239,12 +287,15 @@ instance FromJSON History where
     historyMoved <- o .: "historyMoved" <|> do
       moved <- o .: "historyMoved"
       pure $ if moved then 1 else 0
+    -- Absent from every history written before these fields existed.
+    historyMovedTo <- o .:? "historyMovedTo" .!= []
+    historyLocationsRevealed <- o .:? "historyLocationsRevealed" .!= []
     historyLocationsSuccessfullyInvestigated <- o .: "historyLocationsSuccessfullyInvestigated"
     historySuccessfulExplore <- o .: "historySuccessfulExplore"
     historyActionsCompleted <- o .: "historyActionsCompleted"
     historySkillTestsPerformed <-
       o .: "historySkillTestsPerformed" <|> (map (,Unrun) <$> o .: "historySkillTestsPerformed")
-    historyPlayedCards <- o .: "historyPlayedCards"
+    historyPlayedCards <- o .: "historyPlayedCards" >>= traverse parsePlayedCard
     historyCluesDiscovered <- o .: "historyCluesDiscovered"
     historyAttacksOfOpportunity <- o .:? "historyAttacksOfOpportunity" .!= 0
     historySuccessfulAttacks <- o .:? "historySuccessfulAttacks" .!= 0

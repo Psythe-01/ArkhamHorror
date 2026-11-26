@@ -12,6 +12,7 @@ import Arkham.Matcher.Card as X
 import Arkham.Matcher.ChaosToken as X
 import Arkham.Matcher.Counter as X
 import Arkham.Matcher.Damage as X
+import Arkham.Matcher.DreamingCard as X
 import Arkham.Matcher.Effect as X
 import Arkham.Matcher.Enemy as X
 import Arkham.Matcher.Event as X
@@ -20,6 +21,7 @@ import Arkham.Matcher.Investigator as X
 import Arkham.Matcher.Key as X
 import Arkham.Matcher.Location as X
 import Arkham.Matcher.Phase as X
+import Arkham.Matcher.Placement as X
 import Arkham.Matcher.Scenario as X
 import Arkham.Matcher.Skill as X
 import Arkham.Matcher.SkillTest as X

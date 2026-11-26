@@ -1,5 +1,7 @@
 <script lang="ts" setup>
 import { watch, ref, computed, onMounted, onUnmounted } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { localizedScenarioName } from '@/arkham/scenarioNames'
 import { useUserStore } from '@/stores/user'
 import { useRoute, useRouter } from 'vue-router'
 import * as Arkham from '@/arkham/types/Deck'
@@ -13,7 +15,7 @@ import type { GameMode, MultiplayerVariant, CampaignType } from '@/arkham/types/
 
 import { ACHIEVEMENT_CAMPAIGN_IDS } from '@/arkham/achievements'
 import officialCampaignJSON from '@/arkham/data/campaigns'
-import { homebrewCampaigns } from '@/arkham/homebrewData'
+import { homebrewCampaigns, homebrewSideStories } from '@/arkham/homebrewData'
 import scenarioJSON from '@/arkham/data/scenarios'
 import sideStoriesJSON from '@/arkham/data/side-stories'
 import { filterDisplayable, isDevBuild } from '@/arkham/displayRules'
@@ -23,6 +25,8 @@ import GameOptions from '@/arkham/components/NewCampaign/GameOptions.vue'
 
 type Step = 'ChooseMode' | 'GameOptions'
 type CampaignGroup = 'chapter1' | 'chapter2' | 'homebrew'
+
+const { t, te } = useI18n()
 
 const store = useUserStore()
 const { currentUser } = storeToRefs(store)
@@ -61,6 +65,9 @@ const returnTo = ref(false)
 // Per-seat AI configuration (dev-only, Solo games only); see GameOptions.vue.
 
 const fullCampaignOptionKey = ref<string | null>(null)
+/* The community narrative variant chosen for this game, or null for the
+ * Campaign Guide's own prose -- which is the default. */
+const narrativeKey = ref<string | null>(null)
 const recommendedOptionState = ref<Record<string, boolean>>({})
 
 // Ultimatums and Boons variant tags selected in GameOptions (e.g. "BoonOfHades").
@@ -69,6 +76,25 @@ const ultimatumsAndBoons = ref<string[]>([])
 // Achievement tracking (default on). Only honored for campaigns with an
 // achievement catalog; unsupported campaigns always send true.
 const achievementsEnabled = ref(true)
+
+/* List this game on the home page for anyone to watch. Off unless the account
+ * has said otherwise in Settings -- and it is only the starting position, so
+ * changing it here is for this game alone.
+ *
+ * `currentUser` can still be loading when this runs, so the default is applied
+ * by watch rather than read once. Only until the form is touched: after that the
+ * choice is the player's and the preference must not overwrite it. */
+const allowSpectators = ref(false)
+const allowSpectatorsTouched = ref(false)
+watch(
+  () => currentUser.value?.allowSpectatorsByDefault,
+  (preferred) => {
+    if (allowSpectatorsTouched.value) return
+    allowSpectators.value = preferred === true
+  },
+  { immediate: true },
+)
+watch(allowSpectators, () => (allowSpectatorsTouched.value = true))
 
 // "Epic Multiplayer" side-story mode state (only meaningful for epic-capable
 // side stories; see GameOptions.vue / side-stories.json).
@@ -88,8 +114,8 @@ const timeLimitMinutes = ref(180)
 const miniCampaign = ref(false)
 
 const scenarios = computed<Scenario[]>(() => gate(scenarioJSON))
-const sideStories = computed<Scenario[]>(() => gate(sideStoriesJSON))
-const campaignJSON = dev ? [...officialCampaignJSON, ...homebrewCampaigns] : officialCampaignJSON
+const sideStories = computed<Scenario[]>(() => gate([...sideStoriesJSON, ...homebrewSideStories]))
+const campaignJSON = [...officialCampaignJSON, ...homebrewCampaigns]
 const campaigns = computed<Campaign[]>(() => gate(campaignJSON))
 
 const scenario = computed(() =>
@@ -139,28 +165,22 @@ const difficulties = computed<Difficulty[]>(() => {
 
 const defaultCampaignName = computed(() => {
   if (gameMode.value === 'Campaign' && campaign.value) {
-    const prefix = returnTo.value ? 'Return to ' : ''
-    return `${prefix}${campaign.value.name}`
+    const id = returnTo.value ? campaign.value.returnTo?.id : campaign.value.id
+    const key = `campaignNames.${id}`
+    if (id && te(key)) return t(key)
+    return returnTo.value ? t('create.returnToName', { name: campaign.value.name }) : campaign.value.name
   }
 
-  if (fullCampaign.value === 'Standalone' && scenario.value) {
-    const prefix = returnTo.value ? 'Return to ' : ''
-    return `${prefix}${scenario.value.name}`
+  const selected = scenario.value
+  if (!selected) return ''
+  if (gameMode.value === 'SideStory' && selected.scenarios && sideStoryMode.value !== 'campaign') {
+    const part = selected.scenarios.find((s) => s.id === sideStoryMode.value)
+    if (part) return localizedScenarioName(part.id, part.name, t, te)
   }
-
-  if (gameMode.value === 'SideStory' && scenario.value) {
-    if (returnTo.value && scenario.value.returnToVariant) {
-      return 'The Blob That Ate Everything ELSE!'
-    }
-
-    if (scenario.value.scenarios && sideStoryMode.value !== 'campaign') {
-      const part = scenario.value.scenarios.find((s) => s.id === sideStoryMode.value)
-      if (part) return part.name
-    }
-    return `${scenario.value.name}`
-  }
-
-  return ''
+  if (returnTo.value && selected.returnToVariant) return t('create.blobElseTitle')
+  const id = returnTo.value ? (selected.returnTo ?? selected.id) : selected.id
+  const fallback = returnTo.value ? t('create.returnToName', { name: selected.name }) : selected.name
+  return localizedScenarioName(id, fallback, t, te)
 })
 
 const currentCampaignName = computed(() => {
@@ -266,19 +286,30 @@ watch(selectedCampaign, (id) => {
   selectedScenario.value = null
   returnTo.value = false
   recommendedOptionState.value = {}
+  narrativeKey.value = null
   ultimatumsAndBoons.value = []
   strictAsIfAt.value = campaignChapter(campaignJSON.find((c) => c.id === id), id) === 2
 
   if (id === '09') fullCampaign.value = 'FullCampaign'
 })
 
-watch(campaign, (c) => {
-  const recs = ((c as any)?.recommendedOptions ?? []) as Array<{ type: 'toggle'; default?: boolean; option: { tag: string } }>
+type RecommendedOption = { tag: string; contents?: string }
+type RecommendedToggle = { type: 'toggle'; default?: boolean; option: RecommendedOption }
+
+// An option carrying `contents` (a `CampaignVariant`, say) needs both halves in
+// the state key, or two variants of the same tag would share one toggle.
+const recommendedOptionKey = (o: RecommendedOption) =>
+  o.contents ? `${o.tag}:${o.contents}` : o.tag
+
+const recommendedOptions = computed(
+  () => (((campaign.value as any)?.recommendedOptions ?? []) as RecommendedToggle[])
+    .filter((r) => r.type === 'toggle' && r.option?.tag)
+)
+
+watch(recommendedOptions, (recs) => {
   const next: Record<string, boolean> = {}
 
-  for (const r of recs) {
-    if (r.type === 'toggle' && r.option?.tag) next[r.option.tag] = r.default ?? true
-  }
+  for (const r of recs) next[recommendedOptionKey(r.option)] = r.default ?? true
 
   recommendedOptionState.value = { ...next, ...recommendedOptionState.value }
 }, { immediate: true })
@@ -300,20 +331,29 @@ fetchDecks().then((result) => {
 })
 
 // The toggle is only rendered for supported campaigns; a stale "off" from a
-// supported selection must not leak into an unsupported one.
+// supported selection must not leak into an unsupported one. A standalone
+// scenario has no campaign at all, and achievements are gated on the campaign,
+// so tracking is off rather than reported as on.
 const achievementsForCreate = (campaignId: string | null) =>
-  campaignId && ACHIEVEMENT_CAMPAIGN_IDS.includes(campaignId) ? achievementsEnabled.value : true
+  campaignId
+    ? ACHIEVEMENT_CAMPAIGN_IDS.includes(campaignId) ? achievementsEnabled.value : true
+    : false
 
 async function start() {
-  const enabledRecommendedOptions = Object.entries(recommendedOptionState.value)
-    .filter(([, enabled]) => enabled)
-    .map(([tag]) => ({ tag }))
+  const enabledRecommendedOptions = recommendedOptions.value
+    .filter((r) => recommendedOptionState.value[recommendedOptionKey(r.option)] ?? true)
+    .map((r) => r.option)
 
   const variant = fullCampaignOptionKey.value ? [{ 'tag': 'CampaignVariant', 'contents': fullCampaignOptionKey.value }] : [];
+
+  const narrative = narrativeKey.value
+    ? [{ tag: 'NarrativeVariant', contents: narrativeKey.value }]
+    : []
 
   const options = [
     ...enabledRecommendedOptions,
     ...variant,
+    ...narrative,
     ...(miniCampaign.value ? [{ tag: 'PlayAsMiniCampaign' }] : []),
     ...(returnTo.value && scenario.value?.returnToVariant ? [{ tag: 'PlayWithTheBlobThatAteEverythingElse' }] : [])
   ]
@@ -372,7 +412,8 @@ async function start() {
         options,
         strictAsIfAt.value,
         ultimatumsAndBoons.value,
-        achievementsForCreate(campaignId)
+        achievementsForCreate(campaignId),
+        allowSpectators.value
       ).then((game) => router.push(`/games/${game.id}`))
     }
   } else {
@@ -392,7 +433,8 @@ async function start() {
         options,
         strictAsIfAt.value,
         ultimatumsAndBoons.value,
-        achievementsForCreate(campaignId)
+        achievementsForCreate(campaignId),
+        allowSpectators.value
       ).then((game) => router.push(`/games/${game.id}`))
     }
   }
@@ -434,8 +476,10 @@ async function start() {
           v-model:campaignName="campaignName"
           v-model:fullCampaignOptionKey="fullCampaignOptionKey"
           v-model:recommendedOptionState="recommendedOptionState"
+          v-model:narrativeKey="narrativeKey"
           v-model:ultimatumsAndBoons="ultimatumsAndBoons"
           v-model:achievementsEnabled="achievementsEnabled"
+          v-model:allowSpectators="allowSpectators"
           v-model:epicMode="epicMode"
           v-model:epicGroupCount="epicGroupCount"
           v-model:epicGroups="epicGroups"
@@ -453,6 +497,7 @@ async function start() {
           :currentCampaignName="currentCampaignName"
           :chosenCampaignId="selectedCampaign"
           :chosenSideStoryId="gameMode === 'SideStory' ? selectedScenario : null"
+          :displayRules="displayRuleOptions"
         />
 
         <div class="wizard-actions buttons">
@@ -544,6 +589,10 @@ h2 {
   font-size: 2em;
   padding: 0;
   margin: 0;
+  /* Matches the home page's title, which morphs into this one. */
+  @media (max-width: 768px) {
+    font-size: 1.5em;
+  }
 }
 
 header {
@@ -557,8 +606,12 @@ header {
   gap: 12px;
 }
 
+/* The title sizes to its text rather than stretching across the header: it
+   carries `main-header-title` across the home <-> new game view transition, and
+   a stretched box scales the home page's title up to the header's width. */
 header h2 {
-  flex: 1;
+  flex: none;
+  margin-right: auto;
 }
 
 input[type='radio'] {

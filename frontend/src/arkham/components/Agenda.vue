@@ -4,19 +4,22 @@ import { ComputedRef, computed, ref, watch } from 'vue';
 import { useCardStore } from '@/stores/cards';
 import { useDebug } from '@/arkham/debug';
 import { useI18n } from 'vue-i18n';
-import { imgsrc, groupBy } from '@/arkham/helpers';
+import { cardImg, imgsrc, groupBy } from '@/arkham/helpers';
 import { type Game } from '@/arkham/types/Game';
-import { type Card, cardImage, asCardCode } from '@/arkham/types/Card'
-import { cardImage as cardCodeImage } from '@/arkham/cardImages'
+import { type Card, cardImage, asCardCode, toCardContents } from '@/arkham/types/Card'
+import { cardImage as cardCodeImage, resolvedSideArt } from '@/arkham/cardImages'
 import * as ArkhamGame from '@/arkham/types/Game';
 import { AbilityLabel, AbilityMessage, type Message } from '@/arkham/types/Message';
 import { MessageType } from '@/arkham/types/Message';
 import AbilityButton from '@/arkham/components/AbilityButton.vue';
+import ModifierPip from '@/arkham/components/ModifierPip.vue'
+import { agendaThresholdReading, presentableModifiers, toWireModifiers, wireModifierRows } from '@/arkham/modifierDisplay'
 import PoolItem from '@/arkham/components/PoolItem.vue';
 import Treachery from '@/arkham/components/Treachery.vue';
 import Event from '@/arkham/components/Event.vue';
 import Enemy from '@/arkham/components/Enemy.vue';
 import Story from '@/arkham/components/Story.vue';
+import Investigator from '@/arkham/components/Investigator.vue';
 import StackIndicator from '@/arkham/components/StackIndicator.vue';
 import * as Arkham from '@/arkham/types/Agenda';
 import { useCardFlip } from '@/arkham/composables/useCardFlip';
@@ -61,7 +64,7 @@ const image = computed(() => {
   }
   return cardCodeImage(id.value)
 })
-const { displayedImage, flipping } = useCardFlip(image)
+const { displayedImage, flipping, flippingDiagonally } = useCardFlip(image)
 
 /* Errata that applies only to an agenda's back, so it is shown while the agenda is
  * flipped and not before. Keyed by agenda id; the overlay picks it up from
@@ -126,11 +129,24 @@ const showCardsUnderAgenda = () => emit('show', cardsUnder, 'Cards Under Agenda'
 
 const futureStack = computed(() => props.remainingStack.filter(c => asCardCode(c) !== props.agenda.id))
 
-const cardStage = (card: Card): number | null => {
-  const code = asCardCode(card)
-  return cardStore.cards.find((cardDef) =>
-    cardDef.cardCode === code || cardDef.cardCode === code.replace(/^c/, '')
-  )?.stage ?? null
+const cardDefFor = (code: string) => cardStore.cards.find((cardDef) =>
+  cardDef.cardCode === code || cardDef.cardCode === code.replace(/^c/, '')
+)
+
+const cardStage = (code: string): number | null => cardDefFor(code)?.stage ?? null
+
+// Cards sharing a stage are usually branch alternatives (only one of "All In" /
+// "Fold" is ever played), so they share a pip. Same-stage cards that also share
+// a title are variant printings of that agenda — Lost Quantum shuffles three
+// versions of agenda 1 into its deck and plays each in turn — so those get a
+// pip each.
+const cardTitle = (code: string): string => cardDefFor(code)?.name.title ?? code
+
+// The face a completed act/agenda was resolved on, so the popover can offer the
+// side that only ever flashed past on advance.
+const resolvedSideImage = (card: Card) => {
+  const art = toCardContents(card).art || asCardCode(card).replace(/^c/, '')
+  return cardImg(resolvedSideArt(art))
 }
 
 type StackIndicatorGroup = {
@@ -138,6 +154,7 @@ type StackIndicatorGroup = {
   state: 'completed' | 'current' | 'remaining'
   images: {
     src: string
+    back?: string
     current?: boolean
     passed?: boolean
   }[]
@@ -145,6 +162,7 @@ type StackIndicatorGroup = {
 
 type AgendaStackGroup = StackIndicatorGroup & {
   stage: number | null
+  titles: Set<string>
   firstIndex: number
 }
 
@@ -152,16 +170,22 @@ const groupedAgendaStack = computed<StackIndicatorGroup[]>(() => {
   const groups: AgendaStackGroup[] = []
 
   const addToGroup = (
-    stage: number | null,
+    code: string,
     fallbackKey: string,
+    fallbackStage: number | null,
     cardImage: StackIndicatorGroup['images'][number],
     preferredState: StackIndicatorGroup['state'],
     firstIndex: number,
   ) => {
-    const group = groups.find((g) => stage !== null ? g.stage === stage : g.label === fallbackKey)
+    const stage = cardStage(code) ?? fallbackStage
+    const title = cardTitle(code)
+    const group = groups.find((g) =>
+      stage !== null ? g.stage === stage && !g.titles.has(title) : g.label === fallbackKey
+    )
 
     if (group) {
       group.images.push(cardImage)
+      group.titles.add(title)
       if (preferredState === 'current') group.state = 'current'
       return
     }
@@ -169,6 +193,7 @@ const groupedAgendaStack = computed<StackIndicatorGroup[]>(() => {
     groups.push({
       label: stage === null ? fallbackKey : `Agenda ${stage}`,
       stage,
+      titles: new Set([title]),
       firstIndex,
       state: preferredState,
       images: [cardImage],
@@ -176,31 +201,31 @@ const groupedAgendaStack = computed<StackIndicatorGroup[]>(() => {
   }
 
   props.completedStack.forEach((card, i) => {
-    const stage = cardStage(card)
-    addToGroup(stage, `Agenda ${i + 1}`, { src: imgsrc(cardImage(card)), passed: true }, 'completed', i)
+    addToGroup(asCardCode(card), `Agenda ${i + 1}`, null, { src: imgsrc(cardImage(card)), back: resolvedSideImage(card), passed: true }, 'completed', i)
   })
 
   addToGroup(
-    props.agenda.sequence.step,
+    props.agenda.id,
     `Agenda ${props.agenda.sequence.step}`,
+    props.agenda.sequence.step,
     { src: image.value, current: true },
     'current',
     props.completedStack.length,
   )
 
   futureStack.value.forEach((card, i) => {
-    const stage = cardStage(card)
     addToGroup(
-      stage,
+      asCardCode(card),
       `Agenda ${props.completedStack.length + i + 2}`,
+      null,
       { src: imgsrc(cardImage(card)) },
-      stage === props.agenda.sequence.step ? 'current' : 'remaining',
+      'remaining',
       props.completedStack.length + i + 1,
     )
   })
 
   return groups.sort((a, b) => {
-    if (a.stage !== null && b.stage !== null) return a.stage - b.stage
+    if (a.stage !== null && b.stage !== null && a.stage !== b.stage) return a.stage - b.stage
     return a.firstIndex - b.firstIndex
   })
 })
@@ -222,10 +247,39 @@ const nextToStories = computed(() => Object.values(props.game.stories).
   map((t) => t.id))
 
 const attachedEnemies = computed(() => Object.values(props.game.enemies).
-  filter((t) => t.placement.tag === "AttachedToAgenda").
+  filter((t) => t.placement.tag === "AttachedToAgenda" && t.placement.contents === id.value).
   map((t) => t.id))
 
-const groupedTreacheries = computed(() => Object.entries(groupBy([...props.agenda.treacheries, ...nextToTreacheries.value], (t) => props.game.treacheries[t].cardCode)))
+const nextToEnemies = computed(() => Object.values(props.game.enemies).
+  filter((enemy) => enemy.placement.tag === "NextToAgenda"))
+
+// Blood on the Line parks a defeated investigator's mini-card beneath the agenda
+// until the act advances.
+const investigatorsUnder = computed(() => Object.values(props.game.investigators).
+  filter((i) => i.placement.tag === "AttachedToAgenda" && i.placement.contents === id.value))
+
+// A scenario whose cards are "placed next to the agenda deck" rather than
+// attached to it publishes their placement order in scenario meta. That order
+// is the whole point of the row -- oldest first, because the oldest is the one
+// the next placement discards -- and nothing else in the game state records it.
+const nextToAgendaOrder = computed<string[]>(() => {
+  const order = props.game.scenario?.meta?.nextToAgendaOrder
+  return Array.isArray(order) ? order.filter((id): id is string => typeof id === 'string') : []
+})
+
+// Only the ones still in play, then anything placed since that the scenario has
+// not recorded yet, so a card never vanishes from the row waiting on meta.
+const nextToAgendaRow = computed(() => {
+  const inPlay = nextToTreacheries.value
+  return [
+    ...nextToAgendaOrder.value.filter((t) => inPlay.includes(t)),
+    ...inPlay.filter((t) => !nextToAgendaOrder.value.includes(t)),
+  ]
+})
+
+const groupedTreacheries = computed(() =>
+  Object.entries(groupBy(props.agenda.treacheries, (t) => props.game.treacheries[t].cardCode)),
+)
 
 // Which treachery group is slid out. We reveal only when the pointer is over the
 // card image, not over its buttons — so mousing straight onto a Forced button
@@ -255,12 +309,69 @@ watch(image, () => { isVertical.value = false })
 
 const eclipses = computed(() => props.agenda.tokens[TokenType.Eclipse])
 const wards = computed(() => props.agenda.tokens[TokenType.Ward])
+
+/* Every modifier on this agenda, for the corner pip, and the same list in the
+ * compact form the global magnifier reads off `data-modifiers`. */
+const modifierWire = computed(() =>
+  toWireModifiers(presentableModifiers(props.agenda.modifiers), props.game)
+)
+const modifierDisplayRows = computed(() => wireModifierRows(modifierWire.value))
+const wireModifiers = computed(() =>
+  modifierWire.value.length ? JSON.stringify(modifierWire.value) : undefined
+)
+
+/* The doom this agenda advances at, printed beside what it has become. */
+const statRows = computed(() => agendaThresholdReading(props.agenda))
+const wireStats = computed(() => (statRows.value.length ? JSON.stringify(statRows.value) : undefined))
+
 </script>
 
 <template>
   <div class="agenda-container">
+    <div
+      v-if="cardsNextTo.length || nextToEvents.length || nextToStories.length || nextToAgendaRow.length || nextToEnemies.length"
+      class="next-to-agenda"
+    >
+      <img
+        v-for="(card, idx) in cardsNextTo"
+        class="card card--next-to"
+        :key="idx"
+        :src="imgsrc(cardImage(card))"
+      />
+      <Event
+        v-for="eventId in nextToEvents"
+        :event="game.events[eventId]"
+        :game="game"
+        :playerId="playerId"
+        @choose="$emit('choose', $event)"
+      />
+      <Enemy
+        v-for="enemy in nextToEnemies"
+        :key="enemy.id"
+        :enemy="enemy"
+        :game="game"
+        :playerId="playerId"
+        @choose="$emit('choose', $event)"
+      />
+      <Story
+        v-for="storyId in nextToStories"
+        :key="storyId"
+        :story="game.stories[storyId]"
+        :game="game"
+        :playerId="playerId"
+        @choose="$emit('choose', $event)"
+      />
+      <Treachery
+        v-for="treacheryId in nextToAgendaRow"
+        :key="treacheryId"
+        :treachery="game.treacheries[treacheryId]"
+        :game="game"
+        :playerId="playerId"
+        @choose="$emit('choose', $event)"
+      />
+    </div>
     <StackIndicator
-      label="Agenda"
+      :label="$t('gameUi.agenda')"
       :current="currentAgendaPosition"
       :total="totalAgendas"
       :completedCards="completedStack"
@@ -271,14 +382,20 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
     <div class="agenda-main">
       <div class="agenda-card">
         <img
-        :class="{ 'agenda--can-progress': interactAction !== -1, 'card--sideways': !isVertical, 'card--flipping': flipping }"
+        :class="{ 'agenda--can-progress': interactAction !== -1, 'card--sideways': !isVertical, 'card--flipping': flipping, 'card--flipping-diagonal': flippingDiagonally }"
           class="card card--agenda"
           @click="$emit('choose', interactAction)"
           @load="updateOrientation"
           :src="displayedImage"
           :data-errata="backErrata ?? undefined"
+          :data-modifiers="wireModifiers"
+          :data-stats="wireStats"
         />
-        <div class="pool" v-if="!agenda.flipped">
+        <ModifierPip :rows="modifierDisplayRows" :stats="statRows" />
+        <!-- A flipped agenda has normally advanced and is on its way out, so its
+             pool is hidden. Some backs stay in play and keep taking doom, so
+             show the pool whenever there is doom to show. -->
+        <div class="pool" v-if="!agenda.flipped || agenda.doom > 0">
           <template v-if="debug.active">
             <button @click="debug.send(game.id, {tag: 'TokenMessage', contents: {tag: 'RemoveTokens_', contents: [{'tag': 'GameSource'}, {'tag': 'AgendaTarget', 'contents': id}, 'Doom', 1]}})">-</button>
           </template>
@@ -298,12 +415,18 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
           </template>
         </div>
       </div>
-      <img
-        v-for="(card, idx) in cardsNextTo"
-        class="card card--sideways"
-        :key="idx"
-        :src="imgsrc(cardImage(card))"
-      />
+      <div v-if="investigatorsUnder.length > 0" class="agenda-investigators">
+        <Investigator
+          v-for="investigator in investigatorsUnder"
+          :key="investigator.id"
+          :game="game"
+          :choices="choices"
+          :playerId="playerId"
+          :portrait="true"
+          :investigator="investigator"
+          @choose="$emit('choose', $event)"
+        />
+      </div>
       <AbilityButton
         v-for="ability in abilities"
         :key="ability.index"
@@ -316,21 +439,6 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
       <Enemy
         v-for="enemyId in attachedEnemies"
         :enemy="game.enemies[enemyId]"
-        :game="game"
-        :playerId="playerId"
-        @choose="$emit('choose', $event)"
-      />
-      <Event
-        v-for="eventId in nextToEvents"
-        :event="game.events[eventId]"
-        :game="game"
-        :playerId="playerId"
-        @choose="$emit('choose', $event)"
-      />
-      <Story
-        v-for="storyId in nextToStories"
-        :key="storyId"
-        :story="game.stories[storyId]"
         :game="game"
         :playerId="playerId"
         @choose="$emit('choose', $event)"
@@ -367,6 +475,7 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
       <button v-if="cardsUnder.length > 0 && canViewUnder" class="view-cards-under-button" @click="showCardsUnderAgenda">{{viewUnderLabel}}</button>
       <button v-else-if="cardsUnder.length > 0" class="view-cards-under-button" disabled>{{viewUnderLabel}}</button>
     </div>
+
   </div>
 </template>
 
@@ -385,6 +494,16 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
 
 .card--agenda {
   z-index: var(--z-index-100);
+}
+
+/* A card placed next to the agenda need not be an agenda: The Myriad Gentleman's
+   display card is portrait. The sideways rules force a landscape aspect-ratio,
+   which squashes it, so match the agenda's height and let the image keep its own
+   proportions — a sideways card lands exactly where it did before. */
+.card--next-to {
+  width: auto;
+  height: var(--card-width);
+  max-width: max-content;
 }
 
 .agenda-container {
@@ -410,6 +529,21 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
   display: flex;
   align-items: center;
   height: var(--card-width);
+}
+
+/* The minis tuck under the card's bottom edge; .agenda-card is positioned and
+   z-indexed above them, so they read as sitting beneath the agenda. */
+.agenda-investigators {
+  display: flex;
+  flex-direction: row;
+  gap: 4px;
+  margin-top: calc(var(--card-width) * -0.15);
+  padding-left: 10px;
+
+  &:deep(.portrait) {
+    width: calc(var(--card-width) * 0.4);
+    box-shadow: 1px 1px 6px rgb(0 0 0 / 45%);
+  }
 }
 
 .agenda--can-progress {
@@ -444,6 +578,16 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
   gap: 5px;
 }
 
+/* A sibling of .agenda-main, so cards placed next to the deck stay beside
+   the agenda while attached cards remain below it. Keep the scenario's order
+   readable without moving the progress indicator or the agenda's token pool. */
+.next-to-agenda {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+}
+
 /* The group is the stationary hover target: its layout box stays put while only
    the inner .treachery-group__cards translate. If the group itself moved, it
    would slide out from under the pointer, drop :hover, snap back, and flicker —
@@ -475,7 +619,7 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
   transform: translateX(calc(var(--attachment-index, 0) * 50px));
 }
 
-.treachery {
+.treachery :deep(.card) {
   box-shadow: 1px 1px 6px rgba(0, 0, 0, 0.45);
 }
 
@@ -486,6 +630,14 @@ const wards = computed(() => props.agenda.tokens[TokenType.Ward])
 
   &:first-of-type {
     margin-left: 0;
+  }
+
+  /* Only the strip below the agenda is on show while the card is tucked, so the
+     pool has to live down there -- at its usual place near the top it sits
+     behind the agenda card and the doom is invisible. */
+  :deep(.pool) {
+    top: auto;
+    bottom: 5%;
   }
 }
 

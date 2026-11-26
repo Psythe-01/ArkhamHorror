@@ -2,7 +2,7 @@ module Arkham.Treachery.Cards.ThePriceOfFailure (thePriceOfFailure) where
 
 import Arkham.Card
 import Arkham.Event.Cards qualified as Events
-import Arkham.Treachery.Cards qualified as Cards
+import Arkham.Treachery.CardDefs.TheForgottenAge qualified as Cards
 import Arkham.Treachery.Import.Lifted
 
 newtype ThePriceOfFailure = ThePriceOfFailure TreacheryAttrs
@@ -17,7 +17,7 @@ instance RunMessage ThePriceOfFailure where
     Revelation iid (isSource attrs -> True) -> do
       for_ (preview _PlayerCard attrs.card) \pc -> do
         assignDamageAndHorror iid attrs 2 2
-        placeDoomOnAgendaAndCheckAdvance 1
+        placeDoomOnAgendaAndCheckAdvance attrs 1
         removeCardFromDeckForCampaign iid pc
         darkPact <- genPlayerCard Events.darkPact
         addCampaignCardToDeck iid DoNotShuffleIn darkPact

@@ -2,6 +2,7 @@
 
 module Arkham.Game.Json where
 
+import Arkham.Card.CustomCard (registerCustomCardsPure)
 import Arkham.Game.Base
 import Arkham.Game.Settings (defaultSettings)
 import Arkham.Prelude
@@ -29,6 +30,7 @@ instance ToJSON Game where
       , "gameSeed" .= gameSeed g
       , "gameWindowDepth" .= gameWindowDepth g
       , "gameWindowStack" .= gameWindowStack g
+      , "gameRoundCount" .= gameRoundCount g
       , "gameWindowTick" .= gameWindowTick g
       , "gameWindowTickStack" .= gameWindowTickStack g
       , "gameEntryTicks" .= gameEntryTicks g
@@ -38,10 +40,13 @@ instance ToJSON Game where
       , "gameMode" .= gameMode g
       , "gameEntities" .= gameEntities g
       , "gameActionRemovedEntities" .= gameActionRemovedEntities g
+      , "gameTombstones" .= gameTombstones g
       , "gamePlayers" .= gamePlayers g
+      , "gameRetiredInvestigators" .= gameRetiredInvestigators g
       , "gameModifiers" .= gameModifiers g
       , "gameEncounterDiscardEntities" .= gameEncounterDiscardEntities g
       , "gameInHandEntities" .= gameInHandEntities g
+      , "gameCommittedEntities" .= gameCommittedEntities g
       , "gameInDiscardEntities" .= gameInDiscardEntities g
       , "gameInSearchEntities" .= gameInSearchEntities g
       , "gamePlayerCount" .= gamePlayerCount g
@@ -64,6 +69,8 @@ instance ToJSON Game where
       , "gameRemovedFromPlay" .= gameRemovedFromPlay g
       , "gameInSetup" .= gameInSetup g
       , "gameGameState" .= gameGameState g
+      , "gameOutcome" .= gameOutcome g
+      , "gameLastResolution" .= gameLastResolution g
       , "gameSkillTestResults" .= gameSkillTestResults g
       , "gameEnemyMoving" .= gameEnemyMoving g
       , "gameEnemyEvading" .= gameEnemyEvading g
@@ -74,6 +81,7 @@ instance ToJSON Game where
       , "gameActionDiff" .= gameActionDiff g
       , "gameInAction" .= gameInAction g
       , "gameCards" .= gameCards g
+      , "gameCustomCards" .= gameCustomCards g
       , "gameCardUses" .= gameCardUses g
       , "gameActiveCost" .= gameActiveCost g
       , "gameGitRevision" .= gameGitRevision g
@@ -85,8 +93,11 @@ instance ToJSON Game where
       , "gameUndoTurnStep" .= gameUndoTurnStep g
       , "gameUndoPhaseStep" .= gameUndoPhaseStep g
       , "gameUndoRoundStep" .= gameUndoRoundStep g
+      , "gameUndoScenarioStep" .= gameUndoScenarioStep g
       , "gameAsIfAtIgnored" .= gameAsIfAtIgnored g
       , "gameLocationOffsets" .= gameLocationOffsets g
+      , "gameCardPlayStack" .= gameCardPlayStack g
+      , "gameLogBlockStack" .= gameLogBlockStack g
       ]
   toEncoding g =
     pairs
@@ -98,6 +109,7 @@ instance ToJSON Game where
       <> ("gameSeed" .= gameSeed g)
       <> ("gameWindowDepth" .= gameWindowDepth g)
       <> ("gameWindowStack" .= gameWindowStack g)
+      <> ("gameRoundCount" .= gameRoundCount g)
       <> ("gameWindowTick" .= gameWindowTick g)
       <> ("gameWindowTickStack" .= gameWindowTickStack g)
       <> ("gameEntryTicks" .= gameEntryTicks g)
@@ -107,10 +119,13 @@ instance ToJSON Game where
       <> ("gameMode" .= gameMode g)
       <> ("gameEntities" .= gameEntities g)
       <> ("gameActionRemovedEntities" .= gameActionRemovedEntities g)
+      <> ("gameTombstones" .= gameTombstones g)
       <> ("gamePlayers" .= gamePlayers g)
+      <> ("gameRetiredInvestigators" .= gameRetiredInvestigators g)
       <> ("gameModifiers" .= gameModifiers g)
       <> ("gameEncounterDiscardEntities" .= gameEncounterDiscardEntities g)
       <> ("gameInHandEntities" .= gameInHandEntities g)
+      <> ("gameCommittedEntities" .= gameCommittedEntities g)
       <> ("gameInDiscardEntities" .= gameInDiscardEntities g)
       <> ("gameInSearchEntities" .= gameInSearchEntities g)
       <> ("gamePlayerCount" .= gamePlayerCount g)
@@ -133,6 +148,8 @@ instance ToJSON Game where
       <> ("gameRemovedFromPlay" .= gameRemovedFromPlay g)
       <> ("gameInSetup" .= gameInSetup g)
       <> ("gameGameState" .= gameGameState g)
+      <> ("gameOutcome" .= gameOutcome g)
+      <> ("gameLastResolution" .= gameLastResolution g)
       <> ("gameSkillTestResults" .= gameSkillTestResults g)
       <> ("gameEnemyMoving" .= gameEnemyMoving g)
       <> ("gameEnemyEvading" .= gameEnemyEvading g)
@@ -143,6 +160,7 @@ instance ToJSON Game where
       <> ("gameActionDiff" .= gameActionDiff g)
       <> ("gameInAction" .= gameInAction g)
       <> ("gameCards" .= gameCards g)
+      <> ("gameCustomCards" .= gameCustomCards g)
       <> ("gameCardUses" .= gameCardUses g)
       <> ("gameActiveCost" .= gameActiveCost g)
       <> ("gameGitRevision" .= gameGitRevision g)
@@ -154,8 +172,11 @@ instance ToJSON Game where
       <> ("gameUndoTurnStep" .= gameUndoTurnStep g)
       <> ("gameUndoPhaseStep" .= gameUndoPhaseStep g)
       <> ("gameUndoRoundStep" .= gameUndoRoundStep g)
+      <> ("gameUndoScenarioStep" .= gameUndoScenarioStep g)
       <> ("gameAsIfAtIgnored" .= gameAsIfAtIgnored g)
       <> ("gameLocationOffsets" .= gameLocationOffsets g)
+      <> ("gameCardPlayStack" .= gameCardPlayStack g)
+      <> ("gameLogBlockStack" .= gameLogBlockStack g)
 
 instance FromJSON Game where
   parseJSON = withObject "Game" \o -> do
@@ -167,6 +188,8 @@ instance FromJSON Game where
     gameSeed <- o .: "gameSeed"
     gameWindowDepth <- o .: "gameWindowDepth"
     gameWindowStack <- o .: "gameWindowStack"
+    -- .:? with a default: existing saves predate the counter.
+    gameRoundCount <- o .:? "gameRoundCount" .!= 0
     gameWindowTick <- o .:? "gameWindowTick" .!= 0
     gameWindowTickStack <- o .:? "gameWindowTickStack" .!= []
     gameEntryTicks <- o .:? "gameEntryTicks" .!= mempty
@@ -174,12 +197,23 @@ instance FromJSON Game where
     gameDepthLock <- o .: "gameDepthLock"
     gameIgnoreCanModifiers <- o .: "gameIgnoreCanModifiers"
     gameMode <- o .: "gameMode"
+    -- Must be parsed and registered before any entity: the entity parsers
+    -- dispatch on card code through the compile-time builder maps, and a custom
+    -- card is only resolvable once its def is in the registry.
+    gameCustomCards <- o .:? "gameCustomCards" .!= mempty
+    () <- pure $! registerCustomCardsPure gameCustomCards
     gameEntities <- o .: "gameEntities"
     gameActionRemovedEntities <- o .: "gameActionRemovedEntities"
+    gameTombstones <- o .:? "gameTombstones" .!= mempty
     gamePlayers <- o .: "gamePlayers"
+    -- Games persisted before retiring existed have nobody set aside.
+    gameRetiredInvestigators <- o .:? "gameRetiredInvestigators" .!= mempty
     gameModifiers <- o .: "gameModifiers"
     gameEncounterDiscardEntities <- o .: "gameEncounterDiscardEntities"
     gameInHandEntities <- o .: "gameInHandEntities"
+    -- Derived state, rebuilt by preloadEntities every message; games persisted
+    -- before the committed zone existed simply have none recorded.
+    gameCommittedEntities <- o .:? "gameCommittedEntities" .!= mempty
     gameInDiscardEntities <- o .: "gameInDiscardEntities"
     gameInSearchEntities <- o .: "gameInSearchEntities"
     gamePlayerCount <- o .: "gamePlayerCount"
@@ -202,6 +236,9 @@ instance FromJSON Game where
     gameRemovedFromPlay <- o .: "gameRemovedFromPlay"
     gameInSetup <- o .: "gameInSetup"
     gameGameState <- o .: "gameGameState"
+    -- Games that finished before outcomes were recorded have none.
+    gameOutcome <- o .:? "gameOutcome" .!= Nothing
+    gameLastResolution <- o .:? "gameLastResolution" .!= Nothing
     gameSkillTestResults <- o .: "gameSkillTestResults"
     gameEnemyMoving <- o .: "gameEnemyMoving"
     gameEnemyEvading <- o .: "gameEnemyEvading"
@@ -213,9 +250,11 @@ instance FromJSON Game where
     gameActionCanBeUndone <- o .: "gameActionCanBeUndone"
     gameActionDiff <- o .: "gameActionDiff"
     let gameActionSnapshot = Transient Nothing
+        gameCollectionCards = Transient Nothing
     gameInAction <- o .: "gameInAction"
     gameCards <- o .: "gameCards"
-    gameCardUses <- o .: "gameCardUses" <|> (Map.map (`replicate` gameLeadInvestigatorId) <$> o .: "gameCardUses")
+    gameCardUses <-
+      o .: "gameCardUses" <|> (Map.map (`replicate` gameLeadInvestigatorId) <$> o .: "gameCardUses")
     gameActiveCost <- o .: "gameActiveCost"
     gameGitRevision <- o .: "gameGitRevision"
     gameAllowEmptySpaces <- o .: "gameAllowEmptySpaces"
@@ -226,7 +265,11 @@ instance FromJSON Game where
     gameUndoTurnStep <- o .:? "gameUndoTurnStep" .!= Nothing
     gameUndoPhaseStep <- o .:? "gameUndoPhaseStep" .!= Nothing
     gameUndoRoundStep <- o .:? "gameUndoRoundStep" .!= Nothing
+    gameUndoScenarioStep <- o .:? "gameUndoScenarioStep" .!= Nothing
     let gameAsIfAtIgnored = mempty
     gameLocationOffsets <- o .:? "gameLocationOffsets" .!= mempty
+    -- .:? with a default: existing saves predate the stack.
+    gameCardPlayStack <- o .:? "gameCardPlayStack" .!= mempty
+    gameLogBlockStack <- o .:? "gameLogBlockStack" .!= mempty
 
     pure Game {..}

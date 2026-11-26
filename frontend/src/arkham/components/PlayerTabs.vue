@@ -2,6 +2,7 @@
 import { useStorage } from '@vueuse/core'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { Ref } from 'vue';
+import { useI18n } from 'vue-i18n'
 import type { Game } from '@/arkham/types/Game';
 import Tab from '@/arkham/components/Tab.vue';
 import Player from '@/arkham/components/Player.vue';
@@ -11,7 +12,7 @@ import type { Investigator } from '@/arkham/types/Investigator';
 import type { Question } from '@/arkham/types/Question';
 import { MessageType } from '@/arkham/types/Message';
 import type { TarotCard } from '@/arkham/types/TarotCard';
-import { imgsrc } from '@/arkham/helpers';
+import { imgsrc, isTypingTarget } from '@/arkham/helpers';
 import { gameLocalStorageKey } from '@/arkham/localStorage';
 import { IsMobile } from '@/arkham/isMobile';
 import { useDbCardStore } from '@/stores/dbCards'
@@ -63,14 +64,21 @@ function tabClass(investigator: Investigator) {
   ]
 }
 
+function hasActions(investigator: Investigator) {
+  const pid = investigator.playerId
+  return pid !== selectedTab.value && hasChoices(pid)
+}
+
 function hasSwitch(investigator: Investigator) {
   const pid = investigator.playerId
   return pid !== props.playerId && hasChoices(investigator.playerId)
 }
 
+const { t } = useI18n()
+
 function instructions(investigator: Investigator) {
   if (investigator.playerId !== props.playerId) {
-    return "Switch to this investigator's perspective"
+    return t('gameUi.switchPerspective')
   }
 
   return null
@@ -145,7 +153,6 @@ function isEnabledAction(element: Element): element is HTMLElement {
 function actionLocations() {
   const scope = playerInfo.value?.closest<HTMLElement>('#scenario') ?? playerInfo.value
   const tabs = new Set<string>()
-  const forcedTabs = new Set<string>()
   let outsideTab = false
 
   for (const element of scope?.querySelectorAll(ACTIONABLE_SELECTOR) ?? []) {
@@ -156,13 +163,10 @@ function actionLocations() {
       continue
     }
     const playerId = tab.dataset.playerTab
-    if (playerId) {
-      tabs.add(playerId)
-      if (element.matches('.forced-ability-button')) forcedTabs.add(playerId)
-    }
+    if (playerId) tabs.add(playerId)
   }
 
-  return { tabs, forcedTabs, outsideTab }
+  return { tabs, outsideTab }
 }
 
 function humanQuestionPlayers() {
@@ -178,6 +182,15 @@ function humanQuestionPlayers() {
 // tied to something that just happened and still deserve focus.
 function isDeclinableFastWindow(playerId: string) {
   if (!ArkhamGame.activeQuestionIsPlayerWindow(props.game, playerId)) return false
+  return hasSkipTriggersButton(playerId)
+}
+
+// The seat can walk away from its question. runWindow only offers Skip Triggers for a
+// window it built as skippable, and the forced-ability branch never offers one at all,
+// so this separates "may be held back" from "must claim the perspective to advance the
+// game". Unlike isDeclinableFastWindow it does not require a PlayerWindowChooseOne: the
+// skill test's own fast windows decode as WindowChooseOne (#5730).
+function hasSkipTriggersButton(playerId: string) {
   return ArkhamGame.choices(props.game, playerId)
     .some(choice => choice.tag === MessageType.SKIP_TRIGGERS_BUTTON)
 }
@@ -269,6 +282,34 @@ function unwindSwitchStack(tabs: Set<string>) {
   applyFrame(switchStack.value.at(-1)!)
 }
 
+const tabbableInvestigators = computed(() => [...investigators.value, ...inactiveInvestigators.value])
+
+function seatShortcutIndex(event: KeyboardEvent): number | null {
+  const code = /^(?:Digit|Numpad)([1-4])$/.exec(event.code)
+  if (code) return Number(code[1]) - 1
+  if (/^[1-4]$/.test(event.key)) return Number(event.key) - 1
+  return null
+}
+
+function handleSeatShortcut(event: KeyboardEvent) {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return
+  if (isTypingTarget(event.target)) return
+
+  const index = seatShortcutIndex(event)
+  if (index === null) return
+
+  const investigator = tabbableInvestigators.value[index]
+  if (!investigator) return
+
+  event.preventDefault()
+  const pid = investigator.playerId
+  if (event.shiftKey && solo?.value && pid !== props.playerId) {
+    selectTabExtended(pid)
+  } else {
+    selectTab(pid)
+  }
+}
+
 let actionObserver: MutationObserver | null = null
 let inspectionFrame: number | null = null
 let automaticSwitchCandidate: string | null = null
@@ -320,7 +361,7 @@ function inspectActions() {
   }
   manualSelectionAtStep = null
 
-  const { tabs, forcedTabs, outsideTab } = actionLocations()
+  const { tabs, outsideTab } = actionLocations()
   const questionPlayers = focusQuestionPlayers()
   const soleQuestionPlayer = questionPlayers.length === 1 ? questionPlayers[0] : null
   const answerableQuestionPlayers = questionPlayers.filter(pid => ArkhamGame.choices(props.game, pid).length > 0)
@@ -361,15 +402,17 @@ function inspectActions() {
     return
   }
 
-  // A forced ability can belong to a card in another investigator's play area,
-  // even though the active investigator owns the question. Keep that
-  // investigator's perspective while showing the only tab where the forced
-  // ability can actually be selected.
-  if (solo?.value === true && soleQuestionPlayer && tabs.size === 1 && forcedTabs.size === 1 && !forcedTabs.has(soleQuestionPlayer)) {
-    const [forcedTab] = forcedTabs
-    if (selectedTab.value !== forcedTab || props.playerId !== soleQuestionPlayer) {
-      if (!automaticSwitchIsStable(`forced-tab:${forcedTab}:${soleQuestionPlayer}`)) return
-      pushAutomaticFrame(forcedTab, soleQuestionPlayer, 'sole-question')
+  // The only control for the sole question can live in another investigator's
+  // play area: a forced ability, or a target choice such as Correlate All Its
+  // Contents placing a charge on an asset controlled by an investigator at your
+  // location (#5495). The sole-question rule below would otherwise keep the
+  // question owner's own -- empty -- tab in front of them. Keep their
+  // perspective while showing the only tab where the control can be selected.
+  if (solo?.value === true && soleQuestionPlayer && tabs.size === 1 && !tabs.has(soleQuestionPlayer)) {
+    const [actionTab] = tabs
+    if (selectedTab.value !== actionTab || props.playerId !== soleQuestionPlayer) {
+      if (!automaticSwitchIsStable(`action-tab:${actionTab}:${soleQuestionPlayer}`)) return
+      pushAutomaticFrame(actionTab, soleQuestionPlayer, 'sole-question')
     } else {
       automaticSwitchCandidate = null
     }
@@ -377,22 +420,27 @@ function inspectActions() {
   }
 
   // A sole question owns the tab even if Vue has left stale actionable controls
-  // on another tab. During a skill test, however, another investigator's fast
-  // window does not pull focus away from the test taker unless that
-  // investigator's tab is the sole place with an actionable control.
+  // on another tab. During a skill test, however, another investigator's
+  // declinable window does not pull focus away from the test taker unless that
+  // investigator's tab is the sole place with an actionable control. The test's
+  // own ST1/ST2 windows decode as WindowChooseOne rather than
+  // PlayerWindowChooseOne, so this asks for the Skip Triggers button directly
+  // instead of going through isDeclinableFastWindow, which would never match
+  // here and would hand every bystander's fast window the perspective (#5730).
   //
   // Only a *declinable* window may be held back that way. game.skillTest stays
   // populated after the test resolves, while the consequences of the result are
   // still resolving -- an Arcane Barrier leave cost that fails can discard the
   // location, move everyone off it, and hand each investigator in turn a forced
-  // ability, all with the failed test still open. A forced ability or reaction
-  // cannot be declined and is the only thing that can advance the game, so it
-  // has to claim the perspective even then; otherwise the sole answerable
-  // question sits behind a tab with no control rendered anywhere on screen.
+  // ability, all with the failed test still open. A forced ability carries no
+  // Skip Triggers button, cannot be declined and is the only thing that can
+  // advance the game, so it has to claim the perspective even then; otherwise
+  // the sole answerable question sits behind a tab with no control rendered
+  // anywhere on screen.
   const skillTestHoldsFocus =
     !!skillTestPlayer
     && soleQuestionPlayer !== skillTestPlayer
-    && isDeclinableFastWindow(soleQuestionPlayer as string)
+    && hasSkipTriggersButton(soleQuestionPlayer as string)
   if (solo?.value === true && soleQuestionPlayer && !skillTestHoldsFocus) {
     if (selectedTab.value !== soleQuestionPlayer || props.playerId !== soleQuestionPlayer) {
       if (!automaticSwitchIsStable(`sole-question:${soleQuestionPlayer}`)) return
@@ -430,9 +478,11 @@ onMounted(() => {
     })
   }
   scheduleActionInspection()
+  document.addEventListener('keydown', handleSeatShortcut)
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('keydown', handleSeatShortcut)
   actionObserver?.disconnect()
   if (inspectionFrame !== null) cancelAnimationFrame(inspectionFrame)
 })
@@ -453,6 +503,7 @@ watch(
         @click='selectTab(investigator.playerId)'
         :class='tabClass(investigator)'
       >
+        <i v-if="hasActions(investigator)" class="tab-pulse" aria-hidden="true"></i>
         <span v-if="isMobile">{{ getInvestigatorName(investigator.name.title).split(' ')[0] }}</span>
         <span v-else>{{ getInvestigatorName(investigator.name.title) }}</span>
         <button
@@ -473,7 +524,8 @@ watch(
         class="inactive"
         :class='tabClass(investigator)'
       >
-        <span>{{ investigator.name.title }}</span>
+        <i v-if="hasActions(investigator)" class="tab-pulse" aria-hidden="true"></i>
+        <span>{{ getInvestigatorName(investigator.name.title) }}</span>
         <button
           v-if="solo"
           v-tooltip="instructions(investigator)"
@@ -495,7 +547,7 @@ watch(
       :index="investigator.playerId"
       :selectedTab="selectedTab"
       :playerClass="investigator.class"
-      :title="investigator.name.title"
+      :title="getInvestigatorName(investigator.name.title)"
       :playerId="playerId"
       :investigatorId="investigator.id"
       :activePlayer="investigator.playerId == activePlayerId"
@@ -514,7 +566,7 @@ watch(
       :index="investigator.playerId"
       :selectedTab="selectedTab"
       :playerClass="investigator.class"
-      :title="investigator.name.title"
+      :title="getInvestigatorName(investigator.name.title)"
       :playerId="playerId"
       :investigatorId="investigator.id"
       :activePlayer="investigator.playerId == activePlayerId"
@@ -575,9 +627,19 @@ ul.tabs__header > li.tab--selected {
 
 ul.tabs__header > li.tab--has-actions {
   opacity: 0.85;
+}
+
+/* Runs for as long as another seat has something to do -- most of the game in
+   multi-handed solo. Pulsing a layer's opacity stays on the compositor;
+   pulsing box-shadow repainted the tab every frame. */
+.tab-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
   box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--select) 70%, transparent),
-    0 0 7px color-mix(in srgb, var(--select) 28%, transparent);
+    inset 0 0 0 1px color-mix(in srgb, var(--select) 88%, transparent),
+    0 0 9px color-mix(in srgb, var(--select) 36%, transparent);
   animation: tab-action-pulse 1.8s ease-in-out infinite alternate;
 }
 
@@ -654,6 +716,8 @@ ul.tabs__header > li.tab--has-actions {
 }
 
 .fa-icon {
+  color: var(--select);
+  text-shadow: 0 0 10px var(--select);
   animation: glow 1.5s infinite alternate;
 }
 
@@ -682,27 +746,13 @@ ul.tabs__header > li.tab--has-actions {
 }
 
 @keyframes tab-action-pulse {
-  from {
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--select) 58%, transparent),
-      0 0 4px color-mix(in srgb, var(--select) 18%, transparent);
-  }
-  to {
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--select) 88%, transparent),
-      0 0 9px color-mix(in srgb, var(--select) 36%, transparent);
-  }
+  from { opacity: 0.45; }
+  to { opacity: 1; }
 }
 
 @keyframes glow {
-  from {
-    color: #000; /* Or any other default color */
-    text-shadow: 0 0 0px var(--select);
-  }
-  to {
-    color: var(--select); /* Glowing color */
-    text-shadow: 0 0 10px var(--select);
-  }
+  from { opacity: 0.35; }
+  to { opacity: 1; }
 }
 
 ul.tabs__header > li.inactive {

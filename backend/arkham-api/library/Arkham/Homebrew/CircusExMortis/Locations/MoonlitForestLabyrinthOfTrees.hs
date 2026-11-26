@@ -14,12 +14,11 @@ newtype MoonlitForestLabyrinthOfTrees = MoonlitForestLabyrinthOfTrees LocationAt
 
 moonlitForestLabyrinthOfTrees :: LocationCard MoonlitForestLabyrinthOfTrees
 moonlitForestLabyrinthOfTrees =
-  locationWith
+  location
     MoonlitForestLabyrinthOfTrees
     Cards.moonlitForestLabyrinthOfTrees
     3
-    (Static 2)
-    connectsToAdjacent
+    (PerPlayer 2)
 
 instance HasAbilities MoonlitForestLabyrinthOfTrees where
   getAbilities (MoonlitForestLabyrinthOfTrees a) =

@@ -3,7 +3,7 @@ module Arkham.Investigator.Cards.JennyBarnesParallel (jennyBarnesParallel) where
 import Arkham.Ability
 import Arkham.Capability
 import Arkham.Card
-import {-# SOURCE #-} Arkham.GameEnv (getCard)
+import Arkham.GameEnv (getCard)
 import Arkham.Helpers.Cost (getSpendableResources)
 import Arkham.Helpers.Modifiers (ModifierType (..), modified_)
 import Arkham.Helpers.Playable (getIsPlayableWithResources)
@@ -76,7 +76,10 @@ instance RunMessage JennyBarnesParallel where
       pure i
     UseCardAbilityChoiceTarget iid (isSource attrs -> True) 1 (CardIdTarget cid) _ _ -> do
       card <- getCard cid
-      pushAll [PayCardCost iid card [duringTurnWindow iid], ResetMetadata (toTarget attrs)]
+      -- a bare PayCardCost opens no PlayCard window, so "when/after you play a card"
+      -- reactions never see this play (#5998)
+      playCardPayingCostWithWindows iid card [duringTurnWindow iid]
+      push $ ResetMetadata (toTarget attrs)
       pure . JennyBarnesParallel $ attrs `with` Meta (Just card) (resourcesGained meta)
     ResetMetadata (isTarget attrs -> True) ->
       pure . JennyBarnesParallel $ attrs `with` Meta Nothing (resourcesGained meta)

@@ -14,9 +14,20 @@
 #   ./scripts/fetch-assets.sh en+fr     # English/static + French translations
 #   ./scripts/fetch-assets.sh cards     # English card images + homebrew card images only (~755 MB)
 #   ./scripts/fetch-assets.sh all       # Everything (~2.9 GB)
+#   ./scripts/fetch-assets.sh 3ed       # Third edition images only (~106 MB)
+#
+# Third edition images (img/ah3e/) land in frontend-3ed/public; everything else
+# in frontend/public. en, en+<lang> and all include them.
+#
+# Card faces on the CDN carry a watermark (see docs/card-watermarking.md). The
+# clean masters live in a private bucket, so credentials that can read it switch
+# those keys over to fetching from there -- which is what stops a fetch from
+# replacing the masters with watermarked copies. Without credentials you get the
+# renditions, which is the intended contributor experience.
 #
 # Environment variables:
 #   FETCH_S3_BUCKET   S3 bucket name for listing (default: arkham-horror-assets)
+#   FETCH_ORIGINALS_BUCKET  Private masters bucket (default: arkham-horror-originals)
 #   FETCH_CDN_BASE    CloudFront base URL (default: https://assets.arkhamhorror.app)
 #   FETCH_PARALLEL    Concurrent downloads (default: 8)
 #   FETCH_RETRIES     Retries per file on failure (default: 3)
@@ -24,12 +35,14 @@
 set -euo pipefail
 
 S3_BUCKET="${FETCH_S3_BUCKET:-arkham-horror-assets}"
+ORIGINALS_BUCKET="${FETCH_ORIGINALS_BUCKET:-arkham-horror-originals}"
 CDN_BASE="${FETCH_CDN_BASE:-https://assets.arkhamhorror.app}"
 PARALLEL="${FETCH_PARALLEL:-8}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PUBLIC_DIR="$ROOT_DIR/frontend/public"
+PUBLIC_DIR_3ED="$ROOT_DIR/frontend-3ed/public"
 
 # ── Terminal ──────────────────────────────────────────────────────────────────
 
@@ -89,6 +102,7 @@ Targets:
   ko          Korean translated card images only
   zh          Chinese translated card images only
   all         Everything (~2.9 GB)
+  3ed         Third edition images only (~106 MB)
 
 Env vars:
   FETCH_S3_BUCKET=...         S3 bucket for listing (default: arkham-horror-assets)
@@ -102,10 +116,25 @@ EOF
 _file_size() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1"; }
 export -f _file_size
 
-# Called in parallel by xargs. Args: <expected_size> <key>
+# Called in parallel by xargs. Takes ONE argument, a whole listing record:
+# "<size><TAB><key>". It has to be one argument: 99 keys in the bucket contain
+# spaces (the Spanish card art under img/arkham/es/), and xargs splits on any
+# whitespace, not just newlines. Passing size and key as two arguments let a
+# single spaced key shift every following pair by one -- the next key was read
+# as a size and the one after that as a key -- which silently skipped whole
+# directories that sort after img/arkham/es/ (portraits/, sets/, slots/).
+#
+# The record is "<src><TAB><size><TAB><key>". <src> is C for the CDN or O for the
+# private originals bucket, and <size> is the size in whichever of the two the
+# file comes from, so the skip test and the post-download check both compare
+# against the right number.
 _fetch_one() {
-  local expected_size="$1" key="$2"
-  local dest="$PUBLIC_DIR/$key" tmp="$PUBLIC_DIR/$key.tmp"
+  local record="$1"
+  local src="${record%%$'\t'*}" rest="${record#*$'\t'}"
+  local expected_size="${rest%%$'\t'*}" key="${rest#*$'\t'}"
+  local public="$PUBLIC_DIR"
+  case "$key" in img/ah3e/*) public="$PUBLIC_DIR_3ED" ;; esac
+  local dest="$public/$key" tmp="$public/$key.tmp"
   local retries="${FETCH_RETRIES:-3}"
 
   # Skip if the file already exists with the correct size
@@ -118,7 +147,19 @@ _fetch_one() {
 
   local attempt=1
   while [ "$attempt" -le "$retries" ]; do
-    if curl -fsSL --retry 0 "$CDN_BASE/$key" -o "$tmp" 2>/dev/null; then
+    # Timeouts matter: without them a stalled connection blocks a worker
+    # forever, and with -P N all N workers can end up wedged, leaving the whole
+    # fetch hung with no output and no downloads in flight.
+    local got=false
+    if [ "$src" = "O" ]; then
+      aws s3api get-object --bucket "$ORIGINALS_BUCKET" --key "$key" "$tmp" \
+        >/dev/null 2>&1 && got=true
+    elif curl -fsSL --retry 0 --connect-timeout 10 --max-time 300 --speed-time 60 --speed-limit 1024 \
+           "$CDN_BASE/$key" -o "$tmp" 2>/dev/null; then
+      got=true
+    fi
+
+    if $got; then
       local actual; actual=$(_file_size "$tmp")
       if [ "$actual" = "$expected_size" ]; then
         mv "$tmp" "$dest"
@@ -142,7 +183,7 @@ _fetch_one() {
   return 1
 }
 export -f _fetch_one
-export PUBLIC_DIR CDN_BASE
+export PUBLIC_DIR PUBLIC_DIR_3ED CDN_BASE ORIGINALS_BUCKET
 
 _list_objects() {
   aws s3api list-objects-v2 \
@@ -152,6 +193,46 @@ _list_objects() {
     --output text \
     --query 'Contents[].[Size,Key]' \
     | grep -v '^None$' || true
+}
+
+# ── Masters ───────────────────────────────────────────────────────────────────
+# The public bucket's card faces are watermarked renditions; the clean masters
+# are in a private bucket. Listed once up front, so each key can be routed to
+# whichever bucket holds the version we actually want.
+
+ORIGINALS_LIST=""
+
+_probe_originals() {
+  # A listing, not head-bucket: being able to see the bucket is not the same as
+  # being allowed to read it, and read is what the fetch needs.
+  aws s3api list-objects-v2 --bucket "$ORIGINALS_BUCKET" --max-keys 1 \
+    >/dev/null 2>&1 || return 1
+
+  local tmp; tmp=$(mktemp)
+  if aws s3api list-objects-v2 \
+       --bucket "$ORIGINALS_BUCKET" \
+       --output text \
+       --query 'Contents[].[Size,Key]' 2>/dev/null \
+       | grep -v '^None$' > "$tmp" && [ -s "$tmp" ]; then
+    ORIGINALS_LIST="$tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# Tags each "<size><TAB><key>" record with its source, replacing the size with
+# the master's whenever the key has one. Without credentials every record is
+# tagged C and the behaviour is exactly as it was before the watermarking.
+_tag_sources() {
+  if [ -z "$ORIGINALS_LIST" ]; then
+    sed $'s/^/C\t/'
+  else
+    awk -F'\t' -v OFS='\t' '
+      NR == FNR { master[$2] = $1; next }
+      { if ($2 in master) print "O", master[$2], $2; else print "C", $1, $2 }
+    ' "$ORIGINALS_LIST" -
+  fi
 }
 
 _sync_prefix() {
@@ -192,6 +273,10 @@ _sync_prefix() {
   fi
 
   [ "$total" -eq 0 ] && return 0
+
+  # Route each key to the bucket holding the version we want. Done after the
+  # zero check, because tagging an empty listing would turn it into one record.
+  listing=$(printf '%s\n' "$listing" | _tag_sources)
 
   # ── Download phase ────────────────────────────────────────────────────────
 
@@ -239,8 +324,9 @@ _sync_prefix() {
   fi
 
   local xargs_rc=0
-  printf '%s\n' "$listing" \
-    | xargs -P "$PARALLEL" -n 2 bash -c '_fetch_one "$@"' _ \
+  # NUL-delimited so keys keep their spaces; one record per _fetch_one call.
+  printf '%s\n' "$listing" | tr '\n' '\0' \
+    | xargs -0 -P "$PARALLEL" -n 1 bash -c '_fetch_one "$@"' _ \
     || xargs_rc=$?
 
   # ── Summary ───────────────────────────────────────────────────────────────
@@ -306,6 +392,9 @@ _other_langs_pattern() {
 
 ALL_LANG_PATTERN="img/arkham/($(IFS='|'; printf '%s' "${ALL_LANGS[*]}")/)"
 
+# Never fetched: dev-server-written custom card art, local-only and never synced.
+CUSTOM_PATTERN='img/custom/'
+
 printf '\n%s=== %s ===%s\n\n' "$_BOLD" \
   "$(case "$1" in
     cards)             echo 'Fetching English card images' ;;
@@ -313,7 +402,17 @@ printf '\n%s=== %s ===%s\n\n' "$_BOLD" \
     en+*)              echo "Fetching English/static + ${1#en+} translations" ;;
     fr|es|ita|ko|zh)   echo "Fetching $1 translated images only" ;;
     all)               echo 'Fetching all images' ;;
+    3ed)               echo 'Fetching third edition images' ;;
   esac)" "$_RESET"
+
+if _probe_originals; then
+  printf '  %s↹%s  card faces: clean masters from s3://%s\n\n' \
+    "$_CYAN" "$_RESET" "$ORIGINALS_BUCKET"
+else
+  printf '  %s↹%s  card faces: watermarked renditions from the CDN\n\n' \
+    "$_DIM" "$_RESET"
+fi
+trap 'rm -f "$ORIGINALS_LIST" 2>/dev/null; printf "%s" "${_SHOW}" 2>/dev/null' EXIT
 
 case "$1" in
   cards)
@@ -321,16 +420,19 @@ case "$1" in
     _sync_prefix "img/arkham/homebrew/" -E 'img/arkham/homebrew/[^/]+/cards/'
     ;;
   en)
-    _sync_prefix "img/" -vE "$ALL_LANG_PATTERN"
+    _sync_prefix "img/" -vE "$ALL_LANG_PATTERN|$CUSTOM_PATTERN"
     ;;
   en+fr|en+es|en+ita|en+ko|en+zh)
-    _sync_prefix "img/" -vE "$(_other_langs_pattern "${1#en+}")"
+    _sync_prefix "img/" -vE "$(_other_langs_pattern "${1#en+}")|$CUSTOM_PATTERN"
     ;;
   fr|es|ita|ko|zh)
     _sync_prefix "img/arkham/$1/"
     ;;
   all)
-    _sync_prefix "img/"
+    _sync_prefix "img/" -vE "$CUSTOM_PATTERN"
+    ;;
+  3ed)
+    _sync_prefix "img/ah3e/"
     ;;
   *)
     usage

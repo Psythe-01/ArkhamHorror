@@ -1,7 +1,7 @@
 module Arkham.Treachery.Cards.RookieMistake (rookieMistake) where
 
 import Arkham.Matcher
-import Arkham.Treachery.Cards qualified as Cards
+import Arkham.Treachery.CardDefs.TheDreamEaters qualified as Cards
 import Arkham.Treachery.Import.Lifted
 
 newtype RookieMistake = RookieMistake TreacheryAttrs
@@ -14,7 +14,8 @@ rookieMistake = treachery RookieMistake Cards.rookieMistake
 instance RunMessage RookieMistake where
   runMessage msg t@(RookieMistake attrs) = runQueueT $ case msg of
     Revelation iid (isSource attrs -> True) -> do
-      assets <- select $ assetControlledBy iid <> oneOf [AssetWithDamage, AssetWithHorror]
+      assets <-
+        select $ assetControlledBy iid <> DiscardableAsset <> oneOf [AssetWithDamage, AssetWithHorror]
       if null assets
         then shuffleIntoDeck iid attrs
         else for_ assets (toDiscardBy iid attrs)

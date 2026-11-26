@@ -1,7 +1,7 @@
 module Arkham.Scenario.Scenarios.TheBlobThatAteEverything (theBlobThatAteEverything) where
 
-import Arkham.Act.Cards qualified as Acts
-import Arkham.Agenda.Cards qualified as Agendas
+import Arkham.Act.CardDefs.TheBlobThatAteEverything qualified as Acts
+import Arkham.Agenda.CardDefs.TheBlobThatAteEverything qualified as Agendas
 import Arkham.Asset.Cards qualified as Assets
 import Arkham.Campaign.Option (CampaignOption (PlayWithTheBlobThatAteEverythingElse))
 import Arkham.Card (Card (..), lookupCardDef)
@@ -10,7 +10,7 @@ import Arkham.Card.EncounterCard (lookupEncounterCard)
 import Arkham.Card.Id (unsafeMakeCardId)
 import Arkham.DamageEffect (damageAssignmentAmount, nonAttack)
 import Arkham.EncounterSet qualified as Set
-import Arkham.Enemy.Cards qualified as Enemies
+import Arkham.Enemy.CardDefs.TheBlobThatAteEverything qualified as Enemies
 import Arkham.Enemy.Types (Field (EnemyPlacement))
 import Arkham.Epic.Types (
   GroupOrdinal (..),
@@ -33,7 +33,8 @@ import Arkham.Helpers.Xp (toBonus)
 import Arkham.Id
 import Arkham.Investigator.Types (Field (..))
 import Arkham.Keyword qualified as Keyword
-import Arkham.Location.Cards qualified as Locations
+import Arkham.Location.CardDefs.TheBlobThatAteEverything qualified as Locations
+import Arkham.Location.CardDefs.TheBlobThatAteEverythingELSE qualified as Locations
 import Arkham.Location.Grid
 import Arkham.Matcher hiding (PhaseStep)
 import Arkham.Message.Lifted.Choose
@@ -46,7 +47,7 @@ import Arkham.Scenario.Types (Field (ScenarioTokens), difficultyL)
 import Arkham.ScenarioLogKey (ScenarioCountKey (EpicShared))
 import Arkham.Scenarios.TheBlobThatAteEverything.Helpers
 import Arkham.Token qualified as Token
-import Arkham.Treachery.Cards qualified as Treacheries
+import Arkham.Treachery.CardDefs.TheBlobThatAteEverything qualified as Treacheries
 import Arkham.Treachery.Types (Field (TreacheryPlacement))
 import Data.Aeson.Key qualified as Key
 
@@ -182,7 +183,7 @@ instance RunMessage TheBlobThatAteEverything where
 
         innerDefs <-
           shuffle
-            $ Locations.researchSiteTheBlobThatAteEverything
+            $ Locations.researchSite
             : Locations.temporaryHQ
             : innerQuarantine
         innerIds <- for (zip [Pos 0 1, Pos 0 (-1), Pos 1 0, Pos (-1) 0] innerDefs) \(pos, def) -> do
@@ -345,10 +346,10 @@ instance RunMessage TheBlobThatAteEverything where
           push $ RaiseShared pendingKey 1
           if countermeasures > 0
             then chooseOneM lead do
-              labeled "Spend 1 countermeasure to prevent the replication" do
+              labeled "replicatingAberration.spendCountermeasure" do
                 push $ RemoveTokens (toSource attrs) ScenarioTarget Token.Resource 1
                 push $ SpendShared pendingKey 1
-              labeled "Allow the Replicating Aberration to spawn" do
+              labeled "replicatingAberration.allowSpawn" do
                 push $ SpendShared pendingKey 1
                 push spawn
             else do

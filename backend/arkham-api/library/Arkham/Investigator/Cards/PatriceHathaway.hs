@@ -40,21 +40,21 @@ instance RunMessage PatriceHathaway where
       drawCardsIfCan attrs ScenarioSource . (`subtract` 5) . length =<< attrs.hand
       pure i
     ElderSignEffect (is attrs -> True) -> do
-      afterSkillTest attrs.id "Patrice Hathaway" $ doStep 1 msg
+      afterSkillTest attrs.id attrs $ doStep 1 msg
       pure i
     DoStep 1 msg'@(ElderSignEffect (is attrs -> True)) -> do
       canModifyDeck <- can.manipulate.deck attrs.id
       canHaveCardsLeaveDiscard <- can.have.cards.leaveDiscard attrs.id
       when (canModifyDeck && canHaveCardsLeaveDiscard && length attrs.discard > 1) do
         chooseOrRunOneM attrs.id do
-          cardI18n $ scope "patriceHathaway" $ labeled' "shuffleDiscardKeepOne" $ doStep 2 msg'
+          cardI18n $ scope "patriceHathaway" $ labeled "shuffleDiscardKeepOne" $ doStep 2 msg'
           labeledI "skip" nothing
       pure i
     DoStep 2 (ElderSignEffect (is attrs -> True)) -> do
       let discards = map toCard attrs.discard
       focusCards discards do
         chooseOneM attrs.id do
-          questionLabeled "$cards.label.patriceHathaway.chooseOneCardToLeave"
+          cardI18n $ questionLabeled "patriceHathaway.chooseOneCardToLeave"
           for_ (eachWithRest discards) \(card, rest) -> do
             targeting card do
               unfocusCards

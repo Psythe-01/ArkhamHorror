@@ -16,15 +16,17 @@ import Arkham.Key
 import Arkham.Label
 import Arkham.Location.Brazier
 import Arkham.Location.Grid
+import Arkham.Location.Group
 import Arkham.LocationSymbol
 import {-# SOURCE #-} Arkham.Matcher.Ability
 import {-# SOURCE #-} Arkham.Matcher.Asset
 import Arkham.Matcher.Base
-import Arkham.Matcher.ChaosToken
 import Arkham.Matcher.Card
+import Arkham.Matcher.ChaosToken
 import Arkham.Matcher.Enemy
 import {-# SOURCE #-} Arkham.Matcher.Event
 import {-# SOURCE #-} Arkham.Matcher.Investigator
+import Arkham.Matcher.Story
 import Arkham.Matcher.Treachery
 import Arkham.Matcher.Value
 import {-# SOURCE #-} Arkham.Modifier
@@ -88,13 +90,19 @@ data LocationMatcher
   | -- | distance, valid step, start, destination
     LocationWithAccessiblePath Source Int InvestigatorMatcher LocationMatcher
   | CanMoveCloserToLocation Source InvestigatorMatcher LocationMatcher
+  | {- | 'CanMoveCloserToLocation' for a mandatory instruction: additional costs are not
+    paid, so they cannot stop the step (Rules Reference, "Additional Costs").
+    -}
+    CanBeMovedCloserToLocation Source InvestigatorMatcher LocationMatcher
   | LocationBetween LocationMatcher LocationMatcher LocationMatcher
   | LocationWithResources ValueMatcher
   | LocationWithClues ValueMatcher
   | LocationWithHorror ValueMatcher
   | LocationWithShroud ValueMatcher
+  | LocationWithPrintedShroud ValueMatcher
   | LocationWithShroudLessThanOrEqualToLessThanEnemyMaybeField EnemyId (Field Enemy (Maybe Int))
   | LocationWithMostClues LocationMatcher
+  | LocationWithMostCardsUnderneath LocationMatcher
   | LocationWithMostInvestigators LocationMatcher
   | LocationWithMostEnemies LocationMatcher EnemyMatcher
   | LocationWithFewestEnemies LocationMatcher EnemyMatcher
@@ -111,6 +119,10 @@ data LocationMatcher
   | RevealedLocation
   | UnrevealedLocation
   | InvestigatableLocation
+  | {- | Investigatable, or unrevealed but printed with a shroud, so that moving
+    there would make it investigatable
+    -}
+    PotentiallyInvestigatableLocation
   | LocationNotInPlay
   | LocationFartherFrom LocationId LocationMatcher
   | LocationFartherFromMatching LocationId LocationId LocationMatcher
@@ -131,6 +143,7 @@ data LocationMatcher
   | LocationInDirection Direction LocationMatcher
   | LocationWithSpaceInDirection Direction LocationMatcher
   | LocationWithTreachery TreacheryMatcher
+  | LocationWithStory StoryMatcher
   | LocationWithoutTreachery TreacheryMatcher
   | LocationWithoutModifier ModifierType
   | LocationWithModifier ModifierType
@@ -178,6 +191,8 @@ data LocationMatcher
   | LocationInRowOf LocationMatcher
   | LocationInColumnOf LocationMatcher
   | LocationInPosition Pos
+  | -- | A member of the group drawn in that box.
+    LocationInGroup LocationGroupKey
   | LocationWhenCriteria Criterion
   | LocationWithAbility AbilityMatcher
   | OutOfGameLocation
@@ -186,13 +201,24 @@ data LocationMatcher
   | LocationWithPlacedChaosToken ChaosTokenMatcher
   | -- | Must be replaced
     ThatLocation
+  | {- | The location reached by the leftmost connection printed on the matched location:
+    the first connection symbol on its card, resolved to whatever location carries that
+    symbol. Uses the revealed connections when the origin is revealed.
+    -}
+    LeftmostConnectionOf LocationMatcher
   deriving stock (Show, Eq, Ord, Data)
 
 location_ :: LocationMatcher -> LocationMatcher
 location_ = id
 
+instance IsLabel "empty" LocationMatcher where
+  fromLabel = EmptyLocation
+
 instance IsLabel "revealed" LocationMatcher where
   fromLabel = RevealedLocation
+
+instance IsLabel "unrevealed" LocationMatcher where
+  fromLabel = UnrevealedLocation
 
 instance IsLabel "investigatable" LocationMatcher where
   fromLabel = InvestigatableLocation

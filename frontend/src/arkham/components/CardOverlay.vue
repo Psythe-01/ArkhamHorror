@@ -10,8 +10,11 @@ import {
   onUnmounted,
   type VNodeRef,
 } from 'vue'
-import { cardImg, formatContent, imgsrc, isLocalized, toCamelCase } from '@/arkham/helpers'
+import { cardImg, formatContent, imgsrc, isLocalized, toCamelCase, withoutLanguageRoot } from '@/arkham/helpers'
+import { useUnwatermarked, warmCards } from '@/arkham/unwatermark'
 import { homebrewTokenMap } from '@/arkham/homebrewAssets'
+import { originalArt } from '@/arkham/artVariants'
+import { hasEngineCardDef } from '@/arkham/customCards'
 import { BugAntIcon } from '@heroicons/vue/20/solid'
 import { useDebug } from '@/arkham/debug'
 import { fetchCard, fetchPlayability, type PlayabilityResponse } from '@/arkham/api'
@@ -19,8 +22,15 @@ import type { CardDef } from '@/arkham/types/CardDef'
 import KeyToken from '@/arkham/components/Key.vue'
 import { type ArkhamKey, keyToId } from '@/arkham/types/Key'
 import PoolItem from '@/arkham/components/PoolItem.vue'
+import ModifierPanel from '@/arkham/components/ModifierPanel.vue'
+import {
+  groupModifierRows,
+  wireModifierRows,
+  type ModifierRow,
+  type StatReading,
+  type WireModifier,
+} from '@/arkham/modifierDisplay'
 import { useDbCardStore, ArkhamDBCard } from '@/stores/dbCards'
-import { useI18n } from 'vue-i18n'
 
 /* =============================================================================
  * Constants, basic helpers, and caches
@@ -28,16 +38,67 @@ import { useI18n } from 'vue-i18n'
 
 const CARD_RATIO = 0.705        // width / height (portrait)
 const OVERLAY_W = 300           // base width (portrait) or height (sideways)
+/* Must match `.card-modifiers` in this file's styles. The panel is a flex
+   sibling of the card, so its width is part of the overlay's real width. */
+const MODIFIER_PANEL_W = 236
+const MODIFIER_PANEL_GAP = 4
+/* Mirrors the `max-width: 800px` rule on `.card-modifiers` below, where the
+   panel stops sitting beside the card and goes underneath it: beside, it adds
+   to the overlay's width; underneath, to its height. */
+const PANEL_STACKS_BELOW_CARD = '(max-width: 800px)'
+
+/* How much of a modifier list the magnified card may show.
+ *
+ * The overlay is `pointer-events: none`, so the panel inside it cannot be
+ * scrolled -- whatever does not fit is unreachable, and a list long enough
+ * makes the overlay taller than the window, which grows the document and lets
+ * the board be scrolled away under it. So the preview cuts the list to what
+ * fits and says how much it cut; the pip's panel does scroll, and keeps all of
+ * it.
+ *
+ * All measured off the rendered panel. A row is taller on the stacked
+ * breakpoint, where the source thumbnails are bigger. */
+const MAGNIFIER_ROW_PX = 37           // a row and the gap below it
+const MAGNIFIER_ROW_PX_STACKED = 45
+const MAGNIFIER_HEADING_PX = 26       // a group heading and the gap above its section
+const MAGNIFIER_STAT_PX = 30          // one "5 -> 8" line above the list
+const MAGNIFIER_CHROME_PX = 53        // the panel's own padding and the "+N more" line
+/* A tall window should still not turn the magnifier into the whole list. */
+const MAGNIFIER_MAX_ROWS = 10
 const TAROT_H = 500             // fixed tarot height
 const VIEW_W = 1000             // stable viewBox width for percent → px mapping
 
 // Cache natural aspect ratios (width / height) to infer sideways when needed
 const imgARCache = reactive(new Map<string, number>())
+/* Card codes whose art does not exist. An enemy with no printed card -- Flying
+ * Polyp and Reanimated Dead have art drawn for them, Ages Unwound's Roman
+ * Soldier does not -- still carries a real card code, so the magnifier happily
+ * resolved a URL for it and painted the browser's broken-image glyph over the
+ * board. Nothing can be magnified that did not load, so remember the failure
+ * and show no overlay at all. */
+const imgBroken = reactive(new Set<string>())
+/* A localized face the host does not have is magnified as the English one at
+ * the same path; only when that fails too is nothing shown. */
+const imgRedirect = reactive(new Map<string, string>())
+const resolveRedirect = (url: string) => {
+  let target = url
+  for (let hops = 0; hops < 4 && imgRedirect.has(target); hops++) target = imgRedirect.get(target)!
+  return target
+}
 const loadAR = (url: string) => {
-  if (!url || imgARCache.has(url)) return
+  if (!url || imgARCache.has(url) || imgBroken.has(url) || imgRedirect.has(url)) return
   const i = new Image()
   i.decoding = 'async'
   i.onload = () => imgARCache.set(url, i.naturalWidth / i.naturalHeight)
+  i.onerror = () => {
+    const english = withoutLanguageRoot(url)
+    if (english !== url) {
+      imgRedirect.set(url, english)
+      loadAR(english)
+    } else {
+      imgBroken.add(url)
+    }
+  }
   i.src = url
 }
 
@@ -50,12 +111,14 @@ type Pct = { top: number; left: number }
 
 const store = useDbCardStore()
 const debug = useDebug()
-const { t } = useI18n()
 
 const cardOverlay = ref<HTMLElement | null>(null)
 const hoveredElement = ref<HTMLElement | null>(null)
 const isMobile = ref(false)
 const overPopover = computed(() => !!hoveredElement.value?.closest('.v-popper__popper'))
+/* A modal whose whole point is showing cards sits on the modal layer, which
+ * outranks the preview. Such a modal marks itself and the preview clears it. */
+const overModal = computed(() => !!hoveredElement.value?.closest('[data-card-overlay-above]'))
 
 const playabilityData = ref<PlayabilityResponse | null>(null)
 let playabilityTimer: number | null = null
@@ -67,12 +130,6 @@ type CosmicEmissaryTimerContext = {
   playerId: string
 }
 let cosmicEmissaryTimerContext: CosmicEmissaryTimerContext | null = null
-type CosmicEmissaryPrompt = {
-  gameId: string
-  playerId: string
-  agendaImage: string | null
-}
-const cosmicEmissaryPrompt = ref<CosmicEmissaryPrompt | null>(null)
 const COSMIC_EMISSARY_CARD_CODES = new Set([
   '10662a',
   '10662b',
@@ -97,33 +154,6 @@ const cosmicEmissaryData = (el: HTMLElement | null | undefined): CosmicEmissaryT
 
 const sameCosmicEmissaryContext = (a: CosmicEmissaryTimerContext | null, b: CosmicEmissaryTimerContext | null) =>
   !!a && !!b && a.gameId === b.gameId && a.playerId === b.playerId
-
-const currentCosmicEmissaryAgendaImage = (): string | null => {
-  const agendaCard = document.querySelector<HTMLImageElement>('.agenda-card img.card--agenda')
-  const src = agendaCard?.src
-  if (!src) return null
-
-  const match = src.match(/^(.*\/cards\/)(\d+)b(\.avif(?:\?.*)?)$/)
-  if (!match) return src
-
-  const [, prefix, code, suffix] = match
-  return `${prefix}${code}${suffix}`
-}
-
-function showCosmicEmissaryPrompt(gameId: string, playerId: string) {
-  cosmicEmissaryPrompt.value = {
-    gameId,
-    playerId,
-    agendaImage: currentCosmicEmissaryAgendaImage(),
-  }
-}
-
-function confirmCosmicEmissaryPrompt() {
-  const prompt = cosmicEmissaryPrompt.value
-  if (!prompt) return
-  debug.send(prompt.gameId, { tag: 'KonamiCode', contents: prompt.playerId })
-  cosmicEmissaryPrompt.value = null
-}
 
 watch(hoveredElement, (el) => {
   playabilityData.value = null
@@ -170,6 +200,22 @@ updateIsMobile()
 onMounted(() => mq.addEventListener?.('change', updateIsMobile))
 onUnmounted(() => mq.removeEventListener?.('change', updateIsMobile))
 
+/* Both of these decide how much of the overlay fits, so they have to be
+   reactive rather than read off `window` inside a computed. */
+const panelStacked = ref(window.matchMedia(PANEL_STACKS_BELOW_CARD).matches)
+const stackMq = window.matchMedia(PANEL_STACKS_BELOW_CARD)
+const updatePanelStacked = () => (panelStacked.value = stackMq.matches)
+const viewportH = ref(window.innerHeight)
+const updateViewportH = () => (viewportH.value = window.innerHeight)
+onMounted(() => {
+  stackMq.addEventListener?.('change', updatePanelStacked)
+  window.addEventListener('resize', updateViewportH)
+})
+onUnmounted(() => {
+  stackMq.removeEventListener?.('change', updatePanelStacked)
+  window.removeEventListener('resize', updateViewportH)
+})
+
 /* =============================================================================
  * Pointer/hover handling
  * ========================================================================== */
@@ -184,6 +230,16 @@ let dragActive = false
 const lastPointer = ref<{ clientX: number; clientY: number } | null>(null)
 
 const clearTimer = (t: number | null) => (t !== null ? (clearTimeout(t), null) : null)
+
+// A card image is natively draggable, so a click-and-drag on one starts an HTML5
+// drag even where nothing accepts the drop. `dragend` is not guaranteed to come
+// back: it never fires if a game update unmounts the source card mid-drag, or if
+// the drop lands outside the window. Treat `dragActive` as evidence rather than
+// state -- the browser suppresses mouse events for the whole native drag, so any
+// buttonless one proves the drag is over.
+const endDragIfIdle = (e: MouseEvent) => {
+  if (dragActive && e.buttons === 0) dragActive = false
+}
 
 const targetFromEvent = (e: Event): HTMLElement | null => {
   const raw = e.target as HTMLElement | null
@@ -213,19 +269,68 @@ const targetFromEvent = (e: Event): HTMLElement | null => {
       && clientX <= rect.right
       && clientY >= rect.top
       && clientY <= rect.bottom
+      && !clippedAt(el, clientX, clientY)
   }) ?? null
+}
+
+/* Whether an ancestor's clipping means nothing is drawn there.
+
+This scan works on layout rects, and `overflow: hidden` does not change those:
+a card strip clipped to one row still lays out the rows beneath it, and those
+cards keep full-size rects behind whatever is painted below the strip. Without
+this, pointing at the page under a clipped strip found a card nobody can see
+and opened its overlay. Hit testing gets this right on its own -- the fallback
+exists for transformed cards, whose ancestors do not clip, so they are
+unaffected. */
+const clippedAt = (el: HTMLElement, x: number, y: number): boolean => {
+  for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+    const { overflowX, overflowY } = getComputedStyle(parent)
+    if (overflowX === 'visible' && overflowY === 'visible') continue
+    const rect = parent.getBoundingClientRect()
+    if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return true
+  }
+  return false
 }
 
 const queueHover = (el: HTMLElement) => {
   hoverTimer = clearTimer(hoverTimer)
   const delay = el.dataset.delay ? parseInt(el.dataset.delay, 10) : 0
+  // Probe before the overlay opens rather than after, so a card whose art is
+  // missing is already known broken by the time `card` is read.
+  const probe = getImage(el)
+  if (probe) loadAR(probe)
   hoverTimer = window.setTimeout(() => {
     hoveredElement.value = el
     canDisablePress = true
   }, delay)
 }
 
+/* Un-watermarking a card costs a fetch and a pixel pass, and doing that at the
+ * moment someone hovers is the one time it is visible. The cards on the table
+ * are reversed ahead of the ask instead, on idle time. Moving the pointer is
+ * the cue -- it means someone is playing, and it costs nothing to listen for,
+ * where a MutationObserver over the whole board would not be. */
+let lastSweep = 0
+const sweepVisibleCards = () => {
+  lastSweep = Date.now()
+  const urls: string[] = []
+  for (const img of document.querySelectorAll('img')) {
+    const src = img.currentSrc || img.src
+    if (!src) continue
+    const r = img.getBoundingClientRect()
+    if (r.width === 0 || r.bottom < 0 || r.top > window.innerHeight) continue
+    urls.push(src)
+  }
+  warmCards(urls)
+}
+
+const maybeSweep = () => {
+  if (Date.now() - lastSweep > 3000) sweepVisibleCards()
+}
+
 const onMouseOver = (e: MouseEvent) => {
+  endDragIfIdle(e)
+  maybeSweep()
   if (currentPointerType === 'touch' || dragActive) return
   lastPointer.value = { clientX: e.clientX, clientY: e.clientY }
   const el = targetFromEvent(e)
@@ -245,6 +350,7 @@ const onMouseLeave = () => {
 
 const onPointerDown = (e: PointerEvent) => {
   currentPointerType = e.pointerType
+  dragActive = false
   if (e.pointerType === 'touch') {
     const el = targetFromEvent(e)
     if (!el) return
@@ -254,6 +360,7 @@ const onPointerDown = (e: PointerEvent) => {
 }
 
 const onPointerMove = (e: PointerEvent) => {
+  endDragIfIdle(e)
   currentPointerType = e.pointerType
   lastPointer.value = { clientX: e.clientX, clientY: e.clientY }
   if (e.pointerType === 'touch') {
@@ -264,7 +371,11 @@ const onPointerMove = (e: PointerEvent) => {
   }
 }
 
-const onPointerUp = () => {
+const onPointerUp = (e: PointerEvent) => {
+  // A control layered on top of a card can change which face that card shows (the
+  // act/agenda stack popover's flip button). Clicking it must leave the overlay up,
+  // otherwise every click after the first dismisses it.
+  if ((e.target as HTMLElement | null)?.closest?.('[data-keep-card-overlay]')) return
   if (canDisablePress) {
     canDisablePress = false
   } else {
@@ -274,12 +385,12 @@ const onPointerUp = () => {
 }
 
 const clearOverlay = () => {
+  canDisablePress = false
   hoverTimer = clearTimer(hoverTimer)
   pressTimer = clearTimer(pressTimer)
   playabilityTimer = clearTimer(playabilityTimer)
   cosmicEmissaryTimer = clearTimer(cosmicEmissaryTimer)
   cosmicEmissaryTimerContext = null
-  cosmicEmissaryPrompt.value = null
   hoveredElement.value = null
 }
 
@@ -299,6 +410,8 @@ const onOverlayContextMenu = (e: MouseEvent) => {
 }
 
 onMounted(() => {
+  /* The board is still filling in on mount, so the first sweep waits for it. */
+  window.setTimeout(sweepVisibleCards, 1500)
   document.addEventListener('pointerdown', onPointerDown, { passive: true })
   document.addEventListener('pointermove', onPointerMove, { passive: true })
   document.addEventListener('pointerup', onPointerUp, { passive: true })
@@ -352,29 +465,57 @@ const getImage = (el: HTMLElement, depth = 0): string | null => {
   return el.dataset.image ?? null
 }
 
-const card = computed<string | null>(() => (hoveredElement.value ? getImage(hoveredElement.value) : null))
+// getImage and the class/dataset readers below pull straight off the DOM, which is
+// not a reactive source: a card that changes face under a stationary cursor (the
+// act/agenda stack popover's flip button) left the overlay on the old image. Bump a
+// counter whenever the hovered element's own attributes change and depend on it.
+const hoveredVersion = ref(0)
+let hoveredObserver: MutationObserver | null = null
+watch(hoveredElement, (el) => {
+  hoveredObserver?.disconnect()
+  hoveredObserver = null
+  hoveredVersion.value++
+  if (!el) return
+  hoveredObserver = new MutationObserver(() => { hoveredVersion.value++ })
+  hoveredObserver.observe(el, {
+    attributes: true,
+    attributeFilter: ['src', 'style', 'class', 'data-image', 'data-image-id', 'data-card-code', 'data-errata', 'data-sideways'],
+  })
+})
+onUnmounted(() => { hoveredObserver?.disconnect(); hoveredObserver = null })
+
+const card = computed<string | null>(() => {
+  void hoveredVersion.value
+  const raw = hoveredElement.value ? getImage(hoveredElement.value) : null
+  const src = raw ? resolveRedirect(raw) : null
+  // Every part of the overlay hangs off this, so a URL known to 404 turns the
+  // whole magnifier off rather than framing a broken image. See `imgBroken`.
+  return src && imgBroken.has(src) ? null : src
+})
 const overlayCardCode = computed<string | null>(() => {
+  void hoveredVersion.value
   const el = hoveredElement.value
   if (!el) return null
   const direct = normalizedCardCode(el.dataset.cardCode ?? el.dataset.imageId)?.replace(/b$/, '')
-  // Homebrew definitions are not served by the single-card endpoint.
-  if (direct) return direct.startsWith(':') ? null : direct
+  // Homebrew and custom definitions are not served by the single-card endpoint.
+  if (direct) return hasEngineCardDef(direct) ? direct : null
 
   const image = card.value
   // A homebrew image path ends in /cards/<local code>, which otherwise looks
   // like an official card code to the fallback matcher below.
   if (!image || image.includes('/homebrew/')) return null
 
-  const match = image.match(/\/cards\/c?(\d+)b?\.(?:avif|jpg|jpeg|png|webp)(?:\?.*)?$/i)
-  return match?.[1] ?? null
+  const match = image.match(/\/cards\/c?(\d+b?)\.(?:avif|jpg|jpeg|png|webp)(?:\?.*)?$/i)
+  return match ? originalArt(match[1]).replace(/b$/, '') : null
 })
 /* Card-def errata covers a whole card, but some errata only applies to one face —
  * and the overlay resolves both faces to the same card def. A `data-errata`
  * attribute lets whichever component knows which side is showing supply the text
  * for just that side; it wins over the card def's own errata. */
-const cardErrata = computed<string | null>(
-  () => hoveredElement.value?.dataset.errata ?? overlayCardDef.value?.errata ?? null
-)
+const cardErrata = computed<string | null>(() => {
+  void hoveredVersion.value
+  return hoveredElement.value?.dataset.errata ?? overlayCardDef.value?.errata ?? null
+})
 
 watch(overlayCardCode, async (code) => {
   overlayCardDef.value = null
@@ -392,10 +533,17 @@ watch(overlayCardCode, async (code) => {
   }
 })
 
-const upsideDown = computed<boolean>(() => hoveredElement.value?.classList.contains('Reversed') ?? false)
-const reversed = computed<boolean>(() => hoveredElement.value?.classList.contains('reversed') ?? false)
+const upsideDown = computed<boolean>(() => {
+  void hoveredVersion.value
+  return hoveredElement.value?.classList.contains('Reversed') ?? false
+})
+const reversed = computed<boolean>(() => {
+  void hoveredVersion.value
+  return hoveredElement.value?.classList.contains('reversed') ?? false
+})
 
 const sideways = computed<boolean>(() => {
+  void hoveredVersion.value
   const el = hoveredElement.value
   if (!el) return false
 
@@ -413,6 +561,19 @@ const sideways = computed<boolean>(() => {
   // fall back to natural aspect for dataset image
   const url = el.dataset.image ?? (el.dataset.imageId ? cardImg(el.dataset.imageId) : null)
   if (url) {
+    /* An <img> already showing that same picture knows its own shape now; the
+       cache below only answers on a later tick, because it re-loads the URL
+       through a fresh Image(). That tick is visible: the overlay opened
+       portrait and snapped to landscape on the first hover of every
+       investigator. Guarded on the src matching, since a card showing one face
+       can have the overlay resolve to the other. */
+    if (
+      el instanceof HTMLImageElement
+      && el.naturalWidth > 0
+      && el.getAttribute('src') === url
+    ) {
+      return el.naturalWidth > el.naturalHeight
+    }
     const ar = imgARCache.get(url)
     if (ar != null) return ar > 1
   }
@@ -430,14 +591,27 @@ watch(card, (src) => { if (src) loadAR(src) })
 const overlayPosition = ref<{ top: number; left: number }>({ top: 0, left: 0 })
 let posRAF: number | null = null
 
+const cardHeight = computed(() => (sideways.value ? OVERLAY_W : Math.round(OVERLAY_W / CARD_RATIO)))
+
 const getPosition = (el: HTMLElement): { top: number; left: number } => {
   const rect = el.getBoundingClientRect()
   const width = sideways.value ? OVERLAY_W / CARD_RATIO : OVERLAY_W
-  const height = sideways.value ? OVERLAY_W : Math.round(OVERLAY_W / CARD_RATIO)
+  /* The CARD's height, not the overlay's. The magnified card is the thing
+     being looked at, and it belongs beside the card it came from -- so a
+     modifier panel too long to fit cuts itself off against this placement
+     (`magnifierMaxRows`) rather than shifting the card up the screen. */
+  const height = cardHeight.value
 
   const gap = 2
   const hasCust = !!customizationsCard.value
-  const totalWidth = hasCust ? (width * 2 + gap) : width
+  /* A customizable card draws its customization sheet beside itself, and the
+     modifier panel is a third column after both. All of it has to be in the
+     width, or the right-edge clamp below puts the tail off-screen -- it was
+     measuring the cards only, so the panel always hung over by its own
+     width. */
+  const panelWidth =
+    modifierRows.value.length > 0 && !panelStacked.value ? MODIFIER_PANEL_W + MODIFIER_PANEL_GAP : 0
+  const totalWidth = (hasCust ? width * 2 + gap : width) + panelWidth
 
   if (el.dataset.overlayPosition === 'cursor-right' && lastPointer.value) {
     const cursorGap = 18
@@ -455,10 +629,13 @@ const getPosition = (el: HTMLElement): { top: number; left: number } => {
   const bottom = top + height
   const newTop = Math.max(0, bottom > window.innerHeight ? rect.bottom - height + window.scrollY - 40 : top)
 
+  const viewportPad = 10
   const rightSide = rect.left + window.scrollX + rect.width + 10
-  return (rightSide + totalWidth >= window.innerWidth)
-    ? { top: newTop, left: rect.left - totalWidth - 10 }
-    : { top: newTop, left: rightSide }
+  if (rightSide + totalWidth < window.innerWidth) return { top: newTop, left: rightSide }
+  return {
+    top: newTop,
+    left: Math.max(window.scrollX + viewportPad, rect.left - totalWidth - 10),
+  }
 }
 
 watch([hoveredElement, sideways], ([el]) => {
@@ -543,6 +720,52 @@ const checkmarks = computed<Checkmark[] | null>(() => {
 const spentKeys = computed<ArkhamKey[]>(() => jsonDs<ArkhamKey[]>('spentKeys'))
 const overlay = ds('overlay')
 
+/* Modifiers travel on the hovered card's `data-modifiers` because this overlay
+ * is global -- mounted once per view, with no game to read. Hover on a desktop
+ * and the existing 200ms long press on a touch screen both land here, so the
+ * full list needs no gesture of its own. */
+const modifierRows = computed<ModifierRow[]>(() => wireModifierRows(jsonDs<WireModifier[]>('modifiers')))
+const modifierStats = computed<StatReading[]>(() => jsonDs<StatReading[]>('stats'))
+
+/* Rows the panel may draw before it cuts the list off -- see the constants.
+ *
+ * Measured from where the overlay already is down to the bottom of the window,
+ * because the panel takes the placement as given: the card sits beside the
+ * card it magnifies, and a long list is cut to the room that leaves rather
+ * than pushing the card somewhere else to make space for itself.
+ *
+ * Walked the way the panel will draw it, rather than divided by an average
+ * row: each group pays for its heading before its first row, and how the rows
+ * fall into groups is known here. Stacked under the card the panel gets only
+ * what the card leaves; beside it, everything below the overlay's top edge. */
+const magnifierMaxRows = computed(() => {
+  const rowPx = panelStacked.value ? MAGNIFIER_ROW_PX_STACKED : MAGNIFIER_ROW_PX
+  const stacked = panelStacked.value ? cardHeight.value + MODIFIER_PANEL_GAP : 0
+  /* On a touch screen the overlay ignores this placement and centres itself
+     (`.isMobile` below), so there it has the whole window to work with. */
+  const top = isMobile.value ? 0 : Math.max(0, overlayPosition.value.top - window.scrollY)
+  let left =
+    viewportH.value
+    - top
+    - stacked
+    - MAGNIFIER_CHROME_PX
+    - modifierStats.value.length * MAGNIFIER_STAT_PX
+
+  let rows = 0
+  for (const section of groupModifierRows(modifierRows.value)) {
+    left -= MAGNIFIER_HEADING_PX
+    for (let i = 0; i < section.rows.length && left >= rowPx; i++) {
+      left -= rowPx
+      rows++
+    }
+  }
+  /* Zero is a real answer, and the panel is left out entirely for it: under a
+     card low on a narrow window there is no room to cut a list down TO, and a
+     panel that only fits by hanging off the bottom is the thing being fixed.
+     The card's own pip still has all of it. */
+  return Math.min(MAGNIFIER_MAX_ROWS, rows)
+})
+
 const tarot = computed<boolean>(() => !!hoveredElement.value?.classList.contains('tarot-card'))
 
 // numeric damage/horror parsed from data-* (so "0" doesn't render)
@@ -610,13 +833,32 @@ const additionalCard = computed<string | null>(() => {
   return imgsrc(`cards/${cardCode.value}b.avif`)
 })
 
+/* The CDN serves card faces with a watermark across them; this is the same
+ * picture with it taken back off. Everything downstream still reads `card` --
+ * these are only what gets drawn. The customization sheets are never marked. */
+const cardImage = useUnwatermarked(card)
+const additionalCardImage = useUnwatermarked(additionalCard)
+
+// A later taboo can mutate a card without touching its customizable sheet -- Taboo 24
+// only changed Power Word's test difficulty, which lives on the front. Point those
+// variants at the sheet from the taboo that last changed it.
+const customizationSheetVariants: Record<string, string> = {
+  '09081_Mutated24': '_Mutated21',
+}
+
+const customizationSheetVariant = computed<string>(() => {
+  const variant = customizationVariant.value
+  if (!variant || !cardCode.value) return variant
+  return customizationSheetVariants[`${cardCode.value}${variant}`] ?? variant
+})
+
 const customizationsCard = computed<string | null>(() => {
   if (!cardCode.value) return null
   if (!allCustomizations.has(cardCode.value)) return null
   // Chained sheets (Runic Axe) ship as .avif; base and mutated sheets as .jpg.
   const chained = hoveredElement.value?.dataset?.chained
   if (chained) return imgsrc(`customizations/${cardCode.value}_${chained}.avif`)
-  return imgsrc(`customizations/${cardCode.value}${customizationVariant.value}.jpg`)
+  return imgsrc(`customizations/${cardCode.value}${customizationSheetVariant.value}.jpg`)
 })
 
 /* =============================================================================
@@ -664,6 +906,17 @@ const customizationSkills = computed<string[]>(() => {
   const out: string[] = []
   for (const [, [, arr]] of customizations.value) {
     arr.forEach(a => { if (a.tag === 'ChosenSkill') out.push(`skill-${cardCode.value}-${a.contents}`) })
+  }
+  return out
+})
+
+// Each ChosenIndex as [customization row, chosen index]. The row is needed because
+// the index means nothing on its own -- see DOMINANCE_SLOT_ORDER below.
+const customizationIndexes = computed<[number, number][]>(() => {
+  if (!cardCode.value || !customizations.value) return []
+  const out: [number, number][] = []
+  for (const [row, [, arr]] of customizations.value) {
+    arr.forEach(a => { if (a.tag === 'ChosenIndex') out.push([row, Number(a.contents)]) })
   }
   return out
 })
@@ -908,6 +1161,33 @@ const skillItems = computed<SkillRender[]>(() => {
   })
 })
 
+/** ---------- "(circle one)" rings (09080 Summoned Servitor, Dominance) ----------
+ * Same wash-and-ring treatment as Living Ink's skill circles above, stretched to
+ * an ellipse because the thing circled is a word rather than an icon. */
+/* The sheet prints "(circle one): arcane / ally", but ChosenIndex is an index into
+ * the card's PRINTED SLOT order, which is the other way round -- the same trap that
+ * made the engine free the wrong slot (#6016). Resolve the index to a slot name
+ * first, then look the word up by name, so the two orders can never be confused. */
+const DOMINANCE_ROW = 5
+const DOMINANCE_SLOT_ORDER = ['ally', 'arcane'] as const
+const DOMINANCE_WORDS: Record<string, LabelGeom> = {
+  arcane: { top: 69.5, left: 36.2, width: 12.0, height: 3.6 },
+  ally:   { top: 69.5, left: 49.8, width: 7.1,  height: 3.6 },
+}
+
+type ChoiceRing = { cx: number; cy: number; rx: number; ry: number; name: string }
+const choiceRings = computed<ChoiceRing[]>(() => {
+  if (cardCode.value !== '09080') return []
+  return customizationIndexes.value.flatMap(([row, n]) => {
+    if (row !== DOMINANCE_ROW) return []
+    const slot = DOMINANCE_SLOT_ORDER[n]
+    const geom = slot ? DOMINANCE_WORDS[slot] : undefined
+    if (!geom) return []
+    const px = rectFromPct(geom)
+    return [{ cx: px.x + px.w / 2, cy: px.y + px.h / 2, rx: px.w / 2, ry: px.h / 2, name: slot }]
+  })
+})
+
 /* =============================================================================
  * ArkhamDB fallback text (localization overlay)
  * ========================================================================== */
@@ -949,6 +1229,7 @@ const TOKEN_MAP: Record<string, string> = {
   '[bless]': '<span class="bless-icon"></span>',
   '[curse]': '<span class="curse-icon"></span>',
   '[frost]': '<span class="frost-icon"></span>',
+  '[blood]': '<span class="blood-icon"></span>',
   '[per_investigator]': '<span class="per-player"></span>',
   '[seal_a]': '<span class="seal-a-icon"></span>',
   '[seal_b]': '<span class="seal-b-icon"></span>',
@@ -1018,21 +1299,7 @@ const getCardFlavor = (dbCard: ArkhamDBCard, needBack: boolean): string | null =
 const getCardCustomizationText = (dbCard: ArkhamDBCard): string | null =>
   (!card.value || isLocalized(card.value)) ? null : replaceText(dbCard.customization_text || '')
 
-watchEffect(() => {
-  dbCardName.value = dbCardTypeName.value = dbCardFactionName.value = dbCardFactionCode.value = dbCardTraits.value = dbCardText.value = dbCardCustomizationText.value = dbCardFlavor.value = ''
-  const src = card.value
-  if (!src) return
-  const m = src.match(/(\d+b?)(_.*)?\.avif$/)
-  if (!m) return
-  const code = m[1]
-  const tabooSuffix = m[2]
-  const language = localStorage.getItem('language') || 'en'
-  if (imgsrc(`cards/${m[0]}`).includes(language)) return
-
-  const dbCard = store.getDbCard(code)
-  if (!dbCard) return
-  const needBack = dbCard.code !== code
-
+const applyDbCard = (dbCard: ArkhamDBCard, needBack: boolean, tabooSuffix: string | undefined) => {
   const name = getCardName(dbCard, needBack)
   const type = getCardTypeName(dbCard)
   const faction = getCardFactionName(dbCard)
@@ -1050,6 +1317,52 @@ watchEffect(() => {
   dbCardText.value = text ?? ''
   dbCardFlavor.value = flavor ?? ''
   dbCardCustomizationText.value = cust ?? ''
+}
+
+/* We reached `front` through the `<code>b` alias, so the hovered face is a back, and a
+ * single-sided record carries no back_* fields describing it. Ask the engine whether
+ * that face is a card in its own right: each Masked Carnevale-Goer is the back of a
+ * different Carnevale enemy, so describing it with the front would give away which
+ * enemy is hiding there -- look up the record filed under the face's own name instead.
+ * When the engine has no def for the face it is only the front's back art (Atlach-Nacha's
+ * spinner face, Hank Samson's transformed face), and the front does describe it. */
+const resolveHiddenFace = async (src: string, code: string, front: ArkhamDBCard, tabooSuffix: string | undefined) => {
+  let faceDef: CardDef | null
+  if (cardDefCache.has(code)) {
+    faceDef = cardDefCache.get(code) ?? null
+  } else {
+    try {
+      faceDef = await fetchCard(code)
+    } catch {
+      faceDef = null
+    }
+    cardDefCache.set(code, faceDef)
+  }
+
+  if (card.value !== src) return
+  if (!faceDef) return applyDbCard(front, false, tabooSuffix)
+
+  const face = store.getDbCardByRealName(faceDef.name.title)
+  if (face) applyDbCard(face, false, tabooSuffix)
+}
+
+watchEffect(() => {
+  dbCardName.value = dbCardTypeName.value = dbCardFactionName.value = dbCardFactionCode.value = dbCardTraits.value = dbCardText.value = dbCardCustomizationText.value = dbCardFlavor.value = ''
+  const src = card.value
+  if (!src) return
+  const m = src.match(/(\d+b?)(_.*)?\.avif$/)
+  if (!m) return
+  const code = originalArt(m[1])
+  const tabooSuffix = m[2]
+  const language = localStorage.getItem('language') || 'en'
+  if (imgsrc(`cards/${m[0]}`).includes(language)) return
+
+  const dbCard = store.getDbCard(code)
+  if (!dbCard) return
+  const needBack = dbCard.code !== code
+  if (needBack && !dbCard.double_sided) return void resolveHiddenFace(src, code, dbCard, tabooSuffix)
+
+  applyDbCard(dbCard, needBack, tabooSuffix)
 })
 </script>
 
@@ -1059,11 +1372,11 @@ watchEffect(() => {
       class="card-overlay"
       ref="cardOverlay"
       :style="{ top: overlayPosition.top + 'px', left: overlayPosition.left + 'px'}"
-      :class="{ sideways, tarot, isMobile, overPopover }"
+      :class="{ sideways, tarot, isMobile, overPopover, overModal }"
     >
     <div class="card-image">
       <svg
-        v-if="card"
+        v-if="cardImage"
         class="card-svg"
         :viewBox="viewBox"
         :width="svgWidth"
@@ -1073,7 +1386,7 @@ watchEffect(() => {
       >
         <g :transform="groupTransform" :data-pc="playingCardOverlay">
           <image
-            :href="card"
+            :href="cardImage"
             x="0" y="0"
             :width="sideways ? viewH : VIEW_W"
             :height="sideways ? VIEW_W : viewH"
@@ -1142,10 +1455,10 @@ watchEffect(() => {
         </g>
       </svg>
 
-      <font-awesome-icon v-if="isSpirit && card" :icon="['fas', 'ghost']" class="spirit-icon" />
+      <font-awesome-icon v-if="isSpirit && cardImage" :icon="['fas', 'ghost']" class="spirit-icon" />
 
       <svg
-        v-if="additionalCard"
+        v-if="additionalCardImage"
         class="card-svg customizations-svg"
         :width="svgWidth"
         :height="svgHeight"
@@ -1155,7 +1468,7 @@ watchEffect(() => {
       >
         <g :transform="groupTransform">
           <image
-            :href="additionalCard"
+            :href="additionalCardImage"
             x="0" y="0"
             :width="sideways ? viewH : VIEW_W"
             :height="sideways ? VIEW_W : viewH"
@@ -1219,6 +1532,10 @@ watchEffect(() => {
           <template v-for="s in skillItems" :key="`skill-09079-${s.name}`">
             <circle :cx="s.cx" :cy="s.cy" :r="s.r" fill="rgba(0,0,0,0.4)" stroke="var(--neutral-extra-dark)" stroke-width="2" />
           </template>
+
+          <template v-for="c in choiceRings" :key="`choice-${cardCode}-${c.name}`">
+            <ellipse :cx="c.cx" :cy="c.cy" :rx="c.rx" :ry="c.ry" fill="rgba(0,0,0,0.4)" stroke="var(--neutral-extra-dark)" stroke-width="2" />
+          </template>
         </g>
       </svg>
 
@@ -1254,11 +1571,17 @@ watchEffect(() => {
       </div>
     </div>
 
+    <!-- Read-only: the overlay is pointer-events:none, and a hoverable source
+         thumbnail here would re-target the magnifier at that card. -->
+    <div class="card-modifiers" v-if="modifierRows.length > 0 && magnifierMaxRows > 0">
+      <ModifierPanel :rows="modifierRows" :stats="modifierStats" :max-rows="magnifierMaxRows" />
+    </div>
+
     <span class="swarm" v-if="swarm"><BugAntIcon aria-hidden="true" /></span>
     <span class="fight" v-if="fight">{{ fight }}</span>
     <span class="health" v-if="health">{{ health }}</span>
     <span class="evade" v-if="evade">{{ evade }}</span>
-    <span class="victory" v-if="victory">Victory {{ victory }}.</span>
+    <span class="victory" v-if="victory">{{ $t('gameUi.victory', { victory }) }}</span>
     <span class="keywords" v-if="keywords">{{ keywords }}.</span>
     <PoolItem class="depth" v-if="depth" type="resource" :amount="depth" />
 
@@ -1266,9 +1589,17 @@ watchEffect(() => {
       <KeyToken v-for="k in spentKeys" :key="keyToId(k)" :keyToken="k" @choose="() => {}"/>
     </div>
 
-    <div class="card-data" v-if="dbCardCustomizationText">
-      <p v-if="dbCardName"><b>{{ dbCardName }}</b></p>
-      <p v-if="dbCardCustomizationText" v-html="dbCardCustomizationText" style="font-size: 0.85em;"></p>
+    <div
+      class="card-data card-data-customization"
+      v-if="dbCardCustomizationText"
+      :class="{ [`faction-${dbCardFactionCode || 'neutral'}`]: true }"
+    >
+      <div class="card-data-header">
+        <p v-if="dbCardName"><b>{{ dbCardName }}</b></p>
+      </div>
+      <div class="card-data-body">
+        <p v-html="dbCardCustomizationText"></p>
+      </div>
     </div>
 
     <div v-if="playabilityData && debug.active" class="playability-panel">
@@ -1286,25 +1617,6 @@ watchEffect(() => {
         </li>
       </ul>
     </div>
-    </div>
-  </Teleport>
-  <Teleport to="body">
-    <div v-if="cosmicEmissaryPrompt" class="cosmic-emissary-prompt-backdrop">
-      <div class="cosmic-emissary-prompt" role="dialog" aria-modal="true" aria-labelledby="cosmic-emissary-prompt-title">
-        <img
-          v-if="cosmicEmissaryPrompt.agendaImage"
-          class="cosmic-emissary-prompt__agenda"
-          :src="cosmicEmissaryPrompt.agendaImage"
-          :alt="t('theFeastOfHemlockVale.fateOfTheVale.cosmicEmissary.prompt.agendaAlt')"
-        />
-        <div class="cosmic-emissary-prompt__body">
-          <h2 id="cosmic-emissary-prompt-title">{{ t('theFeastOfHemlockVale.fateOfTheVale.cosmicEmissary.prompt.title') }}</h2>
-          <p>{{ t('theFeastOfHemlockVale.fateOfTheVale.cosmicEmissary.prompt.body') }}</p>
-          <div class="cosmic-emissary-prompt__actions">
-            <button type="button" class="cosmic-emissary-prompt__confirm" @click="confirmCosmicEmissaryPrompt">{{ t('theFeastOfHemlockVale.fateOfTheVale.cosmicEmissary.prompt.continue') }}</button>
-          </div>
-        </div>
-      </div>
     </div>
   </Teleport>
 </template>
@@ -1426,7 +1738,7 @@ watchEffect(() => {
   font-family: serif;
   flex: 1;
   padding: 15px;
-  background-color: rgba(212, 212, 212, 0.85);
+  background-color: rgba(212, 212, 212, 0.96);
   border-bottom-left-radius: 12px;
   border-bottom-right-radius: 12px;
 }
@@ -1461,6 +1773,18 @@ watchEffect(() => {
   font-style: italic;
 }
 
+/* Customization sheets run longer than card text, and the overlay is
+   pointer-events: none, so a scrollbar would be unusable -- grow instead. */
+.card-data-customization {
+  align-self: flex-start;
+  height: auto;
+  aspect-ratio: auto;
+}
+
+.card-data-customization .card-data-body {
+  font-size: 0.8em;
+}
+
 .card-overlay {
   position: absolute;
   z-index: var(--z-card-hover-overlay);
@@ -1472,8 +1796,52 @@ watchEffect(() => {
   pointer-events: none;
   animation: fadeIn 0.5s;
 }
+/* A third column beside the card and its text, so the magnified card keeps its
+   full size and the list grows downward instead of over it. */
+.card-modifiers {
+  align-self: flex-start;
+  width: 236px;
+  max-width: 44vw;
+  margin-left: 4px;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(14, 15, 19, 0.93);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 1px 1px 6px rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+
+  /* No max-height here, and nothing to scroll: the list is cut to a counted
+     number of rows before it is drawn (`magnifierMaxRows`), because a cap on
+     this copy of the panel can only hide rows -- the overlay around it is
+     pointer-events: none, so its scrollbar can never be used. */
+  :deep(.modifier-panel__body) {
+    overflow: hidden;
+  }
+}
+
+/* On a phone the card already fills the width, so the list goes under it. */
+@media (max-width: 800px) {
+  .card-overlay {
+    flex-wrap: wrap;
+    /* The panel below takes its width from this one, and `width: max-content`
+       let it resolve wider than the screen -- which grows the document
+       sideways, the same way an over-long list grew it downwards. */
+    max-width: calc(100vw - 20px);
+  }
+
+  .card-modifiers {
+    width: 100%;
+    max-width: none;
+    margin-left: 0;
+    margin-top: 4px;
+  }
+}
+
 .card-overlay.overPopover {
   z-index: var(--z-card-hover-overlay-over-popover);
+}
+.card-overlay.overModal {
+  z-index: var(--z-card-hover-overlay-over-modal);
 }
 
 .card-overlay.sideways {
@@ -1612,78 +1980,4 @@ watchEffect(() => {
 .check-body { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .check-name { word-break: break-word; }
 .check-detail { font-style: italic; color: #ffb74d; word-break: break-word; }
-
-.cosmic-emissary-prompt-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: var(--z-modal-overlay);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(0, 0, 0, 0.65);
-}
-
-.cosmic-emissary-prompt {
-  display: flex;
-  gap: 18px;
-  max-width: min(760px, 100%);
-  padding: 18px;
-  border: 1px solid rgba(79, 224, 214, 0.65);
-  border-radius: 14px;
-  background: linear-gradient(135deg, rgba(5, 29, 35, 0.98), rgba(12, 75, 82, 0.98));
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.7), 0 0 28px rgba(79, 224, 214, 0.38);
-  color: #d8fffb;
-}
-
-.cosmic-emissary-prompt__agenda {
-  width: min(280px, 34vw);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
-}
-
-.cosmic-emissary-prompt__body {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  max-width: 360px;
-  font-family: Arial, sans-serif;
-}
-
-.cosmic-emissary-prompt__body h2 {
-  margin: 0 0 10px;
-  font-family: Teutonic, Georgia, serif;
-  font-size: 1.7rem;
-  color: #bffff8;
-}
-
-.cosmic-emissary-prompt__body p {
-  margin: 0;
-  line-height: 1.45;
-}
-
-.cosmic-emissary-prompt__actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-  margin-top: 18px;
-}
-
-.cosmic-emissary-prompt__actions button {
-  padding: 8px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  border-radius: 8px;
-  color: white;
-  cursor: pointer;
-}
-
-.cosmic-emissary-prompt__confirm {
-  background: rgba(12, 112, 119, 0.95);
-  box-shadow: 0 0 12px rgba(79, 224, 214, 0.28);
-}
-
-@media (max-width: 650px) {
-  .cosmic-emissary-prompt { flex-direction: column; align-items: center; }
-  .cosmic-emissary-prompt__agenda { width: min(280px, 72vw); }
-}
 </style>

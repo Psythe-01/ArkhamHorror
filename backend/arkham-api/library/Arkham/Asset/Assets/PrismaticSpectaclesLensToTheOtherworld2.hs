@@ -55,19 +55,20 @@ prismaticSpectaclesLensToTheOtherworld2Effect =
 
 instance RunMessage PrismaticSpectaclesLensToTheOtherworld2Effect where
   runMessage msg e@(PrismaticSpectaclesLensToTheOtherworld2Effect attrs) = runQueueT $ case msg of
-    RevealChaosToken _ _ token | token.face == #curse -> do
+    RevealChaosToken _ _ token -> do
       case attrs.target of
         InvestigatorTarget iid -> void $ runMaybeT do
+          liftGuardM $ token <=~> ChaosTokenFaceIs #curse
           aid <- hoistMaybe attrs.source.asset
           liftGuardM $ aid <=~> AssetReady
           sid <- MaybeT getSkillTestId
           metaTarget <- hoistMaybe attrs.metaTarget
           guard $ isTarget sid metaTarget
           lift $ chooseOneM iid do
-            (cardI18n $ labeled' "prismaticSpectaclesLensToTheOtherworld2.exhaustForClue") do
+            (cardI18n $ labeled "prismaticSpectaclesLensToTheOtherworld2.exhaustForClue") do
               exhaustWith attrs aid
               skillTestModifier sid attrs.source iid (DiscoveredClues 1)
-            (cardI18n $ labeled' "prismaticSpectaclesLensToTheOtherworld2.doNotExaust") nothing
+            (cardI18n $ labeled "prismaticSpectaclesLensToTheOtherworld2.doNotExaust") nothing
         _ -> pure ()
       pure e
     SkillTestEnds _ _ _ -> disableReturn e

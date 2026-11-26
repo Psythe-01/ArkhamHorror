@@ -1,8 +1,10 @@
 <script lang="ts" setup>
 import { displayTabooList } from '@/arkham/taboo';
-import { ref, computed, inject, onUnmounted } from 'vue';
+import { portraitImage } from '@/arkham/cardImages'
+import { ref, computed, inject } from 'vue';
 import { fetchGame, upgradeDeck } from '@/arkham/api';
-import { imgsrc, localizeArkhamDBBaseUrl, processArkhamBuildDeck } from '@/arkham/helpers';
+import { useStepPoller } from '@/arkham/composables/useStepPoller';
+import { localizeArkhamDBBaseUrl, processArkhamBuildDeck } from '@/arkham/helpers';
 import { ArkhamDbDecklist } from '@/arkham/types/Deck';
 import { Game } from '@/arkham/types/Game';
 import { Investigator } from '@/arkham/types/Investigator';
@@ -38,7 +40,6 @@ const props = defineProps<Props>()
 const emit = defineEmits<{ choose: [value: number]; update: [game: Game] }>()
 const choose = (idx: number) => emit('choose', idx)
 const waiting = ref(false)
-let waitingPoll: ReturnType<typeof setTimeout> | null = null
 
 function hasUpgradeQuestions(game: Game): boolean {
   return Object.values(game.question).some((question) =>
@@ -47,29 +48,22 @@ function hasUpgradeQuestions(game: Game): boolean {
   )
 }
 
-async function pollWaitingGame() {
-  try {
+// Probing the step first keeps this off the expensive game endpoint for every
+// tick where nobody has answered anything.
+const waitingPoll = useStepPoller({
+  gameId: () => props.game.id,
+  onChange: async () => {
     const { game } = await fetchGame(props.game.id)
     emit('update', game)
-    if (hasUpgradeQuestions(game)) {
-      waitingPoll = setTimeout(pollWaitingGame, 1000)
-    } else {
-      waiting.value = false
-      waitingPoll = null
-    }
-  } catch {
-    waitingPoll = setTimeout(pollWaitingGame, 2000)
-  }
-}
+    if (!hasUpgradeQuestions(game)) waiting.value = false
+  },
+  shouldContinue: () => waiting.value,
+})
 
 function waitForOtherPlayers() {
   waiting.value = true
-  if (waitingPoll === null) waitingPoll = setTimeout(pollWaitingGame, 500)
+  waitingPoll.start()
 }
-
-onUnmounted(() => {
-  if (waitingPoll !== null) clearTimeout(waitingPoll)
-})
 const deck = ref<string | null>(null)
 const deckUrl = ref<string | null>(null)
 const deckList = ref<ArkhamDbDecklist | null>(null)
@@ -108,13 +102,13 @@ const error = computed(() => {
     })
 
     if (alreadyTaken) {
-      return 'This investigator is already taken'
+      return t('deckUi.investigatorTaken')
     }
 
     const killedOrInsane = killedInvestigators.value.includes(`c${deckInvestigator.value}`)
 
     if (killedOrInsane) {
-      return 'This investigator was killed or driven insane'
+      return t('deckUi.investigatorKilledOrInsane')
     }
   }
 
@@ -515,20 +509,20 @@ const tabooList = function (investigator: Investigator) {
 
     <div v-if="!waiting" class="panel">
       <template v-if="question && investigator && question.tag !== 'ChooseUpgradeDeck'">
-        <img v-if="investigatorId" class="portrait" :src="imgsrc(`portraits/${investigatorId.replace('c', '')}.jpg`)" />
+        <img v-if="investigatorId" class="portrait" :src="portraitImage(investigatorId)" />
         <div v-if="question && playerId == investigator.playerId" class="content question-pane">
           <h3 v-if="questionLabel" class="question-label">{{ questionLabel }}</h3>
           <Question :game="game" :playerId="playerId" @choose="choose" />
         </div>
         <div v-else class="content">
           <div v-if="tabooList(investigator)" class="taboo-list">
-            Taboo List: {{tabooList(investigator)}}
+            {{ $t('deckUi.tabooList', { list: tabooList(investigator) }) }}
           </div>
         </div>
       </template>
       <template v-else>
         <template v-if="investigatorId && killedInvestigators.includes(investigatorId)">
-          <img class="portrait killed" :src="imgsrc(`portraits/${investigatorId.replace('c', '')}.jpg`)" />
+          <img class="portrait killed" :src="portraitImage(investigatorId)" />
           <div class="content">
             <p class="killed-prompt">{{ $t('upgrade.killed') }}</p>
             <p v-if="error" class="error">{{ error }}</p>
@@ -550,7 +544,7 @@ const tabooList = function (investigator: Investigator) {
           </div>
         </template>
         <template v-else>
-          <img v-if="investigatorId" class="portrait" :src="imgsrc(`portraits/${investigatorId.replace('c', '')}.jpg`)" />
+          <img v-if="investigatorId" class="portrait" :src="portraitImage(investigatorId)" />
           <div class="content">
             <p v-if="error" class="error">{{ error }}</p>
             <p v-if="submitError" class="error">{{ submitError }}</p>
@@ -1020,4 +1014,12 @@ button.skip {
 .breakdowns {
   width: min(1100px, 92vw);
 }
+
+
+
+
+
+
+
+
 </style>

@@ -2,7 +2,8 @@ module Arkham.Event.Events.CleanSweepSpec (spec) where
 
 import Arkham.Direction
 import Arkham.Event.Cards qualified as Events
-import Arkham.Location.Cards qualified as Locations
+import Arkham.Location.CardDefs.NightOfTheZealot.TheMidnightMasks qualified as Locations
+import Arkham.Location.CardDefs.TheDunwichLegacy.TheEssexCountyExpress qualified as Locations
 import TestImport.New
 
 spec :: Spec
@@ -24,7 +25,7 @@ spec = describe "Clean Sweep" $ do
       startSkillTest
       applyResults
       chooseOptionMatching "discover the clue first" \case
-        Label lbl _ -> "Discover Clue at" `isInfixOf` lbl
+        Label lbl _ -> "$label.discoverClueAt" `isPrefixOf` lbl
         _ -> False
       -- Clean Sweep's option is the only one left, so it runs without a further prompt
       clickLabel "$label.moveToConnecting"

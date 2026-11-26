@@ -13,6 +13,11 @@ import AbilityButton from '@/arkham/components/AbilityButton.vue';
 import Card from '@/arkham/components/Card.vue';
 import Treachery from '@/arkham/components/Treachery.vue';
 import CardsUnderIndicator from '@/arkham/components/CardsUnderIndicator.vue';
+import { useCardStore } from '@/stores/cards';
+import * as DebugMove from '@/arkham/debugCardMove';
+import { cardDropInFlight } from '@/arkham/debugCardDrop';
+import * as DebugInPlay from '@/arkham/debugInPlay';
+import DeckDebugWindow from '@/arkham/components/debug/DeckDebugWindow.vue';
 
 const { t } = useI18n();
 
@@ -26,6 +31,8 @@ const props = defineProps<Props>()
 const emit = defineEmits(['choose'])
 const investigatorId = computed(() => props.investigator.id)
 const debug = useDebug()
+const debuggingDeck = ref(false)
+const cardStore = useCardStore()
 
 const id = computed(() => props.investigator.id)
 const choices = computed(() => ArkhamGame.choices(props.game, props.playerId))
@@ -37,12 +44,16 @@ const topOfDeckRevealed = computed(() =>
   props.investigator.modifiers?.some((m) => m.type.tag === "OtherModifier" && m.type.contents === "TopCardOfDeckIsRevealed")
 )
 
+// Only expose the top card once it is revealed -- a facedown deck must not leak
+// its customizations into the DOM for the hover overlay to read.
+const topOfDeckCard = computed(() =>
+  topOfDeckRevealed.value ? props.investigator.deck[0] ?? null : null
+)
+
 const topOfDeck = computed(() => {
-  const topCard = props.investigator.deck[0]
-  if  (topOfDeckRevealed.value && topCard) {
-    return cardImage(topCard.cardCode)
-  }
-  return imgsrc("backs/back_player.jpg")
+  const topCard = topOfDeckCard.value
+  if (!topCard) return imgsrc("backs/back_player.jpg")
+  return cardImage(topCard.cardCode, topCard.mutated ? `_${topCard.mutated}` : '')
 })
 
 const playTopOfDeckAction = computed(() => {
@@ -122,6 +133,28 @@ function isDiscardChoice(c: Message) {
 
 const discardCardsAction = computed(() => choices.value.some(isDiscardChoice))
 
+/* Boon of the Child plays the topmost event of the discard pile, so its button
+ * belongs on the pile. Every other boon has no board presence and renders on the
+ * scenario guide card; Scenario.vue's isAbility excludes this one so it does not
+ * appear twice -- keep the two in step if another discard boon joins it. */
+function isDiscardBoonAbility(v: Message): v is AbilityLabel {
+  if (v.tag !== 'AbilityLabel') return false
+  const { source } = v.ability
+  return source.sourceTag === 'OtherSource'
+    && source.tag === 'UltimatumOrBoonSource'
+    && source.contents === 'BoonOfTheChild'
+}
+
+const discardAbilities = computed<AbilityMessage[]>(() => {
+  if (props.playerId !== props.investigator.playerId) return []
+  return choices.value.reduce<AbilityMessage[]>((acc, v, i) => {
+    if (isDiscardBoonAbility(v)) {
+      return [...acc, { contents: v, displayAsAction: false, index: i }]
+    }
+    return acc
+  }, [])
+})
+
 
 const topOfDeckTreachery = computed(() => {
   const mTreacheryId = Object.values(props.game.treacheries).
@@ -130,16 +163,55 @@ const topOfDeckTreachery = computed(() => {
   return mTreacheryId ? props.game.treacheries[mTreacheryId] : null
 })
 
+function droppedCardId(event: DragEvent): string | null {
+  const data = event.dataTransfer?.getData('text/plain')
+  if (!data) return null
+  try {
+    const json = JSON.parse(data)
+    return json.tag === 'CardTarget' ? json.contents : null
+  } catch {
+    return null
+  }
+}
+
+function accepts(cardId: string, target: DebugMove.DebugDropTarget) {
+  const card = DebugMove.resolveCard(props.game, cardId)
+  return !!card && DebugMove.canMoveCardTo(DebugMove.cardDefFor(cardStore.cards, card), target)
+}
+
+/* The dragged card's payload is unreadable during dragover, so `draggedCardAccepted`
+ * answers from the id the drag source published instead. `null` means nothing is
+ * being dragged; `false` means this card has no business in a player deck. */
+const deckAccepts = computed(() => DebugMove.draggedCardAccepted(props.game, cardStore.cards, 'playerDeck'))
+
+/* An asset dragged out of play discards for real rather than being moved as a
+ * card -- the mirror of dropping it on the hand. Events and skills are left out
+ * because only the asset runner answers `Discard` for an in-play entity. */
+const inPlayDiscardAccepts = computed(() => {
+  const target = DebugInPlay.draggedInPlay.value
+  return target !== null && DebugInPlay.canDiscard(target)
+})
+
+const discardAccepts = computed(() => {
+  if (DebugInPlay.draggedInPlay.value) return inPlayDiscardAccepts.value
+  return DebugMove.draggedCardAccepted(props.game, cardStore.cards, 'playerDiscard')
+})
+const discardDraggedOver = ref(false)
+
 function onDropDiscard(event: DragEvent) {
   event.preventDefault()
-  if (event.dataTransfer) {
-    const data = event.dataTransfer.getData('text/plain')
-    if (data) {
-      const json = JSON.parse(data)
-      if (json.tag === "CardTarget") {
-        debug.send(props.game.id, {tag: 'DiscardCard', contents: [id.value, {'tag': 'GameSource' }, json.contents]})
-      }
-    }
+  discardDraggedOver.value = false
+  if (!debug.active) return
+  const inPlay = DebugInPlay.droppedInPlayTarget()
+  if (inPlay) {
+    if (DebugInPlay.canDiscard(inPlay)) debug.send(props.game.id, DebugInPlay.discardMessage(inPlay))
+    return
+  }
+  const cardId = droppedCardId(event)
+  // `DiscardCard` only answers for a card already in hand, and leaves every
+  // other zone alone; `DebugMoveCard` obtains the card first.
+  if (cardId && accepts(cardId, 'playerDiscard')) {
+    DebugMove.debugMoveCard(props.game.id, cardId, DebugMove.discarded)
   }
 }
 
@@ -155,49 +227,86 @@ function deckModeFromEvent(event: DragEvent): DeckDropMode {
 }
 
 const deckDropIndicator = computed(() => {
+  if (deckDropPosition.value && deckAccepts.value === false) {
+    return { icon: '⦸', label: t('debug.cardMove.wrongDeck'), rejected: true }
+  }
   switch (deckDropMode.value) {
-    case 'top': return { icon: '↑', label: 'Place on top' }
-    case 'bottom': return { icon: '↓', label: 'Place on bottom' }
-    case 'shuffle': return { icon: '↻', label: 'Shuffle in' }
+    case 'top': return { icon: '↑', label: t('debug.cardMove.onTop'), rejected: false }
+    case 'bottom': return { icon: '↓', label: t('debug.cardMove.onBottom'), rejected: false }
+    case 'shuffle': return { icon: '↻', label: t('debug.cardMove.shuffleIn'), rejected: false }
     default: return null
   }
 })
+
+const deckPositions = {
+  top: 'DebugDeckTop',
+  bottom: 'DebugDeckBottom',
+  shuffle: 'DebugDeckShuffle',
+} as const
 
 function onDropDeck(event: DragEvent) {
   event.preventDefault()
   deckDropMode.value = null
   deckDropPosition.value = null
   if (!debug.active) return
-  if (!event.dataTransfer) return
-  const data = event.dataTransfer.getData('text/plain')
-  if (!data) return
-  const json = JSON.parse(data)
-  if (json.tag !== 'CardTarget') return
-  const target = { tag: 'CardIdTarget', contents: json.contents }
-  const deckSig = { tag: 'InvestigatorDeck', contents: id.value }
-  const mode = deckModeFromEvent(event)
-  if (mode === 'top') {
-    debug.send(props.game.id, { tag: 'PutOnTopOfDeck', contents: [id.value, deckSig, target] })
-  } else if (mode === 'bottom') {
-    debug.send(props.game.id, { tag: 'PutOnBottomOfDeck', contents: [id.value, deckSig, target] })
-  } else {
-    debug.send(props.game.id, { tag: 'ShuffleIntoDeck', contents: [deckSig, target] })
-  }
-}
-
-const dragover = (e: DragEvent) => {
-  e.preventDefault()
-  if (e.dataTransfer) {
-    e.dataTransfer.dropEffect = 'copy'
-  }
+  const cardId = droppedCardId(event)
+  if (!cardId || !accepts(cardId, 'playerDeck')) return
+  const deckSig = { tag: 'InvestigatorDeck', contents: id.value } as const
+  DebugMove.debugMoveCard(
+    props.game.id,
+    cardId,
+    DebugMove.toDeck(deckSig, deckPositions[deckModeFromEvent(event)]),
+  )
 }
 
 function onDragOverDeck(event: DragEvent) {
-  dragover(event)
-  if (debug.active) {
-    deckDropMode.value = deckModeFromEvent(event)
-    deckDropPosition.value = { x: event.clientX, y: event.clientY }
+  event.preventDefault()
+  if (!debug.active) return
+  // A chaos token seals onto a card in play; a deck or discard is not a seal
+  // target, so refuse it outright rather than advertising a card move.
+  if (cardDropInFlight()) {
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none'
+    return
   }
+  // An entity in play can go to hand or to the discard, but there is no
+  // "put a live asset into the deck", so refuse rather than advertise a shuffle.
+  if (DebugInPlay.draggedInPlay.value) {
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none'
+    deckDropMode.value = null
+    deckDropPosition.value = null
+    return
+  }
+  if (deckAccepts.value === false) {
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none'
+    deckDropMode.value = null
+    deckDropPosition.value = { x: event.clientX, y: event.clientY }
+    return
+  }
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+  deckDropMode.value = deckModeFromEvent(event)
+  deckDropPosition.value = { x: event.clientX, y: event.clientY }
+}
+
+function onDragOverDiscard(event: DragEvent) {
+  event.preventDefault()
+  if (!debug.active) return
+  // A chaos token seals onto a card in play; a deck or discard is not a seal
+  // target, so refuse it outright rather than advertising a card move.
+  if (cardDropInFlight()) {
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none'
+    return
+  }
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = discardAccepts.value === false ? 'none' : 'copy'
+  }
+  discardDraggedOver.value = true
+}
+
+function onDragLeaveDiscard(event: DragEvent) {
+  const target = event.currentTarget
+  const related = event.relatedTarget
+  if (target instanceof Node && related instanceof Node && target.contains(related)) return
+  discardDraggedOver.value = false
 }
 
 function onDragLeaveDeck(event: DragEvent) {
@@ -207,10 +316,6 @@ function onDragLeaveDeck(event: DragEvent) {
   deckDropMode.value = null
   deckDropPosition.value = null
 }
-
-const canSelectDraw = computed(() => {
-  return Object.entries(props.investigator.foundCards).length == 0
-})
 
 const discards = computed<ArkhamCard.Card[]>(() => props.investigator.discard.map(c => { return { tag: 'PlayerCard', contents: c }}))
 const discardPopoverShown = ref(false)
@@ -227,8 +332,11 @@ watch(choices, async (newChoices) => {
 
 <template>
   <div class="discard"
+    :class="{ 'discard--drop-target': discardDraggedOver && discardAccepts === true, 'discard--drop-refused': discardDraggedOver && discardAccepts === false }"
     @drop="onDropDiscard($event)"
-    @dragover.prevent="dragover($event)"
+    @dragover.prevent="onDragOverDiscard($event)"
+    @dragleave="onDragLeaveDiscard($event)"
+    @dragend="discardDraggedOver = false"
     @dragenter.prevent
   >
     <Card v-if="topOfDiscard" :game="game" :card="topOfDiscard" :playerId="playerId" :allowAbilityButtons="false" :allowInteractions="false" />
@@ -245,12 +353,20 @@ watch(choices, async (newChoices) => {
       :fullWidth="true"
       @choose="emit('choose', $event)"
     />
+    <AbilityButton
+      v-for="ability in discardAbilities"
+      :key="ability.index"
+      :ability="ability.contents"
+      :game="game"
+      iconOnly
+      @click="emit('choose', ability.index)"
+    />
     <button v-if="debug.active && discards.length > 0" class="view-discard-button" @click="debug.send(game.id, {tag: 'ShuffleDiscardBackIn', contents: investigatorId})">{{ $t('draw.shuffleBackIn') }}</button>
   </div>
   <div class="deck-container">
     <div
       class="top-of-deck"
-      :class="{ 'top-of-deck--drop-target': deckDropIndicator }"
+      :class="{ 'top-of-deck--drop-target': deckDropIndicator && !deckDropIndicator.rejected, 'top-of-deck--drop-refused': deckDropIndicator?.rejected }"
       @drop="onDropDeck($event)"
       @dragover.prevent="onDragOverDeck($event)"
       @dragleave="onDragLeaveDeck($event)"
@@ -271,6 +387,8 @@ watch(choices, async (newChoices) => {
         :class="{ 'deck--can-draw': drawCardsAction !== -1, 'card': topOfDeckRevealed }"
         class="deck"
         :src="topOfDeck"
+        :data-customizations="topOfDeckCard ? JSON.stringify(topOfDeckCard.customizations) : undefined"
+        :data-chained="topOfDeckCard?.chained || undefined"
         width="150px"
         @click="emit('choose', drawCardsAction)"
       />
@@ -278,7 +396,7 @@ watch(choices, async (newChoices) => {
       <div
         v-if="deckDropIndicator && deckDropPosition"
         class="deck-drop-indicator"
-        :class="`deck-drop-indicator--${deckDropMode}`"
+        :class="[`deck-drop-indicator--${deckDropMode}`, { 'deck-drop-indicator--rejected': deckDropIndicator.rejected }]"
         :style="{ left: `${deckDropPosition.x}px`, top: `${deckDropPosition.y}px` }"
       >
         <span class="deck-drop-indicator__icon">{{ deckDropIndicator.icon }}</span>
@@ -294,8 +412,8 @@ watch(choices, async (newChoices) => {
       />
     </div>
     <template v-if="debug.active">
-      <button v-if="canSelectDraw" @click="debug.send(game.id, {tag: 'SearchMessage', contents: {tag: 'Search_', contents: ['Looking', investigatorId, {tag: 'GameSource', contents: []}, { tag: 'InvestigatorTarget', contents: investigatorId }, [[{tag: 'FromDeck', contents: []}, 'ShuffleBackIn']], {tag: 'BasicCardMatch', contents: {tag: 'AnyCard', contents: []}}, { tag: 'DrawFound', contents: [investigatorId, 1]}]}})">{{ $t('draw.selectDraw') }}</button>
-      <button @click="debug.send(game.id, {tag: 'ShuffleDeck', contents: {tag: 'InvestigatorDeck', contents: investigatorId}})">{{ $t('draw.shuffle') }}</button>
+      <button class="debug-open" @click="debuggingDeck = true">{{ $t('enemy.debug') }}</button>
+      <DeckDebugWindow v-if="debuggingDeck" :game="game" :investigator="investigator" @close="debuggingDeck = false" />
     </template>
   </div>
 </template>
@@ -322,6 +440,12 @@ watch(choices, async (newChoices) => {
     width: var(--card-width);
     :deep(button) {
       display: block;
+    }
+    /* The star-only boon button must not inherit the block stretch the other
+       discard buttons want -- it should hug its glyph. */
+    :deep(button.boon-button--icon) {
+      display: inline-flex;
+      width: auto;
     }
   }
 
@@ -426,9 +550,26 @@ watch(choices, async (newChoices) => {
   width: fit-content;
 }
 
-.top-of-deck--drop-target .deck {
-  outline: 3px solid var(--select);
+/* A pending drop target is the receiver of the drag, so cyan --highlight rather
+   than the magenta reserved for choices the game is awaiting -- same reasoning as
+   `cards-under-indicator--dragged-over`. */
+.top-of-deck--drop-target .deck,
+.discard--drop-target {
+  outline: 3px solid var(--highlight);
   outline-offset: 3px;
+}
+
+/* Refused: this card has no back matching this deck, so the drop will bounce.
+   A plain red rather than a palette role -- it is an error state, not an actor,
+   receiver or awaited choice. */
+.top-of-deck--drop-refused .deck,
+.discard--drop-refused {
+  outline: 3px solid rgba(220, 70, 70, 0.9);
+  outline-offset: 3px;
+}
+
+.deck-drop-indicator--rejected {
+  border-color: rgba(220, 70, 70, 0.6);
 }
 
 .deck-drop-indicator {

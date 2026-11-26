@@ -28,13 +28,13 @@ import Arkham.ChaosToken
 import Arkham.Classes
 import Arkham.Deck qualified as Deck
 import Arkham.Enemy.Types (Field (..))
-import {-# SOURCE #-} Arkham.GameEnv (getCard)
+import Arkham.GameEnv (getCard)
 import Arkham.Helpers.Calculation (calculate)
 import Arkham.Helpers.Customization
 import Arkham.Helpers.Modifiers
 import Arkham.Helpers.Ref (sourceToTarget)
 import Arkham.Helpers.Window
-import Arkham.Matcher (EnemyMatcher (..))
+import Arkham.Matcher (EnemyMatcher (..), EventMatcher (..))
 import Arkham.Message qualified as Msg
 import Arkham.Message.Lifted qualified as Lifted
 import Arkham.Placement
@@ -42,6 +42,7 @@ import Arkham.Projection
 import Arkham.Window (mkAfter)
 import Arkham.Window qualified as Window
 import Control.Lens (non)
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.IntMap.Strict qualified as IntMap
 
 instance RunMessage EventAttrs where
@@ -56,6 +57,8 @@ instance RunMessage EventAttrs where
 
 runEventMessage :: Runner EventAttrs
 runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
+  -- As an asset: what the card remembers, bound back for its own abilities.
+  SetGlobal (is a -> True) key value -> pure $ a & metaMapL %~ KeyMap.insert key value
   IncreaseCustomization iid cardCode customization choices | toCardCode a == cardCode && a.owner == iid -> do
     case customizationIndex a customization of
       Nothing -> pure a
@@ -125,13 +128,36 @@ runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
   -- An event attached to something (e.g. a Rot on an enemy) is discarded when that
   -- thing leaves play, mirroring attached treacheries and enemies. Without this an
   -- attachment whose host is removed rather than discarded is stranded in play, #5309.
+  --
+  -- Only while this event is still in play, though. `RemoveEvent` moves the
+  -- entity to `actionRemovedEntities`, which keeps receiving messages, and the
+  -- copy it parks there is read via `getEvent` from the ambient game -- i.e. the
+  -- state as of the *start* of the removing message -- so it keeps its old
+  -- `AttachedToEnemy` placement no matter what the runner sets during that
+  -- message. A Rot that had already returned to the bonded pile via
+  -- `PlaceInBonded` therefore discarded itself when its host enemy left play a
+  -- few messages later, landing in the discard as well, #5426. `select` reads
+  -- only `entitiesL.eventsL`, so it is the liveness test the placement is not.
   RemovedFromPlay source | not (isSource a source) -> do
-    case placementToAttached eventPlacement of
+    stillInPlay <- selectAny $ EventWithId a.id
+    when stillInPlay $ case placementToAttached eventPlacement of
       Just target | isTarget target (sourceToTarget source) -> push $ toDiscard GameSource a
       _ -> pure ()
     pure a
+  -- An event placed directly on a location leaves play with it. An event
+  -- attached to an enemy or asset is that host's business instead, which is
+  -- what keeps Rod of Carnamagos' Rots alive long enough to react to their
+  -- enemy's leave-play window, #5426.
+  RemovedLocation lid | isDirectlyAtLocation lid eventPlacement -> do
+    push $ toDiscard GameSource a
+    pure a
   ReadyExhausted -> pure $ a & exhaustedL .~ False
-  Ready (isTarget a -> True) -> pure $ a & exhaustedL .~ False
+  -- An event in play exhausts like an asset, so "your exhausted cards cannot
+  -- ready" has to stop it here too. Only the wider modifier: a card that says
+  -- /assets/ does not reach an event.
+  Ready (isTarget a -> True) -> do
+    modifiers <- getModifiers a.controller
+    pure $ if ControlledCardsCannotReady `elem` modifiers then a else a & exhaustedL .~ False
   Exhaust ea | a `isTarget` ea.target -> do
     unless eventExhausted $ pushAll ea.thenMsgs
     pure $ a & exhaustedL .~ True
@@ -140,7 +166,7 @@ runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
   CardEnteredPlay _ card | toCardId a == toCardId card -> do
     pure $ a & beingPaidForL .~ False
   SealedChaosToken token _ (isTarget a -> True) -> do
-    pure $ a & sealedChaosTokensL %~ (token :)
+    pure $ a & sealedChaosTokensL %~ addSealedChaosToken token
   SealedChaosToken token _ _ -> do
     pure $ a & sealedChaosTokensL %~ filter (/= token)
   ReturnChaosTokens tokens -> pure $ a & sealedChaosTokensL %~ filter (`notElem` tokens)
@@ -161,8 +187,12 @@ runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
         Lifted.checkAfter $ Window.EntersThreatArea iid' (toCard a)
         handleWindows
         pure updated
+      -- An enemy that cannot have attachments refuses the attach outright, the same way
+      -- an enemy that has already left play does.
       AttachedToEnemy eid' -> do
+        cannotAttach <- hasModifier eid' CannotHaveAttachments
         fieldMay EnemyPlacement eid' >>= \case
+          _ | cannotAttach -> pure a
           Nothing -> pure a
           Just p -> do
             case p of
@@ -170,7 +200,7 @@ runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
               _ -> pure ()
             handleWindows
             pure updated
-      _ -> pure updated
+      _ -> handleWindows >> pure updated
   FinishedEvent eid | eid == eventId -> do
     mods <- liftA2 (<>) (getModifiers eid) (getModifiers $ toCardId $ toCard a)
     let
@@ -220,7 +250,10 @@ runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
             c <- field EventCard a.id
             push $ Devoured iid' c
             push $ RemovedFromPlay (toSource a)
-          _ -> pushAll [after]
+          -- A placement other than Limbo means the event stayed in play (it
+          -- attached, or sits in a play/threat area), so it is never discarded
+          -- here and the discard-replacement window must not open. #5942
+          _ -> pure ()
     pure a
   After (Revelation _iid (isSource a -> True)) -> do
     result <- liftRunMessage (FinishedEvent a.id) a
@@ -337,6 +370,9 @@ runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
   InHand iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
     push $ Do msg'
     pure a
+  Committed iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
+    push $ Do msg'
+    pure a
   SetLocationOutOfGame lid -> do
     case eventPlacement of
       AtLocation lid' | lid' == lid -> pure $ a & placementL .~ OutOfGame eventPlacement
@@ -349,6 +385,8 @@ runEventMessage msg a@EventAttrs {..} = runQueueT $ case msg of
       _ -> pure a
   UpdateEventMeta eid value | eid == eventId -> do
     pure $ a & metaL .~ value
+  UpdateEventTarget eid mtarget | eid == eventId -> do
+    pure $ a {eventTarget = mtarget}
   BeforePlayEvent _ eid acId | eid == eventId -> do
     -- Default: no pre-play questions; resume the cost pipeline immediately
     push $ CreatedCost acId

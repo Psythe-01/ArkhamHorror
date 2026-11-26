@@ -10,6 +10,10 @@ import Arkham.Prelude
 
 import Arkham.Card
 import Arkham.Classes.Entity.TH
+import Arkham.Custom.Investigator (CustomInvestigator, customInvestigator)
+import Arkham.Custom.Overlay (needsOverlayInvestigator)
+import Arkham.Decklist.Type (ArkhamDBDecklist)
+import Arkham.Homebrew.Registry qualified as Registry
 import Arkham.Id
 import Arkham.Investigator.Investigators
 import Arkham.Investigator.Runner hiding (allInvestigators)
@@ -19,8 +23,46 @@ import Data.Typeable
 
 lookupInvestigator :: InvestigatorId -> PlayerId -> Investigator
 lookupInvestigator iid pid = case lookup (toCardCode iid) allInvestigators of
-  Nothing -> lookupPromoInvestigator iid pid
   Just c -> overAttrs (artL .~ CardCodeExact (toCardCode iid)) $ toInvestigator c pid
+  Nothing -> case lookupCustomCardDefOrMissing InvestigatorType (toCardCode iid) of
+    Just def ->
+      overAttrs (artL .~ CardCodeExact (toCardCode iid))
+        $ toInvestigator (SomeInvestigatorCard (customInvestigator def)) pid
+    Nothing -> lookupPromoInvestigator iid pid
+
+{- | Whether 'lookupInvestigator' would build this from something real.
+
+Its three branches and no more: a custom code answers 'lookupCustomCardDefOrMissing'
+whatever the registry holds, so a deck naming a deleted -- or someone else's --
+custom investigator builds the stand-in, and the first thing to read the entity's
+def errors out deep inside the engine. Asked before an investigator is built from
+a decklist, where saying so is still possible (#5891).
+
+Beside 'lookupInvestigator' so the two cannot answer differently.
+-}
+isKnownInvestigator :: InvestigatorId -> Bool
+isKnownInvestigator iid =
+  isJust (lookup (toCardCode iid) allInvestigators)
+    || isJust (lookupCustomCardDef (toCardCode iid))
+    || isJust (lookup iid promoInvestigators)
+
+{- | Why a decklist cannot be seated as it stands, if it cannot.
+
+Said once, for every path that loads a deck: the answer is the same whether the
+deck is being seated, joined with or upgraded, and only the caller differs in what
+it does with it.
+-}
+decklistInvestigatorError :: ArkhamDBDecklist -> Maybe Text
+decklistInvestigatorError decklist
+  | isKnownInvestigator decklist.investigator = Nothing
+  | needsOverlayInvestigator decklist =
+      Just
+        "This deck is built on an arkham.build placeholder investigator (Johnny Anybody or Jane Doe), which stands in for one rather than being one. Lay one of your own investigators over the deck first."
+  | otherwise =
+      Just
+        $ "This deck's investigator ("
+        <> unCardCode (toCardCode decklist.investigator)
+        <> ") is not one this app knows. If it is a custom card, it has to be in your library."
 
 normalizeInvestigatorId :: InvestigatorId -> InvestigatorId
 normalizeInvestigatorId iid = findWithDefault iid iid promoInvestigators
@@ -63,12 +105,14 @@ withInvestigatorCardCode cCode f = case lookup cCode allInvestigators of
     "05048" -> f (SomeInvestigator @ValentinoRivas)
     "05049" -> f (SomeInvestigator @PennyWhite)
     "10661" -> f (SomeInvestigator @ShatteredSelf)
+    _ | isCustomCardCode cCode -> f (SomeInvestigator @CustomInvestigator)
     _ -> error ("invalid investigators: " <> show cCode)
   Just (SomeInvestigatorCard (_ :: InvestigatorCard a)) -> f (SomeInvestigator @a)
 
 allInvestigators :: Map CardCode SomeInvestigatorCard
 allInvestigators =
-  mapFromList
+  (mapFromList (concatMap someInvestigatorCardCodes Registry.investigators) <>)
+    $ mapFromList
     $ concatMap
       someInvestigatorCardCodes
       [ SomeInvestigatorCard rolandBanks
@@ -255,17 +299,22 @@ returnFromShatteredSelf = flip handleInvestigator \(ShatteredSelf (attrs `With` 
         , investigatorPlacement = investigatorPlacement attrs
         , investigatorMovement = investigatorMovement attrs
         , investigatorPreviousLocation = investigatorPreviousLocation attrs
-        , investigatorUsedAbilities = filter onlyCampaignAbilities (investigatorUsedAbilities a)
-        , investigatorLog = investigatorLog a
+        , -- Unlike returnToBody, this reversal happens mid-scenario, so anything the
+          -- shattered self accumulated during play has to come across rather than being
+          -- reset to the pre-transformation snapshot.
+          investigatorUsedAbilities = investigatorUsedAbilities attrs
+        , investigatorLog = investigatorLog attrs
         , investigatorKilled = investigatorKilled a
         , investigatorDrivenInsane = investigatorDrivenInsane a
         , investigatorDeck = investigatorDeck attrs
         , investigatorHand = investigatorHand attrs
+        , investigatorDreamingCards = investigatorDreamingCards attrs
         , investigatorDiscard = investigatorDiscard attrs
         , investigatorSlots = investigatorSlots attrs
         , investigatorRemainingActions = investigatorRemainingActions attrs
         , investigatorActionsTaken = investigatorActionsTaken attrs
         , investigatorActionsPerformed = investigatorActionsPerformed attrs
+        , investigatorIgnoredPerformedActions = investigatorIgnoredPerformedActions attrs
         , investigatorEndedTurn = investigatorEndedTurn attrs
         }
     _ ->

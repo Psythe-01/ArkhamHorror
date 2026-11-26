@@ -26,9 +26,11 @@ import Arkham.Classes.RunMessage.Internal
 import Arkham.Constants
 import Arkham.Deck qualified as Deck
 import Arkham.DeckBuilding.Adjustment
+import Arkham.Decklist.CardPool (ArkhamBuildCardPool)
 import Arkham.Discard
 import Arkham.Discover
 import Arkham.Draw.Types
+import Arkham.DreamingCard
 import Arkham.Helpers
 import Arkham.I18n
 import Arkham.Id
@@ -102,6 +104,7 @@ type InvestigatorCard a = CardBuilder PlayerId a
 data instance Field Investigator :: Type -> Type where
   InvestigatorSealedChaosTokens :: Field Investigator [ChaosToken]
   InvestigatorTaboo :: Field Investigator (Maybe TabooList)
+  InvestigatorCardPool :: Field Investigator (Maybe ArkhamBuildCardPool)
   InvestigatorName :: Field Investigator Name
   InvestigatorSettings :: Field Investigator CardSettings
   InvestigatorRemainingActions :: Field Investigator Int
@@ -133,12 +136,25 @@ data instance Field Investigator :: Type -> Type where
   InvestigatorTokens :: Field Investigator Tokens
   InvestigatorMovement :: Field Investigator (Maybe Movement)
   InvestigatorHand :: Field Investigator [Card]
+  {- | The dream zone. Append-only, removed by 'CardId', NEVER re-sorted:
+  aeson-diff emits index-addressed ops and 'applyWithRecovery' silently skips an
+  op whose pointer prefix is missing, so a re-sort can land a wrong dream count
+  -- and dreams convert into real resources.
+  -}
+  InvestigatorDreamingCards :: Field Investigator [DreamingCard]
   InvestigatorHandSize :: Field Investigator Int
   InvestigatorCardsUnderneath :: Field Investigator [Card]
   InvestigatorDeck :: Field Investigator (Deck PlayerCard)
   InvestigatorSideDeck :: Field Investigator (Maybe [PlayerCard])
   InvestigatorDecks :: Field Investigator (Map InvestigatorDeckKey [Card])
   InvestigatorDiscard :: Field Investigator [PlayerCard]
+  {- | How many cards are in the deck, and in the discard pile. The lists are
+  already readable; a card that asks "more cards in your discard than in your
+  deck" needs the counts as 'Int's, because that is what a calculation can be
+  built out of.
+  -}
+  InvestigatorDeckLength :: Field Investigator Int
+  InvestigatorDiscardLength :: Field Investigator Int
   InvestigatorClass :: Field Investigator ClassSymbol
   InvestigatorActionsTaken :: Field Investigator [[Action]]
   InvestigatorActionsPerformed :: Field Investigator [[Action]]
@@ -208,6 +224,7 @@ instance FromJSON (SomeField Investigator) where
     "InvestigatorName" -> pure $ SomeField InvestigatorName
     "InvestigatorSettings" -> pure $ SomeField InvestigatorSettings
     "InvestigatorTaboo" -> pure $ SomeField InvestigatorTaboo
+    "InvestigatorCardPool" -> pure $ SomeField InvestigatorCardPool
     "InvestigatorSealedChaosTokens" -> pure $ SomeField InvestigatorSealedChaosTokens
     "InvestigatorRemainingActions" -> pure $ SomeField InvestigatorRemainingActions
     "InvestigatorAdditionalActions" -> pure $ SomeField InvestigatorAdditionalActions
@@ -237,11 +254,14 @@ instance FromJSON (SomeField Investigator) where
     "InvestigatorTokens" -> pure $ SomeField InvestigatorTokens
     "InvestigatorMovement" -> pure $ SomeField InvestigatorMovement
     "InvestigatorHand" -> pure $ SomeField InvestigatorHand
+    "InvestigatorDreamingCards" -> pure $ SomeField InvestigatorDreamingCards
     "InvestigatorHandSize" -> pure $ SomeField InvestigatorHandSize
     "InvestigatorCardsUnderneath" -> pure $ SomeField InvestigatorCardsUnderneath
     "InvestigatorDeck" -> pure $ SomeField InvestigatorDeck
     "InvestigatorDecks" -> pure $ SomeField InvestigatorDecks
     "InvestigatorDiscard" -> pure $ SomeField InvestigatorDiscard
+    "InvestigatorDeckLength" -> pure $ SomeField InvestigatorDeckLength
+    "InvestigatorDiscardLength" -> pure $ SomeField InvestigatorDiscardLength
     "InvestigatorClass" -> pure $ SomeField InvestigatorClass
     "InvestigatorActionsTaken" -> pure $ SomeField InvestigatorActionsTaken
     "InvestigatorActionsPerformed" -> pure $ SomeField InvestigatorActionsPerformed
@@ -268,6 +288,9 @@ instance FromJSON (SomeField Investigator) where
     "InvestigatorBeganRoundAt" -> pure $ SomeField InvestigatorBeganRoundAt
     "InvestigatorPreviousLocation" -> pure $ SomeField InvestigatorPreviousLocation
     "InvestigatorSupplies" -> pure $ SomeField InvestigatorSupplies
+    "InvestigatorCluesInPool" -> pure $ SomeField InvestigatorCluesInPool
+    "InvestigatorSearch" -> pure $ SomeField InvestigatorSearch
+    "InvestigatorSideDeck" -> pure $ SomeField InvestigatorSideDeck
     _ -> error "Unknown Field Investigator"
 
 data InvestigatorForm
@@ -300,6 +323,12 @@ data InvestigatorAttrs = InvestigatorAttrs
   , investigatorPlacement :: Placement
   , investigatorActionsTaken :: [[Action]]
   , investigatorActionsPerformed :: [[Action]]
+  , investigatorIgnoredPerformedActions :: [[Action]]
+  {- ^ Actions performed that the "same type of action" checks do not see.
+  They are still actions the investigator performed -- the
+  'InvestigatorActionsPerformed' field hands both lists out together -- but
+  they are not what the next action is compared against.
+  -}
   , investigatorRemainingActions :: Int
   , investigatorEndedTurn :: Bool
   , investigatorDeck :: Deck PlayerCard
@@ -307,6 +336,7 @@ data InvestigatorAttrs = InvestigatorAttrs
   , investigatorDecks :: Map InvestigatorDeckKey [Card]
   , investigatorDiscard :: [PlayerCard]
   , investigatorHand :: [Card]
+  , investigatorDreamingCards :: [DreamingCard]
   , investigatorTraits :: Set Trait
   , investigatorDefeated :: Bool
   , investigatorResigned :: Bool
@@ -358,6 +388,7 @@ data InvestigatorAttrs = InvestigatorAttrs
   , -- deck building
     investigatorDeckBuildingAdjustments :: [DeckBuildingAdjustment]
   , investigatorTaboo :: Maybe TabooList
+  , investigatorCardPool :: Maybe ArkhamBuildCardPool
   , investigatorMutated :: Maybe Text -- for art display
   , investigatorDeckUrl :: Maybe Text
   , investigatorSettings :: CardSettings
@@ -389,6 +420,23 @@ investigatorHealthDamage = countTokens Token.Damage . investigatorTokens
 
 investigatorSanityDamage :: InvestigatorAttrs -> Int
 investigatorSanityDamage = countTokens Horror . investigatorTokens
+
+-- | Whether this investigator holds the named card facedown in their dream zone.
+controlsDreamingCard :: CardId -> InvestigatorAttrs -> Bool
+controlsDreamingCard cid = any ((== cid) . (.id)) . investigatorDreamingCards
+
+{- | Rewrite one dreaming card's tokens in place. Position is preserved: the
+list is append-only and never re-sorted, because aeson-diff addresses it by
+index.
+-}
+updateDreamingCardTokens
+  :: CardId -> (Tokens -> Tokens) -> InvestigatorAttrs -> InvestigatorAttrs
+updateDreamingCardTokens cid f a =
+  a {investigatorDreamingCards = map go (investigatorDreamingCards a)}
+ where
+  go dc
+    | dc.id == cid = dc {dreamingCardTokens = f (dreamingCardTokens dc)}
+    | otherwise = dc
 
 data DrawingCards = DrawingCards Deck.DeckSignifier Int [Card]
   deriving stock (Show, Eq, Generic, Data)
@@ -422,10 +470,12 @@ instance Entity InvestigatorAttrs where
   overAttrs f = f
 
 instance HasCardDef InvestigatorAttrs where
-  toCardDef e = case lookup (investigatorCardCode e) (allInvestigatorCards <> allEncounterInvestigatorCards) of
-    Just def -> def
-    Nothing ->
-      error $ "missing card def for enemy " <> show (investigatorCardCode e)
+  toCardDef e =
+    case lookup (investigatorCardCode e) (allInvestigatorCards <> allEncounterInvestigatorCards)
+      <|> lookupCustomCardDef (investigatorCardCode e) of
+      Just def -> def
+      Nothing ->
+        error $ "missing card def for investigator " <> show (investigatorCardCode e)
 
 instance Named InvestigatorAttrs where
   toName = investigatorName
@@ -469,6 +519,9 @@ instance HasField "inGame" InvestigatorAttrs Bool where
 
 instance HasField "taboo" InvestigatorAttrs (Maybe TabooList) where
   getField = investigatorTaboo
+
+instance HasField "cardPool" InvestigatorAttrs (Maybe ArkhamBuildCardPool) where
+  getField = investigatorCardPool
 
 instance HasField "meta" InvestigatorAttrs Value where
   getField = investigatorMeta
@@ -572,9 +625,10 @@ instance Show Investigator where
 instance ToJSON Investigator where
   toJSON (Investigator a) = toJSON a
 
--- | Attrs as the form we are transfigured into sees them. A transfigured form never
--- gets SetupInvestigator, so its meta is uninitialized rather than inherited from the
--- investigator we transfigured from, whose meta is a different shape and still theirs.
+{- | Attrs as the form we are transfigured into sees them. A transfigured form never
+gets SetupInvestigator, so its meta is uninitialized rather than inherited from the
+investigator we transfigured from, whose meta is a different shape and still theirs.
+-}
 asFormAttrs :: InvestigatorAttrs -> InvestigatorAttrs
 asFormAttrs a = a {investigatorMeta = investigatorFormMeta a}
 
@@ -707,6 +761,7 @@ instance FromJSON InvestigatorAttrs where
     investigatorPlacement <- o .: "placement"
     investigatorActionsTaken <- o .: "actionsTaken"
     investigatorActionsPerformed <- o .: "actionsPerformed"
+    investigatorIgnoredPerformedActions <- o .:? "ignoredPerformedActions" .!= []
     investigatorRemainingActions <- o .: "remainingActions"
     investigatorEndedTurn <- o .: "endedTurn"
     investigatorDeck <- o .: "deck"
@@ -714,6 +769,7 @@ instance FromJSON InvestigatorAttrs where
     investigatorDecks <- o .: "decks"
     investigatorDiscard <- o .: "discard"
     investigatorHand <- o .: "hand"
+    investigatorDreamingCards <- o .:? "dreamingCards" .!= []
     investigatorTraits <- o .: "traits"
     investigatorDefeated <- o .: "defeated"
     investigatorResigned <- o .: "resigned"
@@ -754,6 +810,7 @@ instance FromJSON InvestigatorAttrs where
     investigatorSkippedWindow <- o .:? "skippedWindow" .!= False
     investigatorDeckBuildingAdjustments <- o .: "deckBuildingAdjustments"
     investigatorTaboo <- o .:? "taboo"
+    investigatorCardPool <- o .:? "cardPool"
     investigatorMutated <- o .:? "mutated"
     investigatorDeckUrl <- o .:? "deckUrl"
     investigatorSettings <- o .:? "settings" .!= defaultCardSettings

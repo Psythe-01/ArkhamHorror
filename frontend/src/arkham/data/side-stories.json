@@ -155,8 +155,7 @@
         "ElderSign"
       ]
     },
-    "xp": 2,
-    "alpha": true
+    "xp": 2
   },
   {
     "id": "83001",
@@ -226,8 +225,7 @@
         "ElderSign"
       ]
     },
-    "xp": 2,
-    "alpha": true
+    "xp": 2
   },
   {
     "id": "84001",
@@ -317,8 +315,7 @@
         "ElderSign"
       ]
     },
-    "xp": 2,
-    "beta": true
+    "xp": 2
   },
   {
     "id": "86001",
@@ -394,8 +391,7 @@
         "ElderSign"
       ]
     },
-    "xp": 3,
-    "alpha": true
+    "xp": 3
   },
   {
     "id": "87001",
@@ -481,8 +477,7 @@
         "ElderSign"
       ]
     },
-    "xp": 2,
-    "alpha": true
+    "xp": 2
   },
   {
     "id": "88001",
@@ -633,6 +628,19 @@
       ]
     },
     "xp": 3
+  },
+  {
+    "id": "73001",
+    "name": "Traces to Nowhere",
+    "group": "chapter2",
+    "beta": true,
+    "standaloneDifficulties": [
+      "Easy",
+      "Standard",
+      "Hard",
+      "Expert"
+    ],
+    "xp": 2
   },
   {
     "id": "90004",

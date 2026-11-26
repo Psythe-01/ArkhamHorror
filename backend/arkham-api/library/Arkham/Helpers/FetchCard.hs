@@ -6,7 +6,7 @@ import Arkham.Classes.HasGame
 import Arkham.Classes.Query
 import Arkham.Enemy.Types qualified as Field
 import Arkham.Event.Types qualified as Field
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Query
 import Arkham.Id
 import Arkham.Location.Types qualified as Field
@@ -84,22 +84,22 @@ instance FetchCard PlayerCard where
   fetchCardMaybe_ = pure . Just . toCard
 
 instance FetchCard AssetId where
-  fetchCardMaybe_ = fieldMap Field.AssetCard Just
+  fetchCardMaybe_ = fieldMay Field.AssetCard
 
 instance FetchCard EventId where
-  fetchCardMaybe_ = fieldMap Field.EventCard Just
+  fetchCardMaybe_ = fieldMay Field.EventCard
 
 instance FetchCard TreacheryId where
-  fetchCardMaybe_ = fieldMap Field.TreacheryCard Just
+  fetchCardMaybe_ = fieldMay Field.TreacheryCard
 
 instance FetchCard EnemyId where
-  fetchCardMaybe_ = fieldMap Field.EnemyCard Just
+  fetchCardMaybe_ = fieldMay Field.EnemyCard
 
 instance FetchCard LocationId where
-  fetchCardMaybe_ = fieldMap Field.LocationCard Just
+  fetchCardMaybe_ = fieldMay Field.LocationCard
 
 instance FetchCard StoryId where
-  fetchCardMaybe_ = fieldMap Field.StoryCard Just
+  fetchCardMaybe_ = fieldMay Field.StoryCard
 
 instance FetchCard CardId where
   fetchCardMaybe_ = fmap Just . getCard
@@ -112,6 +112,9 @@ instance FetchCard Field.StoryAttrs where
 
 newtype UniqueFetchCard = UniqueFetchCard CardDef
   deriving newtype (Show, Eq, ToJSON, FromJSON)
+
+instance FetchCard Field.AssetAttrs where
+  fetchCardMaybe_ = pure . Just . toCard
 
 flippedOver :: (FetchCard c, HasGame m, CardGen m) => c -> m ()
 flippedOver c = do

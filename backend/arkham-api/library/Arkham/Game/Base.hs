@@ -8,13 +8,16 @@ import {-# SOURCE #-} Arkham.Ability.Types
 import Arkham.ActiveCost.Base
 import Arkham.Campaign.Types (Campaign)
 import {-# SOURCE #-} Arkham.Card (Card, CardCode, CardId)
+import Arkham.Card.CustomCard (CustomCard)
 import Arkham.ChaosToken.Types
 import {-# SOURCE #-} Arkham.Entities
+import Arkham.Game.Outcome
 import Arkham.Game.Settings
 import Arkham.Game.State
 import Arkham.Git (GitSha)
 import Arkham.History
 import Arkham.Id
+import {-# SOURCE #-} Arkham.Investigator.Types (Investigator)
 import Arkham.Message
 import Arkham.Modifier
 import Arkham.Phase
@@ -59,6 +62,10 @@ data Game = Game
   , gameSeed :: Int
   , gameWindowDepth :: Int
   , gameWindowStack :: Maybe [[Window]]
+  , -- Rounds begun this scenario, 1-based once the first BeginRound lands. The
+    -- engine had no round counter at all; the log wants one to say "Round 3",
+    -- and it is ordinary game information a UI may want elsewhere.
+    gameRoundCount :: Int
   , -- monotonic clock; ticks once per window-open. Parallel to gameWindowStack:
     -- gameWindowTickStack's head is the open-tick of the window currently being
     -- checked. gameEntryTicks records the tick at which each card entered play
@@ -74,10 +81,27 @@ data Game = Game
   , -- Entities
     gameEntities :: Entities
   , gameActionRemovedEntities :: Entities -- entities removed during the current action
+  , gameTombstones :: Entities
+  {- ^ Frozen copies of entities taken on their way out of play, before the
+  removal blanks their placement. Unlike 'gameActionRemovedEntities' these are
+  NOT in the message-dispatch chain, so nothing can mutate them after capture --
+  that is the whole point: they answer "what was this when it left?". Read only
+  while a leave-play window is open. See 'inLeavePlayWindow'.
+  -}
   , gamePlayers :: [PlayerId]
+  , -- Investigators set aside when their player left the campaign, kept whole so a
+    -- returning player resumes with the xp and trauma the campaign log recorded
+    gameRetiredInvestigators :: Map InvestigatorId Investigator
   , gameModifiers :: Map Target [Modifier]
   , gameEncounterDiscardEntities :: Entities
   , gameInHandEntities :: Map InvestigatorId Entities
+  , gameCommittedEntities :: Map InvestigatorId Entities
+  {- ^ Entities for cards sitting on the current skill test as committed cards,
+    keyed by the investigator who committed them. Rebuilt from
+    @skillTestCommittedCards@ by 'preloadEntities' before every message, for defs
+    that ask for it with 'CommittedEffect'; a committed skill already has a real
+    'Skill' entity and is skipped.
+  -}
   , gameInDiscardEntities :: Map InvestigatorId Entities
   , gameInSearchEntities :: Entities
   , -- Player Details
@@ -104,6 +128,15 @@ data Game = Game
   , gameRemovedFromPlay :: [Card]
   , gameInSetup :: Bool
   , gameGameState :: GameState
+  , -- How a finished game ended. 'Nothing' while it is still running, and
+    -- also for every game that finished before outcomes were recorded; see
+    -- "Arkham.Game.Outcome" for why those are reconstructed on read rather
+    -- than written back.
+    gameOutcome :: Maybe GameOutcome
+  , -- The most recent scenario resolution the game saw, kept so a finished
+    -- game can name the ending it stopped on. The campaign keeps a resolution
+    -- per scenario but not which was last, and a standalone keeps none at all.
+    gameLastResolution :: Maybe Ending
   , gameSkillTestResults :: Maybe SkillTestResultsData
   , gameEnemyMoving :: Maybe EnemyId
   , gameEnemyEvading :: Maybe EnemyId
@@ -117,11 +150,12 @@ data Game = Game
     -- publish time and cleared by the next unretained ask, so it always
     -- describes the question currently on the game (#4787).
     gameRetainedQuestion :: Bool
-  , -- | Open multi-seat barriers, keyed by the batch that owns each one. Holds the
-    -- pending seats and the continuation, so "everyone is ready" is a pure
-    -- function of state rather than of where the queue happens to have drained to.
-    -- See "Arkham.SimultaneousAsk" and @docs/multi-seat-barrier.md@.
-    gameSimultaneousAsks :: Map BatchId (SimultaneousAsk Message)
+  , gameSimultaneousAsks :: Map BatchId (SimultaneousAsk Message)
+  {- ^ Open multi-seat barriers, keyed by the batch that owns each one. Holds the
+  pending seats and the continuation, so "everyone is ready" is a pure
+  function of state rather than of where the queue happens to have drained to.
+  See "Arkham.SimultaneousAsk" and @docs/multi-seat-barrier.md@.
+  -}
   , -- handling time warp
     gameActionCanBeUndone :: Bool
   , gameActionDiff :: [Diff.Patch]
@@ -132,6 +166,15 @@ data Game = Game
     gameActionSnapshot :: Transient Game
   , gameInAction :: Bool
   , gameCards :: Map CardId Card
+  , gameCollectionCards :: Transient (Map CardCode CustomCard)
+  -- ^ The answering player's library, available to collection searches only at runtime.
+  , gameCustomCards :: Map CardCode CustomCard
+  {- ^ Cards invented at runtime from the debug menu. The engine's def and
+  builder maps are compile-time, so these are the authority for any card code
+  carrying the custom prefix; deserializing a game re-registers them into
+  "Arkham.Card.CustomCard"'s process-global registry before its entities are
+  parsed.
+  -}
   , gameCardUses :: Map CardCode [InvestigatorId]
   , -- handling costs
     gameActiveCost :: Map ActiveCostId ActiveCost
@@ -149,8 +192,42 @@ data Game = Game
   , gameUndoTurnStep :: Maybe Int
   , gameUndoPhaseStep :: Maybe Int
   , gameUndoRoundStep :: Maybe Int
+  , gameUndoScenarioStep :: Maybe Int
+  {- ^ The scenario step the CURRENT scenario began at, i.e. what "restart
+  scenario" undoes to. Normally step 1, but a scenario that starts a
+  second scenario inside the same game (Fortune and Folly, Part II)
+  moves it forward so a restart there does not rewind into Part I.
+  'Nothing' on games saved before this field existed; readers fall back
+  to 1.
+  -}
   , gameAsIfAtIgnored :: Set InvestigatorId -- transient: investigators with AsIfAt suppressed during window processing
   , gameLocationOffsets :: Map LocationId (Double, Double) -- player-driven board layout overrides; shared across players
+  , gameCardPlayStack :: [CardId]
+  {- ^ The cards whose log block is open, innermost last: a card being played,
+    or an encounter card being drawn and resolved.
+
+    Log-only, and here rather than in the narrator because the narrator cannot
+    hold it: its ref lives for one action, and a reaction to a card entering
+    play (Research Librarian) ends the action between paying for the card and
+    resolving it. The 'Arkham.ActiveCost.ActiveCost' cannot stand in either --
+    @PayCostFinished@ deletes it as soon as the cost is paid, long before the
+    card resolves.
+
+    A stack, not a @Maybe@: playing a card can play another one, and a drawn
+    treachery can surge into the next one.
+  -}
+  , gameLogBlockStack :: [Text]
+  {- ^ The log blocks a resolving action has opened, innermost last.
+
+    The same job as 'gameCardPlayStack' and here for the same reason: a block
+    that spans an ask cannot be held by the narrator, whose ref is rebuilt every
+    action. A multi-step action (Against the Wendigo's Navigate) opens one so
+    everything the step does is filed under it rather than scattered beside it.
+
+    Opened and closed by 'Arkham.Message.OpenLogBlock' \/
+    'Arkham.Message.CloseLogBlock', and swept whenever the active abilities are,
+    so an action that never finishes cannot leave one capturing later rows.
+  -}
   }
   deriving stock (Eq, Show)
 

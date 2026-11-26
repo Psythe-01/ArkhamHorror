@@ -12,20 +12,20 @@ import Arkham.SlotType
 
 unsolvedCase :: CardDef
 unsolvedCase =
-  (event "05010" "Unsolved Case" 4 Neutral)
-    { cdCardTraits = setFromList [Insight, Mystery]
-    , cdCardSubType = Just Weakness
-    , cdLevel = Nothing
-    }
+  signature "05002"
+    $ (event "05010" "Unsolved Case" 4 Neutral)
+      { cdCardTraits = setFromList [Insight, Mystery]
+      , cdCardSubType = Just Weakness
+      }
 
 lodgeDebts :: CardDef
 lodgeDebts =
-  (event "05012" "Lodge \"Debts\"" 10 Neutral)
-    { cdCardTraits = singleton Pact
-    , cdCardSubType = Just Weakness
-    , cdLevel = Nothing
-    , cdOutOfPlayEffects = [InHandEffect]
-    }
+  signature "05003"
+    $ (event "05012" "Lodge \"Debts\"" 10 Neutral)
+      { cdCardTraits = singleton Pact
+      , cdCardSubType = Just Weakness
+      , cdOutOfPlayEffects = [InHandEffect]
+      }
 
 darkInsight :: CardDef
 darkInsight =
@@ -80,6 +80,7 @@ interrogate =
             (exists $ NonEliteEnemy <> EnemyAt YourLocation <> CanParleyEnemy You)
             (exists $ EnemyWithTrait Humanoid <> EnemyAt YourLocation <> CanParleyEnemy You)
     , cdActions = #parley
+    , cdTags = [discoversCluesTag]
     }
 
 delayTheInevitable :: CardDef
@@ -101,6 +102,7 @@ connectTheDots =
           $ exists
           $ LocationWithLowerPrintedShroudThan YourLocation
           <> LocationWithDiscoverableCluesBy You
+    , cdTags = [discoversCluesTag]
     }
 
 moneyTalks :: CardDef
@@ -126,7 +128,9 @@ denyExistence =
             ]
     }
  where
-  source = SourceMatchesAny [SourceIsEnemyAttack AnyEnemy, Matcher.EncounterCardSource]
+  source =
+    Matcher.SourceIsCancelable
+      $ SourceMatchesAny [SourceIsEnemyAttack AnyEnemy, Matcher.EncounterCardSource]
 
 eldritchInspiration :: CardDef
 eldritchInspiration =
@@ -175,6 +179,7 @@ intelReport =
                   (LocationMatchAny [LocationWithDistanceFrom n YourLocation Anywhere | n <- [0 .. 2]])
             ]
     , cdOutOfPlayEffects = [InHandEffect]
+    , cdTags = [discoversCluesTag]
     }
 
 banish1 :: CardDef
@@ -222,6 +227,7 @@ bellyOfTheBeast =
           $ SuccessResult
           $ atLeast 2
     , cdCriteria = Just $ exists $ YourLocation <> LocationWithDiscoverableCluesBy You
+    , cdTags = [discoversCluesTag]
     }
 
 warningShot :: CardDef
@@ -308,6 +314,7 @@ ghastlyRevelation =
     { cdSkills = [#intellect, #intellect]
     , cdCardTraits = singleton Spirit
     , cdAttackOfOpportunityModifiers = [DoesNotProvokeAttacksOfOpportunity]
+    , cdTags = [discoversCluesTag]
     }
 
 smallFavor :: CardDef
@@ -349,7 +356,9 @@ denyExistence5 =
     , cdLevel = Just 5
     }
  where
-  source = SourceMatchesAny [SourceIsEnemyAttack AnyEnemy, Matcher.EncounterCardSource]
+  source =
+    Matcher.SourceIsCancelable
+      $ SourceMatchesAny [SourceIsEnemyAttack AnyEnemy, Matcher.EncounterCardSource]
 
 trialByFire :: CardDef
 trialByFire =

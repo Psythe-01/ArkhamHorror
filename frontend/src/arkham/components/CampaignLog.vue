@@ -1,9 +1,11 @@
 <script lang="ts" setup>
 import * as Arkham from '@/arkham/types/Game'
-import { LogContents, LogKey, formatKey, logContentsDecoder } from '@/arkham/types/Log'
+import { LogContents, LogKey, formatKey, homebrewScopeFromCampaignId, logContentsDecoder, logKeyTitle } from '@/arkham/types/Log'
 import { toCapitalizedWords, formatContent } from '@/arkham/helpers'
 import { cardArt } from '@/arkham/cardImages'
+import { hasEngineCardDef } from '@/arkham/customCards'
 import { computed, ref, onMounted, onUnmounted, watch, type Component } from 'vue'
+import { useDebug } from '@/arkham/debug'
 import { fetchAchievements, fetchCard, fetchGameAchievements } from '@/arkham/api'
 import type { Achievement } from '@/arkham/types/Achievement'
 import type { CardDef } from '@/arkham/types/CardDef'
@@ -17,24 +19,34 @@ import Supplies from '@/arkham/components/Supplies.vue'
 import XpBreakdown from '@/arkham/components/XpBreakdown.vue'
 import { type XpBreakdown as XpBreakdownType, type XpBreakdownStep, xpBreakdownDecoder } from '@/arkham/types/Xp'
 import { type TokenFace, tokenFaceDecoder } from '@/arkham/types/ChaosToken'
+import { type ChaosBagChange, type RecordCountChange, chaosBagChangeDecoder, recordCountChangeDecoder } from '@/arkham/types/Campaign'
 import * as JsonDecoder from 'ts.data.json'
 import InvestigatorRow from '@/arkham/components/InvestigatorRow.vue'
 import CampaignLogSection from '@/arkham/components/CampaignLogSection.vue'
+import { campaignLogEditor } from '@/arkham/campaignLogEditors'
+import CampaignLogDebug from '@/arkham/components/debug/CampaignLogDebug.vue'
+import DebugToggle from '@/arkham/components/debug/DebugToggle.vue'
+import { customLogText } from '@/arkham/debugPlayer'
 import CampaignLogSpecialRules from '@/arkham/components/CampaignLogSpecialRules.vue'
 import CampaignLogRecordedSets from '@/arkham/components/CampaignLogRecordedSets.vue'
 import CampaignLogInvestigatorSection from '@/arkham/components/CampaignLogInvestigatorSection.vue'
 import CampaignLogPartners from '@/arkham/components/CampaignLogPartners.vue'
 import { achievementCatalog, activeAchievementPart, type AchievementPart } from '@/arkham/achievements'
+import { narrativeEntry, narrativeOf, narrativeTitle } from '@/arkham/composables/useNarrative'
 import CampaignLogChaosBag from '@/arkham/components/CampaignLogChaosBag.vue'
 import CampaignLogUltimatumsAndBoons from '@/arkham/components/CampaignLogUltimatumsAndBoons.vue'
 import CampaignLogAchievements from '@/arkham/components/CampaignLogAchievements.vue'
+import CampaignLogAbout from '@/arkham/components/CampaignLogAbout.vue'
 import CampaignLogAdditionalSection from '@/arkham/components/CampaignLogAdditionalSection.vue'
 import campaignJSON from '@/arkham/data/campaigns.json'
+import { homebrewCampaigns, homebrewCampaignScope, homebrewStandaloneScenarios } from '@/arkham/homebrewData'
 import { useI18n } from 'vue-i18n'
 import { useDbCardStore } from '@/stores/dbCards'
+import { localizedInvestigatorName } from '@/arkham/investigatorName'
 
 import DiscoveredRunes from '@/arkham/components/TheDrownedCity/DiscoveredRunes.vue'
 import ArtifactsEarned from '@/arkham/components/TheDrownedCity/ArtifactsEarned.vue'
+import MemoriesRecovered from '@/arkham/components/TheInnsmouthConspiracy/MemoriesRecovered.vue'
 import ResidentNotes from '@/arkham/components/TheFeastOfHemlockVale/ResidentNotes.vue'
 import AreasSurveyed from '@/arkham/components/TheFeastOfHemlockVale/AreasSurveyed.vue'
 import DayTimeTracker from '@/arkham/components/TheFeastOfHemlockVale/DayTimeTracker.vue'
@@ -48,9 +60,9 @@ export interface Props {
 const props = defineProps<Props>()
 const emit = defineEmits<{ refresh: [] }>()
 const store = useDbCardStore()
-const { t, tm } = useI18n()
+const { t, te, tm } = useI18n()
 
-type LogTab = 'log' | 'investigators' | 'rules' | 'achievements' | `additional:${number}`
+type LogTab = 'log' | 'investigators' | 'rules' | 'achievements' | 'about' | `additional:${number}`
 const activeTab = ref<LogTab>('log')
 
 const achievements = ref<Achievement[]>([])
@@ -85,7 +97,7 @@ const sectionComponentById: Record<string, Component> = {
 }
 
 // --- Utilities -----------------------------------------------------------------
-const EMPTY_LOG: LogContents = { recorded: [], recordedSets: {}, recordedCounts: [], partners: {}, options: [] }
+const EMPTY_LOG: LogContents = { recorded: [], crossedOut: [], recordedSets: {}, recordedCounts: [], partners: {}, options: [] }
 
 const fullName = (name: Name): string => (name.subtitle ? `${name.title}: ${name.subtitle}` : name.title)
 
@@ -109,9 +121,27 @@ const campaignDefinition = computed<CampaignDefinition | null>(() => {
   return (campaignJSON as CampaignDefinition[]).find((c) => c.id === campaignId) ?? null
 })
 
+// Scope for homebrew keys recorded before their campaign added a scope prefix.
+const homebrewScope = computed(() => homebrewScopeFromCampaignId(props.game.campaign?.id))
+
+// Debug mode reveals the log's debug controls and the custom-entries editor.
+const debug = useDebug()
+const logDebugging = computed(() => debug.active)
+
+const customLogEditor = computed(() => campaignLogEditor(homebrewScope.value))
+const campaignEditorOpen = ref(false)
+watch(() => props.game.campaign?.id, () => { campaignEditorOpen.value = false })
+
 const additionalLogSections = computed(() => campaignDefinition.value?.additional ?? [])
 const additionalTabId = (index: number): `additional:${number}` => `additional:${index}`
 const isAdditionalTab = (tab: LogTab): tab is `additional:${number}` => tab.startsWith('additional:')
+
+// Memories Recovered gets its own checklist (and its own debug toggle), so it is
+// kept out of the generic recorded-sets list below.
+const MEMORIES_SET_KEY = 'theInnsmouthConspiracy.key.memoriesRecovered'
+const showMemoriesRecovered = computed(() =>
+  props.game.campaign?.id === '07' || props.game.campaign?.id === ':return-to-the-innsmouth-conspiracy'
+)
 
 const hemlockDayTime = computed(() => {
   if (props.game.campaign?.id !== '10') return null
@@ -182,6 +212,22 @@ if (otherCampaignAttrs.value?.chaosBag) {
     .catch(() => { otherChaosBag.value = null })
 }
 
+const otherChaosBagHistory = ref<ChaosBagChange[] | null>(null)
+if (otherCampaignAttrs.value?.chaosBagHistory) {
+  JsonDecoder.array(chaosBagChangeDecoder, 'ChaosBagChange[]')
+    .decodePromise(otherCampaignAttrs.value.chaosBagHistory)
+    .then(res => { otherChaosBagHistory.value = res })
+    .catch(() => { otherChaosBagHistory.value = null })
+}
+
+const otherRecordCountHistory = ref<RecordCountChange[] | null>(null)
+if (otherCampaignAttrs.value?.recordCountHistory) {
+  JsonDecoder.array(recordCountChangeDecoder, 'RecordCountChange[]')
+    .decodePromise(otherCampaignAttrs.value.recordCountHistory)
+    .then(res => { otherRecordCountHistory.value = res })
+    .catch(() => { otherRecordCountHistory.value = null })
+}
+
 // A mapping of title → LogContents. When there is no split, we expose just the main one.
 const logMap = computed<Record<string, LogContents>>(() => {
   const title = dreamModeTitle.value
@@ -221,6 +267,19 @@ const remembered = computed(() => {
   const toKey = (s: string) => (s.charAt(0).toLowerCase() + s.slice(1)).replace(/'/g, '')
   return log.map((record: Remembered) => {
     if (record.tag == 'YouOweBiancaResources') return `You owe Bianca resources (${record.contents})`
+    /* A homebrew key names its own campaign scope (`circusExMortis.AViceForOpulence`),
+     * so it reads from the campaign rather than from whichever scenario is showing --
+     * the same split `formatKey` makes for the campaign log. A key written without one
+     * (a custom card's, say) falls back to the campaign whose log we are rendering. */
+    if (record.tag === 'HomebrewRemembered' && record.homebrewKey) {
+      const [scope, key] = record.homebrewKey.split('.', 2)
+      const path = key
+        ? `${toKey(scope)}.remembered.${toKey(key)}`
+        : `${homebrewScope.value}.remembered.${toKey(record.homebrewKey)}`
+      const named = { ...(record.payload ?? {}), name: record.name ? simpleName(record.name) : '' }
+      const translated = t(path, named)
+      return translated === path ? logTitle(path) : translated
+    }
     if (record.tag === 'RememberedName' && record.actualTag && record.name) {
       return t(`${prefix}.remembered.${toKey(record.actualTag)}`, {
         name: simpleName(record.name),
@@ -237,15 +296,49 @@ const remembered = computed(() => {
 // duplicating it. The section is shown only while that scenario is in play.
 type SpecialRule = { title?: string; bodyKey: string }
 
+/* A partial translation carries the whole array -- its length is read from the active
+locale -- but not necessarily every title, so ask English before dropping a heading.
+`t` on the key already falls back there; only this presence check needed telling. */
+const hasRuleTitle = (rule: any, key: string) => !!rule?.title || te(`${key}.title`, 'en')
+
+/* Without that array, the rules are read off the blocks the backend already
+reads out during setup -- `<scenario>.rules.<name>` behind the `additionalRules`
+helper, and a campaign's own `additionalRulesAndClarifications` -- so a rule the
+engine prints is listed here without a second hand-written copy of it. Entries
+are `{ title, body }`, and the block's own `title` is the section heading rather
+than a rule. An older block whose entries are plain strings carries its heading
+inside the body, so it contributes a body and no title. */
+const ruleBlocks = ['rules', 'additionalRulesAndClarifications', 'additionalRules'] as const
+
+const rulesFromBlock = (at: string, entries: Record<string, unknown>): SpecialRule[] =>
+  Object.entries(entries)
+    .filter(([name]) => name !== 'title')
+    .map(([name, entry]) => {
+      const { title, body } = (entry ?? {}) as { title?: unknown; body?: unknown }
+      return {
+        title: title ? formatContent(t(`${at}.${name}.title`)) : undefined,
+        bodyKey: body ? `${at}.${name}.body` : `${at}.${name}`,
+      }
+    })
+
 const rulesAtScope = (scope: string | null): SpecialRule[] => {
   if (!scope) return []
   const key = `${scope}.specialRules`
   const raw = tm(key) as unknown
-  if (!Array.isArray(raw)) return []
-  return raw.map((rule: any, i: number) => ({
-    title: rule.title ? formatContent(t(`${key}[${i}].title`)) : undefined,
-    bodyKey: `${key}[${i}].body`,
-  }))
+  if (Array.isArray(raw)) {
+    return raw.map((rule: any, i: number) => ({
+      title: hasRuleTitle(rule, `${key}[${i}]`) ? formatContent(t(`${key}[${i}].title`)) : undefined,
+      bodyKey: `${key}[${i}].body`,
+    }))
+  }
+  for (const block of ruleBlocks) {
+    const at = `${scope}.${block}`
+    const entries = tm(at) as unknown
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) continue
+    const rules = rulesFromBlock(at, entries as Record<string, unknown>)
+    if (rules.length > 0) return rules
+  }
+  return []
 }
 
 const specialRules = computed<SpecialRule[]>(() =>
@@ -280,7 +373,7 @@ const keywordsAtScope = (scope: string | null): KeywordsSection | null => {
   return {
     title: t(`${key}.title`),
     rules: entries.map((rule: any, i: number) => ({
-      title: rule.title ? formatContent(t(`${key}.entries[${i}].title`)) : undefined,
+      title: hasRuleTitle(rule, `${key}.entries[${i}]`) ? formatContent(t(`${key}.entries[${i}].title`)) : undefined,
       bodyKey: `${key}.entries[${i}].body`,
     })),
   }
@@ -298,6 +391,116 @@ const hasRules = computed(() =>
 
 watch(hasRules, (has) => {
   if (!has && activeTab.value === 'rules') activeTab.value = 'log'
+})
+
+// --- About (homebrew boxes only) ------------------------------------------------
+/* Who made the fan box being played, and whatever its back pages print: Credits,
+Acknowledgements, Design Notes. It lives in the box's own locale scope as
+
+  <scope>.about = {
+    blurb?,
+    sections: [{ title?, rows?: [{ role, names }], text?: [...], spoiler? }],
+    notes?: [...]
+  }
+
+so a box opts in by shipping the block -- nothing is registered here. Sections
+render in the order shipped, which is the order the box prints them; a `rows`
+section with no title is the common case and falls back to "Credits". A role may
+repeat (Against the Wendigo proofreads in two languages), so rows are positional.
+
+Only a `:`-prefixed id resolves to a homebrew scope and official content has no
+`about` block, which is what keeps the tab off it -- vue-i18n answers a missing
+scope with an empty object rather than undefined, so presence is tested on the
+contents. */
+type Credit = { role: string; names: string }
+type AboutSection = { title: string; rows: Credit[]; text: string[]; spoiler: boolean }
+
+const homebrewBoxScope = computed<string | null>(() => {
+  const scenario = props.game.scenario
+  if (scenario?.id.startsWith('c:')) return scenarioToKeyI18n(scenario)
+  return homebrewScopeFromCampaignId(props.game.campaign?.id) ?? null
+})
+
+/* A community narrative variant ships its own front matter -- preface, how to
+use it, acknowledgments -- in the same file as its prose, so it lands at the
+campaign's own scope once merged. The About tab reads that scope, which has no
+`about` block in a game without a variant. */
+const narrativeAboutScope = computed<string | null>(() => {
+  if (!narrativeOf(props.game)) return null
+  const campaignId = props.game.campaign?.id
+  return campaignId ? campaignIdToI18n(campaignId) : null
+})
+
+const aboutScope = computed<string | null>(() => homebrewBoxScope.value ?? narrativeAboutScope.value)
+
+/* The box's entry in the chooser data, for its name and designer: a homebrew
+campaign declares them in campaign.json, a scenario-only box in its
+scenarios.json. */
+const homebrewBoxEntry = computed(() => {
+  const scope = homebrewBoxScope.value
+  if (!scope) return null
+  return (
+    homebrewCampaigns.find((c) => homebrewCampaignScope(c.id) === scope) ??
+    homebrewStandaloneScenarios.find((entry) => homebrewCampaignScope(entry.campaign ?? '') === scope) ??
+    null
+  )
+})
+
+/* Truthiness, not a string check, on every leaf: vue-i18n hands back a compiled
+message function rather than a string once messages are precompiled, which is the
+assumption rulesAtScope already makes. */
+const aboutSections = (scope: string, raw: unknown): AboutSection[] => {
+  const list = (raw as { sections?: unknown }).sections
+  if (!Array.isArray(list)) return []
+  return list.map((entry, i) => {
+    const at = `${scope}.about.sections[${i}]`
+    const section = (entry ?? {}) as { title?: unknown; rows?: unknown; text?: unknown; spoiler?: unknown }
+    const rows: Credit[] = Array.isArray(section.rows)
+      ? section.rows.map((_, r) => ({
+          role: t(`${at}.rows[${r}].role`),
+          names: t(`${at}.rows[${r}].names`),
+        }))
+      : []
+    const text: string[] = Array.isArray(section.text)
+      ? section.text.map((_, x) => t(`${at}.text[${x}]`))
+      : []
+    return {
+      title: section.title ? t(`${at}.title`) : t('campaignLog.about.credits'),
+      rows,
+      text,
+      spoiler: !!section.spoiler,
+    }
+  }).filter((section) => section.rows.length > 0 || section.text.length > 0)
+}
+
+const about = computed(() => {
+  const scope = aboutScope.value
+  if (!scope) return null
+  const raw = tm(`${scope}.about`) as unknown
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const sections = aboutSections(scope, raw)
+  const rawNotes = (raw as { notes?: unknown }).notes
+  const notes: string[] = Array.isArray(rawNotes)
+    ? rawNotes.map((_, i) => t(`${scope}.about.notes[${i}]`))
+    : []
+  const hasBlurb = !!(raw as { blurb?: unknown }).blurb
+  if (!hasBlurb && sections.length === 0 && notes.length === 0) return null
+  const narrative = narrativeEntry(narrativeOf(props.game))
+  return {
+    title: homebrewBoxEntry.value?.name
+      ?? (narrative ? narrativeTitle(narrative, props.game.campaign?.id) : null)
+      ?? t(`${scope}.name`),
+    designer: homebrewBoxEntry.value?.designer ?? narrative?.designer,
+    beta: !!narrative?.beta,
+    url: narrative?.url,
+    blurb: hasBlurb ? t(`${scope}.about.blurb`) : undefined,
+    sections,
+    notes,
+  }
+})
+
+watch(about, (panel) => {
+  if (!panel && activeTab.value === 'about') activeTab.value = 'log'
 })
 
 watch(additionalLogSections, (sections) => {
@@ -370,14 +573,26 @@ const TDC_TASK_KEYS = new Set([
   'PlumbTheDepths',
 ])
 
-const recorded = computed(() => {
+const recordedKeys = computed(() => {
   return selectedLog.value.recorded
     .filter(r => !['Teachings1', 'Teachings2', 'Teachings3'].includes(r.tag))
     .filter((c) => !isSection(c))
     .filter((c) => !(c.tag === 'TheDrownedCityKey' && TDC_ARTIFACT_KEYS.has(String((c as any).contents))))
     .filter((c) => !(c.tag === 'TheDrownedCityKey' && TDC_TASK_KEYS.has(String((c as any).contents))))
-    .map(formatKey)
 })
+
+const recorded = computed(() => recordedKeys.value.map((k: LogKey) => formatKey(k, homebrewScope.value)))
+
+// A player-typed entry (see `customLogText`) reads exactly as it was typed; its
+// locale path would lose capitals and apostrophes.
+const logKeyLabel = (k: LogKey) => customLogText(k.raw) ?? logTitle(formatKey(k, homebrewScope.value))
+const recordedTitles = computed(() => recordedKeys.value.map(logKeyLabel))
+
+/* An erased record is taken out of `recorded`, but the log still shows the line
+ * struck through, so it is listed after the standing ones. */
+const crossedOutKeys = computed(() => selectedLog.value.crossedOut.filter((c) => !isSection(c)))
+const crossedOut = computed(() => crossedOutKeys.value.map((k: LogKey) => formatKey(k, homebrewScope.value)))
+const crossedOutTitles = computed(() => crossedOutKeys.value.map(logKeyLabel))
 
 type SectionModel = {
   key: string
@@ -545,6 +760,14 @@ const partners = computed(() => (selectedLog.value as any).partners ?? {})
 const chaosBag = computed(() =>
   showingMain.value ? (props.game.campaign?.chaosBag ?? []) : (otherChaosBag.value ?? [])
 )
+
+const chaosBagHistory = computed<ChaosBagChange[]>(() =>
+  showingMain.value ? (props.game.campaign?.chaosBagHistory ?? []) : (otherChaosBagHistory.value ?? [])
+)
+
+const recordCountHistory = computed<RecordCountChange[]>(() =>
+  showingMain.value ? (props.game.campaign?.recordCountHistory ?? []) : (otherRecordCountHistory.value ?? [])
+)
 const hasSupplies = computed(() => Object.values(investigators.value).some(i => i.supplies.length > 0))
 
 // --- Investigator log sections --------------------------------------------------
@@ -561,7 +784,7 @@ const investigatorRecorded = (log: LogContents) =>
   (log.recorded ?? [])
     .filter(r => !['Teachings1', 'Teachings2', 'Teachings3'].includes(r.tag))
     .filter(r => !isSection(r))
-    .map(formatKey)
+    .map((k: LogKey) => formatKey(k, homebrewScope.value))
 
 const investigatorRecordedCounts = (log: LogContents) =>
   (log.recordedCounts ?? []).filter(([k]) => !isSection(k))
@@ -610,8 +833,11 @@ async function loadMissingCards() {
     for (const [key, setValues] of Object.entries(sets ?? {})) {
       if (NON_CARD_KEYS.has(key)) continue
       for (const val of (setValues as any[]) ?? []) {
+        // An entry that says it is not a card code is not one to go looking for.
+        const recordType = (val as any)?.recordType
+        if (recordType && recordType !== 'RecordableCardCode') continue
         const code = (val as any).contents
-        if (code && typeof code === 'string' && !findCard(code)) missing.add(code)
+        if (code && typeof code === 'string' && hasEngineCardDef(code) && !findCard(code)) missing.add(code)
       }
     }
   }
@@ -634,8 +860,23 @@ onMounted(loadMissingCards)
 watch([recordedSets, selectedTitle, investigators], loadMissingCards)
 
 // --- Display helpers ------------------------------------------------------------
+
+/* A log key path as a title. A custom card's homebrew key has no locale entry, so
+ * a bare `t` would print the path. */
+const logTitle = (path: string) => logKeyTitle(path, t)
+
 const isSeal = (key: string): boolean =>
   ['edgeOfTheEarth.key.sealsRecovered', 'edgeOfTheEarth.key.sealsPlaced'].includes(key)
+
+/* A constructor name as words, the way the engine's own `displayTrait` writes one
+ * -- a space where a lower case letter meets an upper, capitals left alone. The
+ * prompt that recorded the trait was labelled with `displayTrait`, so the log has
+ * to agree with it: "Elder Thing", not "Elder thing". */
+const splitCamelCase = (name: string): string => name.replace(/([a-z])([A-Z])/g, '$1 $2')
+
+/* What kind of thing an entry holds, which the entry itself says. Absent on the
+ * older shape, where every entry under a set key was a card code. */
+const recordableType = (value: any): string | undefined => value?.recordType
 
 const displayRecordValue = (key: string, value: any): string => {
   const contents: string | undefined = value.contents || value.recordVal?.contents
@@ -673,6 +914,18 @@ const displayRecordValue = (key: string, value: any): string => {
   }
 
   if (isSeal(key)) return ''
+
+  /* A `SomeRecorded` names its own recordable type, so an entry that is not a card
+   * code says so and must not be looked up as one -- that is what put "unknown" on
+   * screen for every trait a custom card recorded. Below the per-key branches, so a
+   * key with a locale entry keeps it -- a memory is a `RecordableMemory`, and the
+   * generic path printed "AMeeting With Thomas Dawson". */
+  const recordType = recordableType(value)
+  if (recordType && recordType !== 'RecordableCardCode') {
+    if (contents === undefined || contents === null) return ''
+    // A trait, a memento, a memory: all written as their constructor name.
+    return typeof contents === 'string' ? splitCamelCase(contents) : String(contents)
+  }
 
   const code = contents
   return code ? cardCodeToTitle(code) : ''
@@ -835,6 +1088,12 @@ onUnmounted(() => {
             @click="activeTab = 'achievements'"
           >{{ t('achievements.tabTitle') }}</button>
           <button
+            v-if="about"
+            type="button"
+            :class="{ active: activeTab === 'about' }"
+            @click="activeTab = 'about'"
+          >{{ t('campaignLog.tabs.about') }}</button>
+          <button
             v-for="(section, index) in additionalLogSections"
             :key="section.title"
             type="button"
@@ -881,6 +1140,17 @@ onUnmounted(() => {
           :part="activeCampaignPart"
         />
 
+        <CampaignLogAbout
+          v-if="about && activeTab === 'about'"
+          :title="about.title"
+          :blurb="about.blurb"
+          :designer="about.designer"
+          :beta="about.beta"
+          :url="about.url"
+          :sections="about.sections"
+          :notes="about.notes"
+        />
+
         <template v-for="(section, index) in additionalLogSections" :key="section.title">
           <CampaignLogAdditionalSection
             v-if="activeTab === additionalTabId(index)"
@@ -914,7 +1184,7 @@ onUnmounted(() => {
             <div class="supplies-content">
               <Supplies v-for="i in investigators" :key="i.id" :player="i">
                 <template #heading>
-                  <h3>{{ i.name.title }}</h3>
+                  <h3>{{ localizedInvestigatorName(i.name.title) }}</h3>
                 </template>
               </Supplies>
             </div>
@@ -945,7 +1215,9 @@ onUnmounted(() => {
 
           <CampaignLogChaosBag
             v-if="chaosBag.length > 0"
+            :game="game"
             :chaosBag="chaosBag"
+            :history="chaosBagHistory"
           />
 
           <CampaignLogUltimatumsAndBoons
@@ -955,10 +1227,34 @@ onUnmounted(() => {
             :rolled="game.settings.settingsRolledUltimatumOrBoon"
           />
 
+          <CampaignLogDebug
+            v-if="logDebugging && showingMain"
+            :game="game"
+            :log="selectedLog"
+            :homebrewScope="homebrewScope"
+          />
+
+          <div v-if="showingMain && logDebugging && customLogEditor" class="log-debug-actions">
+            <DebugToggle
+              v-if="customLogEditor"
+              :active="campaignEditorOpen"
+              :aria-expanded="campaignEditorOpen"
+              @click="campaignEditorOpen = !campaignEditorOpen"
+            >{{ t('debug.campaign.editCampaignEntries') }}</DebugToggle>
+          </div>
+          <component
+            v-if="customLogEditor && campaignEditorOpen && showingMain"
+            :is="customLogEditor"
+            :game="game"
+            :log="selectedLog"
+            @refresh="emit('refresh')"
+          />
+
           <CampaignLogSection
-            v-if="recorded.length > 0"
+            v-if="recorded.length > 0 || crossedOut.length > 0"
             :title="t('campaignLog.campaignNotes')"
-            :items="recorded.map(r => t(r))"
+            :items="[...recordedTitles, ...crossedOutTitles]"
+            :crossed="crossedOutTitles"
           />
 
           <!-- Campaign sections -->
@@ -977,7 +1273,7 @@ onUnmounted(() => {
             <CampaignLogSection
               v-else
               :title="t(section.titleKey)"
-              :items="section.records.map(r => t(r))"
+              :items="section.records.map(logTitle)"
             />
           </template>
 
@@ -989,16 +1285,28 @@ onUnmounted(() => {
             :recordedCounts="m.recordedCounts"
             :recordedSetsEntries="m.recordedSetsEntries"
             :displayRecordValue="displayRecordValue"
+            :homebrewScope="homebrewScope"
           />
 
           <ArtifactsEarned v-if="game.campaign?.id === '11'" :log="selectedLog" :game-id="game.id" @refresh="emit('refresh')" />
           <DiscoveredRunes v-if="game.campaign?.id === '11'" :log="selectedLog" :game-id="game.id" @refresh="emit('refresh')" />
+          <MemoriesRecovered
+            v-if="showMemoriesRecovered"
+            :log="selectedLog"
+            :campaign-id="game.campaign?.id"
+            :game-id="game.id"
+            :displayRecordValue="displayRecordValue"
+            @refresh="emit('refresh')"
+          />
 
           <!-- Campaign recorded sets + counts -->
           <CampaignLogRecordedSets
-            :entries="(Object.entries(recordedSets) as [string, any[]][]).filter(([k]) => !k.toLowerCase().includes('discoveredglyph'))"
+            :game="game"
+            :entries="(Object.entries(recordedSets) as [string, any[]][]).filter(([k]) => !k.toLowerCase().includes('discoveredglyph') && !(showMemoriesRecovered && k === MEMORIES_SET_KEY))"
             :counts="recordedCounts"
+            :countHistory="recordCountHistory"
             :displayRecordValue="displayRecordValue"
+            :homebrewScope="homebrewScope"
           />
 
           <CampaignLogPartners
@@ -1006,6 +1314,7 @@ onUnmounted(() => {
             :partners="partners"
             :cardCodeToTitle="cardCodeToTitle"
           />
+
         </div>
         </template>
       </div>
@@ -1122,6 +1431,8 @@ onUnmounted(() => {
   background: transparent;
   border: 0;
   border-bottom: 2px solid transparent;
+  /* The global button radius would curl the active underline up at both ends. */
+  border-radius: 0;
   margin-bottom: -1px;
   padding: 10px 18px;
   font-family: teutonic, sans-serif;
@@ -1207,6 +1518,14 @@ h1 {
   flex-direction: column;
   gap: 20px;
 }
+
+.log-debug-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 
 .hemlock-overview {
   display: flex;

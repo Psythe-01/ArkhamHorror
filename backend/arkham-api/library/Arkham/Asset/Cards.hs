@@ -2,12 +2,14 @@ module Arkham.Asset.Cards (module Arkham.Asset.Cards, module X) where
 
 import Arkham.Asset.Cards.AndrePatel as X
 import Arkham.Asset.Cards.CarolynFern2 as X
+import Arkham.Asset.Cards.ChildrenOfBlood as X
 import Arkham.Asset.Cards.Core2026 as X
 import Arkham.Asset.Cards.EdgeOfTheEarth as X
 import Arkham.Asset.Cards.MarieLambeau2 as X
 import Arkham.Asset.Cards.MiguelDeLaCruz as X
 import Arkham.Asset.Cards.NightOfTheZealot as X
 import Arkham.Asset.Cards.Parallel as X
+import Arkham.Asset.Cards.PowerOfTheDreamlands as X
 import Arkham.Asset.Cards.Promo as X
 import Arkham.Asset.Cards.RedTideRising as X
 import Arkham.Asset.Cards.RelicsOfThePast as X
@@ -198,11 +200,14 @@ allPlayerAssetCards =
       , chainsaw4
       , charisma3
       , charlesRossEsq
+      , charlieKaneKnowsAGuy
       , charonsObol1
       , chemistrySet
       , cherishedKeepsake
       , cherishedKeepsake1
       , chicagoTypewriter4
+      , chosenOfZburamoarteCompelledToFeed
+      , chosenOfZburamoarteFightingTheHunger
       , chuckFergus2
       , chuckFergus5
       , claireWilson
@@ -264,6 +269,7 @@ allPlayerAssetCards =
       , delilahORourke3
       , deloresGadling
       , dendromorphosis
+      , detectiveReynoldsInOverHisHead
       , detectivesColt1911s
       , detectiveSherman3
       , deVermisMysteriis2
@@ -384,6 +390,7 @@ allPlayerAssetCards =
       , falseCovenant2
       , familiarSpirit
       , familyInheritance
+      , fangOfZburamoarte
       , farsight4
       , favorOfTheMoon1
       , favorOfTheSun1
@@ -419,6 +426,7 @@ allPlayerAssetCards =
       , forbiddenTomeSecretsRevealed3
       , forcedLearning
       , forensicKit
+      , forgedPermit
       , fortyFiveAutomatic
       , fortyFiveAutomatic2
       , fortyFiveThompson
@@ -825,6 +833,7 @@ allPlayerAssetCards =
       , safeguard
       , safeguard2
       , samuelBlakeObsessiveProducer
+      , sanguineSong
       , sarahVanShaw
       , sawedOffShotgun5
       , scavenging
@@ -1081,6 +1090,17 @@ allPlayerAssetCards =
         rubyStandish
       , andyVanNortwick
       , johnRaymondLegrasse
+      , -- The Expedition Items are printed on player backs, so they belong here
+        -- rather than in 'allEncounterAssetCards': 'lookupCard' decides
+        -- player-vs-encounter by which map holds the def, and an asset's 'toCard'
+        -- goes through it, so a def filed as an encounter card sends a spent
+        -- Laudanum or a destroyed Diving Suit to the encounter discard -- to be
+        -- dealt back out as a mythos card on the next reshuffle, #5869.
+        -- Generating them with 'genCard' does not help on its own, #5711.
+        expeditionGear
+      , laudanum
+      , alienTablet
+      , divingSuitTheDrownedCity
       , --- Mi-Go Incursion
         universalSolvent
       , petOozeling
@@ -1090,6 +1110,26 @@ allPlayerAssetCards =
         gMen
       , corrosiveCloud
       , alienInstruments
+      , --- Traces to Nowhere
+        azizaSteerHardboiled
+      , azizaSteerHasABoneToPick
+      , --- Power of the Dreamlands
+        knightOfCelephais
+      , knightsLongsword
+      , somniumShotcaster4
+      , grimoireOfAges
+      , lunarCharts
+      , dalkura
+      , bladeOfTheSkySea3
+      , enchantingFife
+      , lukeRobinson
+      , lunarSight3
+      , realityFracture3
+      , explorersSextant
+      , lashOfUlthar2
+      , idolOfBokrug5
+      , sigilOfThalarion2
+      , staffOfAtal3
       ]
 
 -- with encounter backs
@@ -1202,10 +1242,6 @@ allEncounterAssetCards =
       , proveYourWorth
       , dreamsOfDestruction
       , plumbTheDepths
-      , expeditionGear
-      , laudanum
-      , alienTablet
-      , divingSuitTheDrownedCity
       , noPlaceLikeHomeCompleted
       , walkInFaithCompleted
       , toeTheLineCompleted
@@ -1225,6 +1261,17 @@ allEncounterAssetCards =
       , obsidianClaw
       , obsidianClawPower
       , horrorInClay
+      , --- Traces to Nowhere
+        albrechtHusserlRecklessGambler
+      , eliasHusserlJrFleeingTheCity
+      , eugenePeelHidingSomething
+      , linaHusserlTheNextBigThing
+      , matildeCorreaInvestigativeReporter
+      , vicarYangTryingToDoTheRightThing
+      , josephineHusserlMiffedMatriarch
+      , adeleHusserlEstrangedDaughter
+      , gladysWashingtonCuriousCoroner
+      , charlesTammJustHereToGetPaid
       ]
 
 allSpecialPlayerAssetCards :: Map CardCode CardDef

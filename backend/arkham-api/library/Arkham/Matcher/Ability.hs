@@ -10,6 +10,7 @@ import Arkham.Matcher.Enemy
 import Arkham.Matcher.Investigator
 import Arkham.Matcher.Location
 import Arkham.Matcher.Story
+import Arkham.Matcher.Treachery
 import Arkham.Matcher.Window
 import {-# SOURCE #-} Arkham.Modifier
 import Arkham.Prelude
@@ -22,11 +23,17 @@ data AbilityMatcher
   | AbilityWithIndex Int
   | AbilityOnAsset AssetMatcher
   | AbilityOnEnemy EnemyMatcher
+  | -- | The counterpart of 'AbilityOnEnemy' for a treachery's own abilities.
+    AbilityOnTreachery TreacheryMatcher
   | AbilityOnInvestigator InvestigatorMatcher
   | AbilityOnStory StoryMatcher
   | AbilityWindow WindowMatcher
   | AbilityIsAction Action
   | AbilityIsActionAbility
+  | {- | An action ability printed with a bare arrow: no bold designator (no Fight,
+    Investigate, Evade, ...) in front of its cost.
+    -}
+    AbilityWithoutActionDesignator
   | AbilityIsReactionAbility
   | AbilityIsFastAbility
   | AbilityIsForcedAbility
@@ -43,6 +50,8 @@ data AbilityMatcher
   | AbilityOnCardControlledBy InvestigatorId
   | AssetAbility AssetMatcher
   | HauntedAbility
+  | -- | Abilities defined by a 'CustomKeywordAbility' with this keyword.
+    AbilityWithCustomKeyword Text
   | PerformableAbility [ModifierType]
   | PerformableAbilityBy InvestigatorMatcher [ModifierType]
   | TriggeredAbility

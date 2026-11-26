@@ -22,6 +22,12 @@ data AdditionalActionType
   | ActionRestrictedAdditionalAction Action
   | AbilityRestrictedAdditionalAction Source Int
   | PlayCardRestrictedAdditionalAction ExtendedCardMatcher
+  | {- | Spendable only on an ability the matcher accepts, whoever it belongs to.
+    'AbilityRestrictedAdditionalAction' names one ability of one card; this
+    names a shape of ability, which is what an investigator who may take an
+    extra action "to activate an ability on an asset you control" is granted.
+    -}
+    AbilityMatchingAdditionalAction AbilityMatcher
   | EffectAction Text EffectId
   | AnyAdditionalAction
   | BountyAction -- Tony Morgan
@@ -36,6 +42,26 @@ additionalActionType (AdditionalAction _ _ aType) = aType
 
 additionalActionSource :: AdditionalAction -> Source
 additionalActionSource (AdditionalAction _ aSource _) = aSource
+
+{- | Is this additional action free of any limitation on its use? That is only
+true of 'AnyAdditionalAction'; every other 'AdditionalActionType' restricts
+what the action may be spent on.
+
+This is the test behind Ages Unwound's "standard action":
+
+> A standard action is any action that does not have a limitation on its use,
+> regardless of its source. For example, Finn Edwards has a copy of Leo De Luca
+> in play. He has four standard actions on his turns - the default three and an
+> additional action from Leo - as well as an additional, non-standard action
+> from his investigator ability that can only be used to evade.
+
+The campaign's sense of the word is not the core rules' one, which reserves
+"standard action" for the base three, so the engine says /unrestricted/
+instead. See 'Arkham.Helpers.Action.getUnrestrictedActions'.
+-}
+isUnrestrictedAdditionalAction :: AdditionalAction -> Bool
+isUnrestrictedAdditionalAction a = additionalActionType a == AnyAdditionalAction
+
 instance IsLabel "evade" AdditionalActionType where
   fromLabel = ActionRestrictedAdditionalAction #evade
 

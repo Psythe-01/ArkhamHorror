@@ -5,6 +5,9 @@ module Arkham.Skill where
 import Arkham.Card
 import Arkham.Card.PlayerCard (tabooMutated)
 import Arkham.Classes
+import Arkham.Custom.Skill (customSkill)
+import Arkham.Helpers.Modifiers
+import Arkham.Homebrew.Registry qualified as Registry
 import Arkham.Id
 import Arkham.Placement
 import Arkham.Prelude
@@ -50,12 +53,24 @@ instance RunMessage Skill where
           if isInPlayPlacement $ attr (.placement) a
             then pure $ Skill a
             else Skill <$> runMessage msg a
-        _ -> Skill <$> runMessage msg a
+        _ -> do
+          {- A blanked committed skill loses its handler text too, not only the
+          modifiers 'Arkham.Game.applyBlank' strips and the abilities
+          'unblanked' hides -- Deduction's extra clue and Overpower's draw are
+          plain 'RunMessage' cases. 'Arkham.Enemy', 'Arkham.Location' and
+          'Arkham.Investigator.Runner' all wrap the same way; this was the only
+          entity that did not. The lifecycle case above is left unwrapped: it is
+          the skill leaving the test, not its printed text. -}
+          modifiers' <- getModifiers (toTarget x)
+          let msg' = if Blank `elem` modifiers' then Blanked msg else msg
+          Skill <$> runMessage msg' a
 
 lookupSkill :: CardCode -> InvestigatorId -> SkillId -> CardId -> Skill
 lookupSkill cardCode = case lookup cardCode allSkills of
-  Nothing -> error $ "Unknown skill: " <> show cardCode
   Just (SomeSkillCard a) -> \i s c -> Skill $ cbCardBuilder a c (i, s)
+  Nothing -> case lookupCustomCardDefOrMissing SkillType cardCode of
+    Just def -> \i s c -> Skill $ cbCardBuilder (customSkill def) c (i, s)
+    Nothing -> error $ "Unknown skill: " <> show cardCode
 
 instance FromJSON Skill where
   parseJSON = withObject "Skill" $ \o -> do
@@ -66,12 +81,15 @@ instance FromJSON Skill where
 withSkillCardCode
   :: CardCode -> (forall a. IsSkill a => SkillCard a -> r) -> r
 withSkillCardCode cCode f = case lookup cCode allSkills of
-  Nothing -> error $ "Unknown skill: " <> show cCode
   Just (SomeSkillCard a) -> f a
+  Nothing -> case lookupCustomCardDefOrMissing SkillType cCode of
+    Just def -> f (customSkill def)
+    Nothing -> error $ "Unknown skill: " <> show cCode
 
 allSkills :: Map CardCode SomeSkillCard
 allSkills =
-  mapFromList
+  (mapFromList (concatMap someSkillCardCodes Registry.skills) <>)
+    $ mapFromList
     $ concatMap
       someSkillCardCodes
       [ -- Night of the Zealot
@@ -382,4 +400,6 @@ allSkills =
         SomeSkillCard nauticalProwess
       , --- signature weakness [tdg]
         SomeSkillCard dreamsOfTheDeepTheDeepGate
+      , -- Power of the Dreamlands
+        SomeSkillCard dreamMastery
       ]

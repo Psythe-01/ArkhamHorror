@@ -23,9 +23,11 @@ import Arkham.Matcher.Investigator
 import Arkham.Matcher.Key
 import Arkham.Matcher.Location
 import Arkham.Matcher.Phase
+import Arkham.Matcher.Placement
 import Arkham.Matcher.SkillTest
 import Arkham.Matcher.SkillType
 import Arkham.Matcher.Source
+import Arkham.Matcher.Story
 import Arkham.Matcher.Target
 import Arkham.Matcher.Treachery
 import Arkham.Matcher.Value
@@ -90,6 +92,7 @@ data WindowMatcher
   | VehicleLeaves Timing AssetMatcher LocationMatcher
   | VehicleEnters Timing AssetMatcher LocationMatcher
   | VehicleWouldEnter Timing AssetMatcher LocationMatcher
+  | WouldIncreaseFloodLevel Timing LocationMatcher
   | FloodLevelChanged Timing LocationMatcher
   | FloodLevelIncreased Timing LocationMatcher
   | FirstTimeParleyingThisRound Timing Who
@@ -97,6 +100,7 @@ data WindowMatcher
   | AttackOrEffectSpentLastUse Timing SourceMatcher TargetMatcher UseType
   | WouldPayCardCost Timing Who CardMatcher
   | WouldBeShuffledIntoDeck DeckMatcher CardMatcher
+  | CardRescued Timing Who CardMatcher
   | AddedToVictory Timing (Maybe Who) CardMatcher
   | PerformAction Timing Who ActionMatcher
   | PerformedSameTypeOfAction Timing Who ActionMatcher
@@ -107,7 +111,14 @@ data WindowMatcher
   | InvestigatorWouldTakeDamage Timing Who SourceMatcher DamageTypeMatcher
   | InvestigatorWouldTakeHorror Timing Who SourceMatcher
   | EnemyWouldTakeDamage Timing SourceMatcher EnemyMatcher
+  | {- | As 'EnemyWouldTakeDamage', but only for a particular amount. The window
+    always carried the number; this is the way to ask about it, for cards that
+    react to "2 or more damage" rather than to any damage at all.
+    -}
+    EnemyWouldTakeDamageWithAmount Timing SourceMatcher EnemyMatcher ValueMatcher
   | WouldSearchDeck Timing Who DeckMatcher
+  | -- | "When a card would search the encounter deck to find an enemy".
+    WouldFindEncounterCard Timing Who TargetMatcher SearchMatcher
   | WouldLookAtDeck Timing Who DeckMatcher
   | LookedAtDeck Timing Who DeckMatcher
   | SearchedDeck Timing Who DeckMatcher
@@ -146,6 +157,8 @@ data WindowMatcher
   | ActAdvances Timing ActMatcher
   | AgendaWouldAdvance Timing AgendaAdvancementReason AgendaMatcher
   | AssetDefeated Timing DefeatedByMatcher AssetMatcher
+  | -- | The 'Who' is checked against the payload's investigator, not re-derived from the asset.
+    AssetFlippedFacedown Timing Who AssetMatcher
   | AttemptToEvade Timing Who EnemyMatcher
   | AttemptToFight Timing Who EnemyMatcher
   | AttachCard Timing (Maybe Who) CardMatcher TargetMatcher
@@ -156,6 +169,7 @@ data WindowMatcher
   | MythosStep WindowMythosStepMatcher
   | LocationEntersPlay Timing LocationMatcher
   | ResolvesTreachery Timing Who TreacheryMatcher
+  | ResolvesStory Timing Who StoryMatcher
   | TreacheryEntersPlay Timing TreacheryMatcher
   | AgendaEntersPlay Timing AgendaMatcher
   | AssetEntersPlay Timing AssetMatcher
@@ -166,6 +180,10 @@ data WindowMatcher
   | AssetDealtDamageOrHorror Timing SourceMatcher AssetMatcher
   | LastClueRemovedFromAsset Timing AssetMatcher
   | EnemyDealtDamage Timing DamageEffectMatcher EnemyMatcher SourceMatcher
+  | {- | The enemy DEALING damage, to any target. Contrast 'EnemyDealtDamage',
+    which is damage dealt TO the enemy.
+    -}
+    EnemyDealsDamage Timing EnemyMatcher
   | EnemyDealtExcessDamage Timing DamageEffectMatcher EnemyMatcher SourceMatcher
   | EnemyTakeDamage Timing DamageEffectMatcher EnemyMatcher ValueMatcher SourceMatcher
   | InvestigatorTakeDamage Timing Who SourceMatcher
@@ -176,12 +194,18 @@ data WindowMatcher
   | DiscoveringLastClue Timing Who Where
   | LastClueRemovedFromLocation Timing LocationMatcher
   | DiscoverClues Timing Who Where ValueMatcher
-  | WouldDiscoverClues Timing Who Where ValueMatcher
+  | WouldDiscoverClues Timing Who Where ValueMatcher SourceMatcher
   | GainsClues Timing Who ValueMatcher
+  | {- | The counterpart of 'LostActions'. @#when@ is before the gain lands, so
+    it can be cancelled by dropping the queued @Do (GainActions ...)@.
+    -}
+    GainsActions Timing Who SourceMatcher ValueMatcher
   | GainsResources Timing Who SourceMatcher ValueMatcher
   | SpendsResources Timing Who ValueMatcher
   | EnemyWouldAttack Timing Who EnemyAttackMatcher EnemyMatcher
   | EnemyAttacks Timing Who EnemyAttackMatcher EnemyMatcher
+  | -- Includes the initial Massive attack, before per-investigator delegation.
+    EnemyAttacksWithAnyTarget Timing EnemyAttackMatcher EnemyMatcher
   | EnemyAttacksEvenIfCancelled Timing Who EnemyAttackMatcher EnemyMatcher
   | EnemyAttacked Timing Who SourceMatcher EnemyMatcher
   | EnemyAttackedSuccessfully Timing Who SourceMatcher EnemyMatcher
@@ -192,13 +216,24 @@ data WindowMatcher
   | TokensWouldBeRemovedFromChaosBag Timing ChaosTokenMatcher
   | ResolvesChaosToken Timing Who ChaosTokenMatcher
   | ChaosTokenSealed Timing Who ChaosTokenMatcher
-  | ChaosTokenReleased Timing Who ChaosTokenMatcher
+  | {- | A token being sealed ON an investigator, whoever sealed it. Contrast
+    'ChaosTokenSealed', which matches on the investigator doing the sealing.
+    -}
+    ChaosTokenSealedOn Timing Who ChaosTokenMatcher
+  | {- | A token released from an investigator's own card. Releases from any
+    other card (an enemy, asset, location, treachery or skill it was sealed on)
+    are 'ChaosTokenReleasedFrom'.
+    -}
+    ChaosTokenReleased Timing Who ChaosTokenMatcher
+  | -- | A token released from any card, whichever card type it was sealed on.
+    ChaosTokenReleasedFrom Timing TargetMatcher ChaosTokenMatcher
   | CancelChaosToken Timing Who ChaosTokenMatcher
   | IgnoreChaosToken Timing Who ChaosTokenMatcher
   | WouldRevealChaosToken Timing Who
   | WouldRevealChaosTokens Timing Who
   | Discarded Timing (Maybe Who) SourceMatcher ExtendedCardMatcher
   | DiscardedFromHand Timing Who SourceMatcher ExtendedCardMatcher
+  | DiscardedFromHandBatch Timing Who SourceMatcher
   | DiscardedFromDeck Timing Who SourceMatcher ExtendedCardMatcher
   | WouldDiscardFromHand Timing Who SourceMatcher
   | WouldDiscardFromDeck Timing Who SourceMatcher
@@ -229,8 +264,8 @@ data WindowMatcher
   | SuccessfullyInvestigatedWithNoClues Timing Who Where
   | EnemyAttemptsToSpawnAt Timing EnemyMatcher LocationMatcher
   | EnemyWouldSpawnAt EnemyMatcher LocationMatcher
-  | EnemySpawns Timing Where EnemyMatcher
-  | EnemyFlipped Timing EnemyMatcher
+  | EnemySpawns Timing PlacementMatcher EnemyMatcher
+  | EnemyFlipped Timing Who EnemyMatcher
   | EnemyPlaced Timing Placement EnemyMatcher
   | EnemyEntersPlay Timing EnemyMatcher
   | EnemyMovedTo Timing Where MovesViaMatcher EnemyMatcher
@@ -265,8 +300,17 @@ data WindowMatcher
   | DealtHorror Timing SourceMatcher Who
   | AssignedHorror Timing Who TargetListMatcher
   | DealtDamageOrHorror Timing SourceMatcher Who
+  | InvestigatorDealtDamageOrHorror Timing SourceMatcher Who
+  | -- | "When an encounter card that you have drawn gains surge".
+    GainsSurge Timing Who SourceMatcher
   | WouldDrawEncounterCard Timing Who PhaseMatcher
   | WouldDrawCard Timing Who DeckMatcher
+  | {- | 'WouldDrawCard', restricted by what caused the draw. The window itself
+    carries no source, so this reads the pending draw off
+    'Arkham.Investigator.Types.InvestigatorDrawing' -- which means it only
+    matches a draw the investigator has been given, never a bare encounter draw.
+    -}
+    WouldDrawCardFrom Timing Who DeckMatcher SourceMatcher
   | WouldDrawExactlyOneCard Timing Who DeckMatcher
   | DrawCard Timing Who ExtendedCardMatcher DeckMatcher
   | DrawsCards Timing Who CardListMatcher ValueMatcher
@@ -287,6 +331,8 @@ data WindowMatcher
   | GameEnds Timing
   | InvestigatorEliminated Timing Who
   | InvestigatorResigned Timing Who
+  | SuffersPhysicalTrauma Timing Who
+  | SuffersMentalTrauma Timing Who
   | AnyWindow
   | AnyWindowIfEnemy EnemyMatcher
   | NotAnyWindow
@@ -377,6 +423,11 @@ instance FromJSON WindowMatcher where
         case econtents of
           Left (a, b) -> pure $ AddedToVictory a Nothing b
           Right (a, b, c) -> pure $ AddedToVictory a b c
+      "EnemyFlipped" -> do
+        econtents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+        case econtents of
+          Left (a, b) -> pure $ EnemyFlipped a Anyone b
+          Right (a, b, c) -> pure $ EnemyFlipped a b c
       "CommittedCard" -> do
         econtents <- (Left <$> o .: "contents") <|> (Right <$> o .: "contents")
         case econtents of
@@ -402,9 +453,43 @@ instance FromJSON WindowMatcher where
         case econtents of
           Left (a, b, c) -> pure $ EnemyAttackedSuccessfully a b AnySource c
           Right (a, b, c, d) -> pure $ EnemyAttackedSuccessfully a b c d
+      -- The window used to carry a LocationMatcher; a spawn that lands
+      -- nowhere (the shadows) needs the whole placement (#5649).
+      "EnemySpawns" -> do
+        econtents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+        case econtents of
+          Left (a, b, c) -> pure $ EnemySpawns a (PlacementAt b) c
+          Right (a, b, c) -> pure $ EnemySpawns a b c
+      "WouldDiscoverClues" -> do
+        econtents <- (Left <$> o .: "contents") <|> (Right <$> o .: "contents")
+        case econtents of
+          Left (a, b, c, d) -> pure $ WouldDiscoverClues a b c d AnySource
+          Right (a, b, c, d, e) -> pure $ WouldDiscoverClues a b c d e
       "WouldAddChaosTokensToChaosBag" -> do
         econtents <- (Left <$> o .: "contents") <|> (Right <$> o .: "contents")
         case econtents of
           Left (a, b, c) -> pure $ WouldAddChaosTokensToChaosBag a Nothing b c
           Right (a, b, c, d) -> pure $ WouldAddChaosTokensToChaosBag a b c d
       _ -> genericParseJSON defaultOptions (Object o)
+
+{- | Does this window describe one event, or one per matching timing point?
+
+A forced ability initiates at every timing point it matches, and a check can carry
+several simultaneous ones -- `simultaneously` merges one `DealtDamage` window per enemy
+for Storm of Spirits, so "when damage is dealt to __a__ Criminal enemy" initiates once per
+enemy and the player chooses the order (Ritual Candles ruling).
+
+A few windows instead stand for a single event that the engine happens to raise once per
+sub-target. Those read "one or more" (or are singular by nature, like a skill test having
+exactly one result) and must collapse to one initiation that sees every window -- the
+ability's own body fans out over the targets. List them here; everything else initiates
+per window.
+-}
+windowIsSingleEvent :: WindowMatcher -> Bool
+windowIsSingleEvent = \case
+  -- a skill test has one result, even when it resolved against several targets
+  -- (Sixth Sense (4) investigating two locations -> Prismatic Phenomenon fires once)
+  SkillTestResult {} -> True
+  WouldHaveSkillTestResult {} -> True
+  OrWindowMatcher ms -> any windowIsSingleEvent ms
+  _ -> False

@@ -1,7 +1,11 @@
 <script lang="ts" setup>
 import { computed, ref, nextTick, onUnmounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import PoolItem from '@/arkham/components/PoolItem.vue'
-import { type Token, type Tokens } from '@/arkham/types/Token'
+import { customTokenSlug, type Token, type Tokens } from '@/arkham/types/Token'
+import { customSetToken } from '@/arkham/customCards'
+import { useDebug } from '@/arkham/debug'
+import { draggedOff, removeDragAttrs, type RemoveTarget } from '@/arkham/debugCardDrop'
 
 // Unique per TokenPool instance, so view-transition-names never collide between
 // different cards' pools.
@@ -15,8 +19,16 @@ export type TokenPoolItem = {
   type: string
   amount?: number
   tooltip?: string
+  /* An image to draw instead of the one `type` names. Only a custom card set's
+   * own token has one: the engine knows it by a slug and the art came with the
+   * set, so there is no `type` to resolve it from. */
+  image?: string
   class?: unknown
   force?: boolean
+  /* The backend `Token` tag to remove when this item is dragged to the debug trash.
+   * Only needed for `extraItems`, whose keys are display names; a token's own key
+   * already is its tag. */
+  removeToken?: string
 }
 
 export type TokenPoolOverride = {
@@ -33,6 +45,9 @@ const TOKEN_CONFIG: Partial<Record<Token, { type: string; tooltip?: string }>> =
   Doom: { type: 'doom' },
   Horror: { type: 'horror' },
   Resource: { type: 'resource' },
+  /* A dream is spent like a resource and the printed keyword reads as one, so it
+   * borrows the coin art rather than asking for its own. */
+  Dream: { type: 'resource', tooltip: 'Dream' },
   Pillar: { type: 'resource' },
   Kindling: { type: 'resource' },
   Leyline: { type: 'resource', tooltip: 'Leyline' },
@@ -62,14 +77,19 @@ const TOKEN_CONFIG: Partial<Record<Token, { type: string; tooltip?: string }>> =
   Charge: { type: 'resource' },
   Obligation: { type: 'resource', tooltip: 'Obligation' },
   Discovery: { type: 'resource', tooltip: 'Discovery' },
+  Dose: { type: 'resource', tooltip: 'Dose' },
   Chance: { type: 'resource', tooltip: 'Chance' },
   Obsession: { type: 'resource', tooltip: 'Obsession' },
+  Offering: { type: 'resource', tooltip: 'Offering' },
   Sign: { type: 'resource', tooltip: 'Sign' },
+  Snare: { type: 'resource', tooltip: 'Snare' },
 }
 
 const props = withDefaults(defineProps<{
   tokens?: Tokens
   order?: readonly Token[]
+  /* Set to make this pool's tokens draggable onto the debug trash can. */
+  target?: RemoveTarget
   overrides?: Partial<Record<Token, TokenPoolOverride>>
   extraItems?: readonly TokenPoolItem[]
 }>(), {
@@ -79,6 +99,23 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{ choose: [key: string] }>()
+
+const debug = useDebug()
+const { t, te } = useI18n()
+
+/* Tooltips are written in English ('Scouting Report'); a locale names them under
+ * `token.<Name>` with the spaces dropped, the same keys the token names use. */
+function localTooltip(tooltip: string | undefined): string | undefined {
+  if (!tooltip) return tooltip
+  const key = `token.${tooltip.replace(/\s+/g, '')}`
+  return te(key) ? t(key) : tooltip
+}
+
+/* Debug-only: drag a token off the card and onto the token panel's trash to remove it. */
+function removeAttrs(item: TokenPoolItem & { count: number }) {
+  if (!debug.active || !props.target || item.count <= 0) return {}
+  return removeDragAttrs(props.target, item.removeToken ?? item.key, item.count)
+}
 
 const tokenKeys = computed<Token[]>(() => {
   if (props.order) return [...props.order]
@@ -90,9 +127,27 @@ const tokenKeys = computed<Token[]>(() => {
   return keys
 })
 
+/* A token a custom card set brought with it. The engine only knows its slug, so
+ * its name and its art are read back off the set, which stamped both onto every
+ * card in it. A token whose set is not registered still counts -- it is drawn as
+ * a plain marker labelled with its slug rather than disappearing. */
+type ResolvedTokenConfig = { type: string; tooltip?: string; image?: string }
+
+function customConfig(token: Token): ResolvedTokenConfig | null {
+  const slug = customTokenSlug(token)
+  if (!slug) return null
+  const declared = customSetToken(slug)
+  return {
+    type: 'resource',
+    tooltip: declared?.name || slug,
+    image: declared?.image ?? undefined,
+  }
+}
+
 const tokenItems = computed<TokenPoolItem[]>(() => tokenKeys.value.flatMap((token) => {
   const amount = props.tokens[token] ?? 0
-  const config = TOKEN_CONFIG[token] ?? { type: 'resource', tooltip: token }
+  const config: ResolvedTokenConfig =
+    TOKEN_CONFIG[token] ?? customConfig(token) ?? { type: 'resource', tooltip: token }
   const override = props.overrides[token] ?? {}
   const force = override.force ?? false
   if (!force && amount <= 0) return []
@@ -100,17 +155,44 @@ const tokenItems = computed<TokenPoolItem[]>(() => tokenKeys.value.flatMap((toke
   return [{
     key: token,
     type: override.type ?? config.type,
-    tooltip: override.tooltip ?? config.tooltip,
+    tooltip: localTooltip(override.tooltip ?? config.tooltip),
+    image: config.image,
     class: override.class,
     amount,
     force,
   }]
 }))
 
-const items = computed(() => [
-  ...props.extraItems.filter((item) => item.force || (item.amount ?? 0) > 0),
-  ...tokenItems.value,
-])
+/* A token being dragged off the card has already left it as far as the pool is
+ * concerned: the count shows one fewer (or the whole stack fewer while shift is held)
+ * and the item drops out entirely once none are left. `count` keeps what is really
+ * there, which is what shift takes. */
+type DisplayItem = TokenPoolItem & { count: number; hidden?: boolean }
+
+const items = computed<DisplayItem[]>(() =>
+  [...props.extraItems, ...tokenItems.value].flatMap((item) => {
+    const count = item.amount ?? 0
+    const inFlight = draggedOff(props.target, item.removeToken ?? item.key, count)
+    const amount = Math.max(0, count - inFlight)
+    if (!item.force && amount <= 0) {
+      if (inFlight <= 0) return []
+      /* Dragging the last one away empties the pool, but the element has to stay
+       * mounted until the drag is over: `dragend` on a detached node never reaches
+       * the window listener that clears the drag. Hide it instead. */
+      return [{ ...item, amount, count, hidden: true }]
+    }
+    return [{ ...item, amount, count }]
+  })
+)
+
+function itemStyle(item: DisplayItem, i: number) {
+  if (!clumped.value) return item.hidden ? { display: 'none' } : undefined
+  return {
+    '--token-index': i,
+    viewTransitionName: expanded.value ? undefined : vtName(item.key),
+    display: item.hidden || expanded.value ? 'none' : undefined,
+  }
+}
 
 // When there are more tokens than fit comfortably, clump them into an
 // overlapping stack and fan them out into an auto-orienting shape on hover —
@@ -138,11 +220,22 @@ function tokenShapePath(points: Array<[number, number]>, closed: boolean) {
   return `M ${points.map(([x, y]) => `${x} ${y}`).join(' L ')}${closed ? ' Z' : ''}`
 }
 
+/* Every token is drawn in a square cell of this size, centred on its layout
+   point. The token art itself is all different shapes and aspect ratios -- a
+   horror token is 25x22, a resource coin 25x28 -- so laying them out by their
+   top-left corner leaves their visual midpoints up to 4px apart and off the
+   blob's outline. The cell is what gets positioned; the art is centred inside
+   it. The overlay hands this number to the CSS as `--token-size` so the two
+   cannot drift apart. */
+const TOKEN_SIZE = 25
+
 const clumpLayout = computed<ClumpLayout>(() => {
   const n = items.value.length
-  const tokenSize = 24
+  const tokenSize = TOKEN_SIZE
   const padding = 18
-  const margin = padding / 2
+  /* A layout point is a token's CENTRE, so the margin clears half a cell on top
+     of the padding -- otherwise the first token hangs off the blob's edge. */
+  const margin = padding / 2 + tokenSize / 2
   const step = 31
   if (n <= 0) return { positions: [], width: tokenSize, height: tokenSize, shapePath: '' }
 
@@ -181,7 +274,7 @@ const clumpLayout = computed<ClumpLayout>(() => {
   }))
   const width = maxX - minX + tokenSize + padding
   const height = maxY - minY + tokenSize + padding
-  const shapePoints = outline.map(([x, y]) => [x - minX + margin + tokenSize / 2, y - minY + margin + tokenSize / 2] as [number, number])
+  const shapePoints = outline.map(([x, y]) => [x - minX + margin, y - minY + margin] as [number, number])
 
   return { positions, width, height, shapePath: tokenShapePath(shapePoints, closed) }
 })
@@ -200,10 +293,12 @@ let pointerMoveHandler: ((e: PointerEvent) => void) | null = null
 // expanded so the names aren't duplicated.
 function setExpanded(open: boolean) {
   const startViewTransition = (document as Document & {
-    startViewTransition?: (cb: () => Promise<void> | void) => void
+    startViewTransition?: (cb: () => Promise<void> | void) => { ready: Promise<void>; finished: Promise<void> }
   }).startViewTransition
   if (typeof startViewTransition === 'function') {
-    startViewTransition.call(document, async () => { expanded.value = open; await nextTick() })
+    const transition = startViewTransition.call(document, async () => { expanded.value = open; await nextTick() })
+    void transition.ready.catch(() => {})
+    void transition.finished.catch(() => {})
   } else {
     expanded.value = open
   }
@@ -260,6 +355,7 @@ function onEnter() {
       top: `${cy - height / 2}px`,
       width: `${width}px`,
       height: `${height}px`,
+      '--token-size': `${TOKEN_SIZE}px`,
     }
   }
   setExpanded(true)
@@ -278,7 +374,7 @@ onUnmounted(() => {
   <div
     class="token-pool"
     :class="{ 'token-pool--clumped': clumped, 'token-pool--row': pairRow }"
-    :style="clumped ? { '--token-count': items.length } : undefined"
+    :style="clumped ? { '--token-count': items.length, '--token-size': `${TOKEN_SIZE}px` } : undefined"
     ref="anchorEl"
     @mouseenter="onEnter"
   >
@@ -288,8 +384,10 @@ onUnmounted(() => {
       :type="item.type"
       :amount="item.amount"
       :tooltip="item.tooltip"
+      :image="item.image"
       :class="item.class"
-      :style="clumped ? { '--token-index': i, viewTransitionName: expanded ? undefined : vtName(item.key), display: expanded ? 'none' : undefined } : undefined"
+      :style="itemStyle(item, i)"
+      v-bind="removeAttrs(item)"
       @choose="emit('choose', item.key)"
     />
   </div>
@@ -318,8 +416,10 @@ onUnmounted(() => {
         :type="item.type"
         :amount="item.amount"
         :tooltip="item.tooltip"
+        :image="item.image"
         :class="item.class"
-        :style="{ ...clumpLayout.positions[i], viewTransitionName: vtName(item.key) }"
+        :style="{ ...clumpLayout.positions[i], viewTransitionName: vtName(item.key), display: item.hidden ? 'none' : undefined }"
+        v-bind="removeAttrs(item)"
         @choose="emit('choose', item.key)"
       />
     </div>
@@ -345,8 +445,8 @@ onUnmounted(() => {
 .token-pool--clumped {
   display: block;
   position: relative;
-  width: calc(var(--card-token-width) + (var(--token-count, 1) - 1) * 5px);
-  height: var(--card-token-width);
+  width: calc(var(--token-size, 25px) + (var(--token-count, 1) - 1) * 5px);
+  height: var(--token-size, 25px);
   pointer-events: auto;
   overflow: visible;
 }
@@ -357,6 +457,22 @@ onUnmounted(() => {
   left: 0;
   z-index: calc(1 + var(--token-index));
   transform: translateX(calc(var(--token-index) * 5px));
+  /* Same square cell as the fan, so the peeking stack is even too. */
+  width: var(--token-size, 25px) !important;
+  height: var(--token-size, 25px) !important;
+  padding: 0 !important;
+  clip-path: none !important;
+  grid-template-columns: 100%;
+  grid-template-rows: 100%;
+}
+
+.token-pool--clumped :deep(.poolItem img) {
+  /* An absolute length, not 100%: a percentage height resolves against the grid
+     track, which is not always definite, and the art falls back to its intrinsic
+     aspect -- the uneven sizing this is here to remove. */
+  width: var(--token-size, 25px) !important;
+  height: var(--token-size, 25px) !important;
+  object-fit: contain;
 }
 </style>
 
@@ -369,6 +485,13 @@ onUnmounted(() => {
   isolation: isolate;
 }
 
+/* The blob is a tiny polygon stroked very wide, drawn twice (rim, then body).
+   Both paints must be opaque and the whole svg composited once: with per-path
+   alpha the polygon's interior gets painted by four layers (each path's fill
+   *and* its stroke, which reaches all the way across) while the surrounding ring
+   gets two, which showed up as a hard-edged dark square between the tokens.
+   The colours below blend to the same result the alpha layers used to give
+   outside that square. */
 .token-pool-overlay .token-pool-bg {
   position: absolute;
   inset: 0;
@@ -378,35 +501,40 @@ onUnmounted(() => {
   pointer-events: none;
   overflow: visible;
   z-index: 0;
-}
-
-.token-pool-overlay .token-pool-bg path {
-  fill: rgba(0, 0, 0, 0.72);
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  opacity: 0.82;
   filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.35));
 }
 
+.token-pool-overlay .token-pool-bg path {
+  fill: #1e1e1e;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .token-pool-overlay .token-pool-bg-border {
-  stroke: rgba(255, 255, 255, 0.34);
+  stroke: #a9acb3;
   stroke-width: 46;
 }
 
 .token-pool-overlay .token-pool-bg-fill {
-  stroke: rgba(0, 0, 0, 0.72);
+  stroke: #1e1e1e;
   stroke-width: 42;
 }
 
+/* `--token-x`/`--token-y` are the cell's CENTRE, so the cell is shifted back by
+   half itself. Every token then balances on its layout point whatever shape its
+   art is, which is what the per-token nudges used to approximate. */
 .token-pool-overlay .poolItem {
   position: absolute;
   top: 0;
   left: 0;
-  transform: translate(var(--token-x), var(--token-y));
-}
-
-/* The health (damage) token art sits a touch right; nudge it left to balance. */
-.token-pool-overlay .poolItem-health {
-  left: -3px;
+  width: var(--token-size, 25px) !important;
+  height: var(--token-size, 25px) !important;
+  padding: 0 !important;
+  clip-path: none !important;
+  grid-template-columns: 100%;
+  grid-template-rows: 100%;
+  transform: translate(var(--token-x), var(--token-y)) translate(-50%, -50%);
 }
 
 /* The doom token is dark and blends into the blob; trace it with a faint white
@@ -419,12 +547,18 @@ onUnmounted(() => {
     drop-shadow(0 -1px 0 rgba(255, 255, 255, 0.25));
 }
 
+/* Fit the art inside the square cell rather than fixing its width and letting
+   its height fall where it may: every token ends up the same size and centred. */
 .token-pool-overlay .poolItem img {
-  width: var(--card-token-width, 25px) !important;
-  height: auto !important;
+  /* An absolute length, not 100%: a percentage height resolves against the grid
+     track, which is not always definite, and the art falls back to its intrinsic
+     aspect -- the uneven sizing this is here to remove. */
+  width: var(--token-size, 25px) !important;
+  height: var(--token-size, 25px) !important;
+  object-fit: contain;
 }
 
 .token-pool-overlay .poolItem span {
-  font-size: calc(var(--card-token-width, 25px) * 0.62) !important;
+  font-size: calc(var(--token-size, 25px) * 0.62) !important;
 }
 </style>

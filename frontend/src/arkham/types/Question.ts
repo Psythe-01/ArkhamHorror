@@ -15,6 +15,7 @@ type QuestionCommon = {
 
 export type Question = QuestionCommon & (
   | ChooseOne 
+  | ChooseFromCollection
   | ChooseUpToN 
   | ChooseSome 
   | ChooseSome1 
@@ -22,6 +23,7 @@ export type Question = QuestionCommon & (
   | ChooseOneAtATime 
   | ChooseOneAtATimeWithAuto 
   | ChooseDeck 
+  | ChooseJoinDeck
   | ChooseUpgradeDeck 
   | ChoosePaymentAmounts 
   | ChooseAmounts 
@@ -44,6 +46,7 @@ export type Question = QuestionCommon & (
 
 export enum QuestionType {
   CHOOSE_ONE = 'ChooseOne',
+  CHOOSE_FROM_COLLECTION = 'ChooseFromCollection',
   PLAYER_WINDOW_CHOOSE_ONE = 'PlayerWindowChooseOne',
   // A reaction/forced window ask. Renders as a plain ChooseOne; the distinct tag
   // exists so the backend can drop stale seats of a multi-player window AskMap.
@@ -57,6 +60,7 @@ export enum QuestionType {
   CHOOSE_ONE_AT_A_TIME_WITH_AUTO = 'ChooseOneAtATimeWithAuto',
   CHOOSE_UPGRADE_DECK = 'ChooseUpgradeDeck',
   CHOOSE_DECK = 'ChooseDeck',
+  CHOOSE_JOIN_DECK = 'ChooseJoinDeck',
   CHOOSE_PAYMENT_AMOUNTS = 'ChoosePaymentAmounts',
   CHOOSE_AMOUNTS = 'ChooseAmounts',
   QUESTION_LABEL = 'QuestionLabel',
@@ -77,6 +81,13 @@ export enum QuestionType {
 
 export type ContinueCampaign = {
   tag: QuestionType.CONTINUE_CAMPAIGN;
+}
+
+export type ChooseFromCollection = {
+  tag: QuestionType.CHOOSE_FROM_COLLECTION
+  investigatorId: string
+  source: Source
+  cardCodes: string[]
 }
 
 export type ChooseExchangeAmounts = {
@@ -115,7 +126,7 @@ export type ChooseOneFromEach = {
 
 export type QuestionLabel = {
   tag: QuestionType.QUESTION_LABEL
-  card: string | null
+  cards: string[]
   label: string
   question: Question
 }
@@ -302,6 +313,13 @@ export type ChooseDeck = {
   tag: QuestionType.CHOOSE_DECK
 }
 
+// Deck selection for a seat joining a campaign already underway. usedInvestigators
+// are the ones already played this campaign, which this player may not choose.
+export type ChooseJoinDeck = {
+  tag: QuestionType.CHOOSE_JOIN_DECK
+  usedInvestigators: string[]
+}
+
 export type AmountChoice = {
   choiceId: string
   label: string
@@ -385,6 +403,14 @@ export const chooseDeckDecoder = JsonDecoder.object<ChooseDeck>(
   'ChooseDeck',
 );
 
+export const chooseJoinDeckDecoder = JsonDecoder.object<ChooseJoinDeck>(
+  {
+    tag: JsonDecoder.literal(QuestionType.CHOOSE_JOIN_DECK),
+    usedInvestigators: JsonDecoder.array(JsonDecoder.string(), 'string[]'),
+  },
+  'ChooseJoinDeck',
+);
+
 export const pickScenarioSettingsDecoder = JsonDecoder.object<PickScenarioSettings>(
   {
     tag: JsonDecoder.literal(QuestionType.PICK_SCENARIO_SETTINGS),
@@ -399,13 +425,29 @@ export const pickCampaignSettingsDecoder = JsonDecoder.object<PickCampaignSettin
   'PickCampaignSettings',
 );
 
-export const questionLabelDecoder: JsonDecoder.Decoder<QuestionLabel> = JsonDecoder.object<QuestionLabel>(
-  {
-    tag: JsonDecoder.literal(QuestionType.QUESTION_LABEL),
-    label: JsonDecoder.string(),
-    card: JsonDecoder.nullable(JsonDecoder.string()),
-    question: JsonDecoder.lazy(() => questionDecoder)
-  },
+// `labelCards` was a single `card`, and a question asked before that change is
+// still sitting in the game record spelled the old way.
+export const questionLabelDecoder: JsonDecoder.Decoder<QuestionLabel> = JsonDecoder.oneOf<QuestionLabel>(
+  [
+    JsonDecoder.object(
+      {
+        tag: JsonDecoder.literal(QuestionType.QUESTION_LABEL),
+        label: JsonDecoder.string(),
+        labelCards: JsonDecoder.array(JsonDecoder.string(), 'CardCode[]'),
+        question: JsonDecoder.lazy(() => questionDecoder)
+      },
+      'QuestionLabel',
+    ).map<QuestionLabel>(({ tag, label, labelCards, question }) => ({ tag, label, cards: labelCards, question })),
+    JsonDecoder.object(
+      {
+        tag: JsonDecoder.literal(QuestionType.QUESTION_LABEL),
+        label: JsonDecoder.string(),
+        card: JsonDecoder.nullable(JsonDecoder.string()),
+        question: JsonDecoder.lazy(() => questionDecoder)
+      },
+      'QuestionLabelWithCard',
+    ).map<QuestionLabel>(({ tag, label, card, question }) => ({ tag, label, cards: card ? [card] : [], question })),
+  ],
   'QuestionLabel',
 );
 
@@ -528,6 +570,13 @@ export const dropDownDecoder = JsonDecoder.object<DropDown>(
   'DropDown',
 );
 
+export const chooseFromCollectionDecoder = JsonDecoder.object<ChooseFromCollection>({
+  tag: JsonDecoder.literal(QuestionType.CHOOSE_FROM_COLLECTION),
+  investigatorId: JsonDecoder.string(),
+  source: sourceDecoder,
+  cardCodes: JsonDecoder.array(JsonDecoder.string(), 'CollectionCardCode[]'),
+}, 'ChooseFromCollection')
+
 export const chooseOneDecoder = JsonDecoder.object<{ tag: QuestionType, choices: Message[] }>(
   {
     tag: JsonDecoder.oneOf(
@@ -614,6 +663,7 @@ export const continueCampaignDecoder = JsonDecoder.object<ContinueCampaign>(
 export const questionDecoder = JsonDecoder.oneOf<Question>(
   [
     chooseOneDecoder,
+    chooseFromCollectionDecoder,
     chooseOneFromEachDecoder,
     chooseNDecoder,
     chooseSomeDecoder,
@@ -623,6 +673,7 @@ export const questionDecoder = JsonDecoder.oneOf<Question>(
     chooseOneAtATimeWithAutoDecoder,
     chooseUpgradeDeckDecoder,
     chooseDeckDecoder,
+    chooseJoinDeckDecoder,
     chooseAmountsDecoder,
     choosePaymentAmountsDecoder,
     chooseExchangeAmountsDecoder,

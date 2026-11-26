@@ -1,7 +1,7 @@
 <script lang="ts" setup>
-import { capitalize } from '@/arkham/helpers'
 import { useI18n } from 'vue-i18n'
 import { computed } from 'vue'
+import type { DeckSort } from '@/arkham/types/Deck'
 
 const { t } = useI18n()
 
@@ -17,7 +17,7 @@ const allClasses = ["guardian", "seeker", "rogue", "mystic", "survivor", "neutra
 
 const search = defineModel<string>('search', { default: '' })
 const filterClasses = defineModel<string[]>('filterClasses', { default: () => [] })
-const sortBy = defineModel<'name' | 'class'>('sortBy', { default: 'name' })
+const sortBy = defineModel<DeckSort>('sortBy', { default: 'name' })
 const validOnly = defineModel<boolean>('validOnly', { default: false })
 
 function toggleClass(c: string) {
@@ -36,11 +36,11 @@ function toggleClass(c: string) {
         :key="iclass"
         class="class-pill"
         :class="{ [iclass]: filterClasses.includes(iclass), active: filterClasses.includes(iclass) }"
-        :title="capitalize(iclass)"
+        :title="$t(`classNames.${iclass}`)"
         @click.prevent="toggleClass(iclass)"
       >
         <span :class="`${iclass}-icon`"></span>
-        <span v-if="!compact" class="pill-label">{{ capitalize(iclass) }}</span>
+        <span v-if="!compact" class="pill-label">{{ $t(`classNames.${iclass}`) }}</span>
       </button>
     </div>
     <div class="toolbar-right">
@@ -51,7 +51,7 @@ function toggleClass(c: string) {
         :class="{ active: validOnly }"
         @click.prevent="validOnly = !validOnly"
       >
-        Valid decks
+        {{ t('deckUi.validDecks') }}
       </button>
       <input
         v-model="search"
@@ -62,6 +62,7 @@ function toggleClass(c: string) {
       <select v-model="sortBy" class="sort-select">
         <option value="name">{{ t('deckToolbar.sortName') }}</option>
         <option value="class">{{ t('deckToolbar.sortClass') }}</option>
+        <option value="recent">{{ t('deckToolbar.sortRecent') }}</option>
       </select>
     </div>
   </div>

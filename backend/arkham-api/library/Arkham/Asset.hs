@@ -6,6 +6,7 @@ import Arkham.Asset.Assets
 import Arkham.Asset.Runner
 import Arkham.Card
 import Arkham.Card.PlayerCard (tabooChained, tabooMutated)
+import Arkham.Custom.Asset (customAsset)
 import Arkham.Homebrew.Registry qualified as Registry
 import Arkham.Prelude
 
@@ -35,8 +36,10 @@ createAsset a aId =
 
 lookupAsset :: HasCallStack => CardCode -> AssetId -> Maybe InvestigatorId -> CardId -> Asset
 lookupAsset cardCode = case lookup cardCode allAssets of
-  Nothing -> error $ "Unknown asset: " <> show cardCode
   Just (SomeAssetCard a) -> \aid mId cId -> Asset $ cbCardBuilder a cId (aid, mId)
+  Nothing -> case lookupCustomCardDefOrMissing AssetType cardCode of
+    Just def -> \aid mId cId -> Asset $ cbCardBuilder (customAsset def) cId (aid, mId)
+    Nothing -> error $ "Unknown asset: " <> show cardCode
 
 instance FromJSON Asset where
   parseJSON = withObject "Asset" $ \o -> do
@@ -47,8 +50,10 @@ instance FromJSON Asset where
 withAssetCardCode
   :: CardCode -> (forall a. IsAsset a => AssetCard a -> r) -> r
 withAssetCardCode cCode f = case lookup cCode allAssets of
-  Nothing -> error "invalid assets"
   Just (SomeAssetCard a) -> f a
+  Nothing -> case lookupCustomCardDefOrMissing AssetType cCode of
+    Just def -> f (customAsset def)
+    Nothing -> error "invalid assets"
 
 allAssets :: Map CardCode SomeAssetCard
 allAssets =
@@ -1248,6 +1253,18 @@ allAssets =
       , --- story [core2026]
         SomeAssetCard drHenryArmitage_SpreadingFlames
       , SomeAssetCard collector
+      , -- Children of Blood
+        --- River of Blood [cob]
+        SomeAssetCard detectiveReynoldsInOverHisHead
+      , SomeAssetCard fangOfZburamoarte
+      , --- New Horizons [cob]
+        SomeAssetCard sanguineSong
+      , SomeAssetCard forgedPermit
+      , --- Blood Money [cob]
+        SomeAssetCard chosenOfZburamoarteFightingTheHunger
+      , SomeAssetCard chosenOfZburamoarteCompelledToFeed
+      , --- Friends in Low Places [cob]
+        SomeAssetCard charlieKaneKnowsAGuy
       , -- Return to Night of the Zealot
         --- guardian [rtnotz]
         SomeAssetCard physicalTraining2
@@ -1683,4 +1700,34 @@ allAssets =
       , SomeAssetCard obsidianClawPower
       , SomeAssetCard johnRaymondLegrasse
       , SomeAssetCard horrorInClay
+      , -- Traces to Nowhere
+        SomeAssetCard albrechtHusserlRecklessGambler
+      , SomeAssetCard eliasHusserlJrFleeingTheCity
+      , SomeAssetCard eugenePeelHidingSomething
+      , SomeAssetCard linaHusserlTheNextBigThing
+      , SomeAssetCard matildeCorreaInvestigativeReporter
+      , SomeAssetCard vicarYangTryingToDoTheRightThing
+      , SomeAssetCard josephineHusserlMiffedMatriarch
+      , SomeAssetCard adeleHusserlEstrangedDaughter
+      , SomeAssetCard gladysWashingtonCuriousCoroner
+      , SomeAssetCard charlesTammJustHereToGetPaid
+      , SomeAssetCard azizaSteerHasABoneToPick
+      , SomeAssetCard azizaSteerHardboiled
+      , -- Power of the Dreamlands
+        SomeAssetCard knightOfCelephais
+      , SomeAssetCard knightsLongsword
+      , SomeAssetCard somniumShotcaster4
+      , SomeAssetCard grimoireOfAges
+      , SomeAssetCard lunarCharts
+      , SomeAssetCard dalkura
+      , SomeAssetCard bladeOfTheSkySea3
+      , SomeAssetCard enchantingFife
+      , SomeAssetCard lukeRobinson
+      , SomeAssetCard lunarSight3
+      , SomeAssetCard realityFracture3
+      , SomeAssetCard explorersSextant
+      , SomeAssetCard lashOfUlthar2
+      , SomeAssetCard idolOfBokrug5
+      , SomeAssetCard sigilOfThalarion2
+      , SomeAssetCard staffOfAtal3
       ]

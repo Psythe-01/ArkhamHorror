@@ -1,5 +1,6 @@
 import * as JsonDecoder from 'ts.data.json';
 import { v2Optional, withDefault } from '@/arkham/parser';
+import { LogRow, logRowDecoder } from '@/arkham/types/GameLog';
 import { Investigator, InvestigatorDetails, investigatorDecoder, investigatorDetailsDecoder } from '@/arkham/types/Investigator';
 import { Modifier, modifierDecoder } from '@/arkham/types/Modifier';
 import { ConcealedCard, concealedCardDecoder } from '@/arkham/types/ConcealedCard';
@@ -29,6 +30,53 @@ import { History, historyDecoder } from '@/arkham/types/History';
 
 type GameState = { tag: 'IsPending', contents: string[] } | { tag: 'IsActive' } | { tag: 'IsOver' } | { tag: 'IsChooseDecks', contents: string[] };
 
+export type GameResult = 'Won' | 'Lost'
+
+/** Whether the ending declared the verdict or it was reconstructed afterwards. */
+export type OutcomeSource = 'Recorded' | 'Inferred'
+
+export type Resolution = { tag: 'NoResolution' } | { tag: 'Resolution', contents: number }
+
+/** The ending a finished game stopped on. */
+export type Ending = {
+  scenario: string
+  resolution: Resolution
+}
+
+/** 'Uncertain' is an ending the Campaign Guide prints as "The investigators win
+ * the campaign…?" — a win it will not commit to. */
+export type Certainty = 'Certain' | 'Uncertain'
+
+export type GameOutcome = {
+  result: GameResult
+  certainty: Certainty
+  /** i18n key for the clause the guide attaches to the verdict, if any. */
+  note: string | null
+  ending: Ending | null
+  source: OutcomeSource
+}
+
+const resolutionDecoder = JsonDecoder.oneOf<Resolution>(
+  [
+    JsonDecoder.object({ tag: JsonDecoder.literal('NoResolution') }, 'NoResolution'),
+    JsonDecoder.object({ tag: JsonDecoder.literal('Resolution'), contents: JsonDecoder.number() }, 'Resolution'),
+  ],
+  'Resolution'
+)
+
+const endingDecoder = JsonDecoder.object<Ending>({
+  scenario: JsonDecoder.string(),
+  resolution: resolutionDecoder,
+}, 'Ending')
+
+export const gameOutcomeDecoder = JsonDecoder.object<GameOutcome>({
+  result: JsonDecoder.oneOf<GameResult>([JsonDecoder.literal('Won'), JsonDecoder.literal('Lost')], 'GameResult'),
+  certainty: withDefault<Certainty>('Certain', JsonDecoder.oneOf<Certainty>([JsonDecoder.literal('Certain'), JsonDecoder.literal('Uncertain')], 'Certainty')),
+  note: withDefault<string | null>(null, JsonDecoder.nullable(JsonDecoder.string())),
+  ending: JsonDecoder.nullable(endingDecoder),
+  source: JsonDecoder.oneOf<OutcomeSource>([JsonDecoder.literal('Recorded'), JsonDecoder.literal('Inferred')], 'OutcomeSource'),
+}, 'GameOutcome')
+
 type AsIfRuling = 'chapter1' | 'chapter2'
 
 type GameSettings = {
@@ -42,6 +90,7 @@ type GameSettings = {
   settingsRolledUltimatumOrBoon: string | null
   // Card codes banned by Ultimatum of The Scream.
   settingsScreamedAllies: string[]
+  settingsCustomRandomWeaknessPools: Record<string, [boolean, string[]]>
   // Whether official campaign achievements are tracked for this game.
   settingsAchievementsEnabled: boolean
 }
@@ -57,6 +106,7 @@ const gameSettingsDecoder = JsonDecoder.object<GameSettings>({
   settingsUltimatumsAndBoonsEnabled: withDefault(true, JsonDecoder.boolean()),
   settingsRolledUltimatumOrBoon: withDefault<string | null>(null, JsonDecoder.string()),
   settingsScreamedAllies: withDefault<string[]>([], JsonDecoder.array(JsonDecoder.string(), 'string[]')),
+  settingsCustomRandomWeaknessPools: withDefault<Record<string, [boolean, string[]]>>({}, JsonDecoder.record(JsonDecoder.tuple([JsonDecoder.boolean(), JsonDecoder.array(JsonDecoder.string(), 'string[]')], 'CustomWeaknessPool'), 'CustomWeaknessPools')),
   settingsAchievementsEnabled: withDefault(true, JsonDecoder.boolean()),
 }, 'GameSettings')
 
@@ -75,6 +125,8 @@ export type GameDetails = {
   scenario: ScenarioDetails | null;
   campaign: CampaignDetails | null;
   gameState: GameState;
+  /** How it ended, for a finished game. */
+  outcome: GameOutcome | null;
   name: string;
   investigators: InvestigatorDetails[];
   otherInvestigators: InvestigatorDetails[];
@@ -92,12 +144,13 @@ const multiplayerVariantDecoder = JsonDecoder.oneOf<MultiplayerVariant>(
   'MultiplayerVariant'
 );
 
-export type GameDetailsEntry = GameDetails & { tag: "game" }| { error: string, tag: "error" }
+export type BrokenGameDetails = { id: string, name: string, error: string }
+export type GameDetailsEntry = GameDetails & { tag: "game" }| BrokenGameDetails & { tag: "error" }
 
 export type Game = {
   id: string;
   name: string;
-  log: string[];
+  log: LogRow[];
   settings: GameSettings;
 
   activeInvestigatorId: string;
@@ -109,11 +162,15 @@ export type Game = {
   enemies: Record<string, Enemy>;
   stories: Record<string, Story>;
   gameState: GameState;
+  /** How it ended, for a finished game. */
+  outcome: GameOutcome | null;
   /** False once EndSetup has run, i.e. the scenario is actually under way. */
   inSetup: boolean;
   investigators: Record<string, Investigator>;
   otherInvestigators: Record<string, Investigator>;
   killedInvestigators: Record<string, Investigator>;
+  /** Investigators whose player left the campaign; they can rejoin between scenarios. */
+  retiredInvestigators: Record<string, Investigator>;
   leadInvestigatorId: string;
   activePlayerId: string;
   locations: Record<string, Location>;
@@ -148,6 +205,7 @@ export type Game = {
   undoTurnStep: number | null;
   undoPhaseStep: number | null;
   undoRoundStep: number | null;
+  undoScenarioStep: number | null;
   roundHistory: Record<string, History>;
   phaseHistory: Record<string, History>;
   turnHistory: Record<string, History>;
@@ -180,6 +238,8 @@ function questionChoices(question: Question): Message[] {
   switch (question.tag) {
     case 'ChooseOne':
       return question.choices;
+    case 'ChooseFromCollection':
+      return question.cardCodes.map(cardCode => ({ tag: MessageType.CARD_LABEL, cardCode, flippable: false }));
     case 'ChooseN':
       return question.choices;
     case 'ChooseUpToN':
@@ -207,6 +267,20 @@ function questionChoices(question: Question): Message[] {
     default:
       return [];
   }
+}
+
+/* Every card a search or a look has put in front of this player: focused, or
+ * still held as the scenario's / the investigator's search results. A card can
+ * be in any of them depending on how it was revealed, so anything that means
+ * "the cards on the table right now" has to check all four. */
+export function revealedCards(game: Game, playerId: string): Card[] {
+  const investigator = Object.values(game.investigators).find((i) => i.playerId === playerId);
+  return [
+    ...game.focusedCards,
+    ...Object.values(game.foundCards).flat(),
+    ...Object.values(game.scenario?.foundCards ?? {}).flat(),
+    ...Object.values(investigator?.foundCards ?? {}).flat(),
+  ];
 }
 
 export function choices(game: Game, playerId: string): Message[] {
@@ -239,7 +313,7 @@ export function choicesSource(game: Game, playerId: string): Source | null {
     let question: Question | undefined = game.question[playerId];
 
     while (question) {
-      if (question.tag === 'QuestionWithSource') return question.source;
+      if (question.tag === 'QuestionWithSource' || question.tag === 'ChooseFromCollection') return question.source;
       question = 'question' in question ? question.question : undefined;
     }
 
@@ -315,6 +389,7 @@ export const gameDetailsDecoder = JsonDecoder.object<GameDetails>(
     scenario: JsonDecoder.nullable(scenarioDetailsDecoder),
     campaign: JsonDecoder.nullable(campaignDetailsDecoder),
     gameState: gameStateDecoder,
+    outcome: withDefault<GameOutcome | null>(null, JsonDecoder.nullable(gameOutcomeDecoder)),
     name: JsonDecoder.string(),
     investigators: JsonDecoder.array(investigatorDetailsDecoder, 'InvestigatorDetails[]'),
     otherInvestigators: JsonDecoder.array(investigatorDetailsDecoder, 'InvestigatorDetails[]'),
@@ -327,7 +402,7 @@ export const gameDetailsDecoder = JsonDecoder.object<GameDetails>(
 export const gameDetailsEntryDecoder = JsonDecoder.oneOf<GameDetailsEntry>(
   [
     gameDetailsDecoder.map(details => ({ ...details, tag: 'game' })),
-    JsonDecoder.object({ error: JsonDecoder.string() }, 'Error').map(error => ({ ...error, tag: 'error' }))
+    JsonDecoder.object({ id: JsonDecoder.string(), name: JsonDecoder.string(), error: JsonDecoder.string() }, 'Error').map(error => ({ ...error, tag: 'error' as const }))
   ],
   'GameDetailsEntry'
 );
@@ -336,7 +411,7 @@ export const gameDecoder: JsonDecoder.Decoder<Game> = JsonDecoder.object(
   {
     id: JsonDecoder.string(),
     name: JsonDecoder.string(),
-    log: JsonDecoder.array(JsonDecoder.string(), 'LogEntry[]'),
+    log: JsonDecoder.array(logRowDecoder, 'LogRow[]'),
     settings: v2Optional(gameSettingsDecoder),
     gameSettings: v2Optional(gameSettingsDecoder),
 
@@ -349,10 +424,12 @@ export const gameDecoder: JsonDecoder.Decoder<Game> = JsonDecoder.object(
     enemies: JsonDecoder.record<Enemy>(enemyDecoder, 'Dict<UUID, Enemy>'),
     stories: JsonDecoder.record<Story>(storyDecoder, 'Dict<UUID, Story>'),
     gameState: gameStateDecoder,
+    outcome: withDefault<GameOutcome | null>(null, JsonDecoder.nullable(gameOutcomeDecoder)),
     inSetup: withDefault(false, JsonDecoder.boolean()),
     investigators: JsonDecoder.record<Investigator>(investigatorDecoder, 'Dict<UUID, Investigator>'),
     otherInvestigators: JsonDecoder.record<Investigator>(investigatorDecoder, 'Dict<UUID, Investigator>'),
     killedInvestigators: JsonDecoder.optional(JsonDecoder.record<Investigator>(investigatorDecoder, 'Dict<UUID, Investigator>')),
+    retiredInvestigators: JsonDecoder.optional(JsonDecoder.record<Investigator>(investigatorDecoder, 'Dict<UUID, Investigator>')),
     leadInvestigatorId: JsonDecoder.string(),
     activePlayerId: JsonDecoder.string(),
     locations: JsonDecoder.record<Location>(locationDecoder, 'Dict<UUID, Location>'),
@@ -386,16 +463,18 @@ export const gameDecoder: JsonDecoder.Decoder<Game> = JsonDecoder.object(
     undoTurnStep: v2Optional(JsonDecoder.number()),
     undoPhaseStep: v2Optional(JsonDecoder.number()),
     undoRoundStep: v2Optional(JsonDecoder.number()),
+    undoScenarioStep: v2Optional(JsonDecoder.number()),
     roundHistory: v2Optional(JsonDecoder.record<History>(historyDecoder, 'Dict<InvestigatorId, History>')),
     phaseHistory: v2Optional(JsonDecoder.record<History>(historyDecoder, 'Dict<InvestigatorId, History>')),
     turnHistory: v2Optional(JsonDecoder.record<History>(historyDecoder, 'Dict<InvestigatorId, History>')),
     enemyAttackTargets: JsonDecoder.fallback([], JsonDecoder.array(JsonDecoder.object<EnemyAttackTarget>({ enemy: JsonDecoder.string(), target: targetDecoder }, 'EnemyAttackTarget'), 'EnemyAttackTarget[]')),
   },
   'Game',
-).map(({mode, killedInvestigators, settings, gameSettings, inAction, undoActionStep, undoTurnStep, undoPhaseStep, undoRoundStep, roundHistory, phaseHistory, turnHistory, ...game}) => ({
+).map(({mode, killedInvestigators, retiredInvestigators, settings, gameSettings, inAction, undoActionStep, undoTurnStep, undoPhaseStep, undoRoundStep, undoScenarioStep, roundHistory, phaseHistory, turnHistory, ...game}) => ({
   scenario: mode?.That ?? null,
   campaign: mode?.This ?? null,
   killedInvestigators: killedInvestigators ?? {},
+  retiredInvestigators: retiredInvestigators ?? {},
   inAction: inAction ?? false,
   settings: settings ?? gameSettings ?? {
     settingsAbilitiesCannotReactToThemselves: true,
@@ -405,12 +484,14 @@ export const gameDecoder: JsonDecoder.Decoder<Game> = JsonDecoder.object(
     settingsUltimatumsAndBoonsEnabled: true,
     settingsRolledUltimatumOrBoon: null,
     settingsScreamedAllies: [],
+    settingsCustomRandomWeaknessPools: {},
     settingsAchievementsEnabled: true,
   },
   undoActionStep: undoActionStep ?? null,
   undoTurnStep: undoTurnStep ?? null,
   undoPhaseStep: undoPhaseStep ?? null,
   undoRoundStep: undoRoundStep ?? null,
+  undoScenarioStep: undoScenarioStep ?? null,
   roundHistory: roundHistory ?? {},
   phaseHistory: phaseHistory ?? {},
   turnHistory: turnHistory ?? {},

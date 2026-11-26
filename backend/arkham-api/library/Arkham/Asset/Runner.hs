@@ -23,7 +23,7 @@ import Arkham.Damage
 import Arkham.DamageEffect
 import Arkham.DefeatedBy
 import Arkham.Event.Types (Field (EventUses))
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Calculation (calculate)
 import Arkham.Helpers.Card (getVictoryPoints)
 import Arkham.Helpers.Customization
@@ -78,6 +78,25 @@ defeated AssetAttrs {assetId, assetAssignedHealthDamage, assetAssignedSanityDama
 
 hasUses :: AssetAttrs -> Bool
 hasUses = any (> 0) . toList . assetUses
+
+{- | Whether this asset soaks damage / horror without limit.
+
+An asset with no printed health (or sanity) that its controller is explicitly
+permitted to assign to has no capacity to clamp against -- Enchanted Armor (2)
+piles the tokens on and tests against the total. Mirrors the fallback in
+@AssetCanBeAssignedDamageBy@; without it the generic clamp places nothing.
+-}
+unlimitedSoak :: HasGame m => AssetAttrs -> m (Bool, Bool)
+unlimitedSoak a
+  | isJust (assetHealth a) && isJust (assetSanity a) = pure (False, False)
+  | otherwise = case a.controller of
+      Nothing -> pure (False, False)
+      Just iid -> do
+        mods <- getModifiers iid
+        pure
+          ( isNothing (assetHealth a) && CanAssignDamageToAsset (toId a) `elem` mods
+          , isNothing (assetSanity a) && CanAssignHorrorToAsset (toId a) `elem` mods
+          )
 
 instance RunMessage Asset where
   runMessage msg x@(Asset a) = do
@@ -174,12 +193,26 @@ instance RunMessage AssetAttrs where
             extraSanity = sum [x | SanityModifier x <- mods]
             remainingHealth = maybe 0 (max 0 . subtract (assetDamage a) . (+ extraHealth)) assetHealth
             remainingSanity = maybe 0 (max 0 . subtract (assetHorror a) . (+ extraSanity)) assetSanity
-            damage' = min (max 0 $ damage + n) remainingHealth
+            -- See the note on Investigator/Runner.hs's InvestigatorDamage: a
+            -- damage-taken modifier has nothing to add to an assignment that
+            -- carries no damage, and damage and horror arrive as separate
+            -- messages.
+            damage' = min (max 0 $ if damage > 0 then damage + n else 0) remainingHealth
             horror' = min (max 0 horror) remainingSanity
         let
           damageEffect = case source of
             EnemyAttackSource _ -> AttackDamageEffect
             _ -> NonAttackDamageEffect
+        -- FAQ (2.12): damage/horror dealt to an asset you control is also dealt to
+        -- you, so the controller's aggregate take windows go up alongside the
+        -- asset's. The soak path raises these in Arkham.Investigator.Runner.Damage
+        -- instead; damage dealt straight to an asset only passes through here.
+        let
+          takeWindows mk = case a.controller of
+            Nothing -> []
+            Just iid ->
+              [mk (Window.TakeDamage source damageEffect (toTarget iid) damage') | damage' > 0]
+                <> [mk (Window.TakeHorror source (toTarget iid) horror') | horror' > 0]
         when (damage' > 0 || horror' > 0) do
           pushAll
             $ [PlaceDamage source (toTarget a) damage' | damage' > 0]
@@ -194,6 +227,7 @@ instance RunMessage AssetAttrs where
                    <> [ mkWhen (Window.WouldTakeDamageOrHorror source (toTarget a) damage' horror')
                       | damage' > 0 || horror' > 0
                       ]
+                   <> takeWindows mkWhen
                , checkDefeated source aid
                , CheckWindows
                    $ [ mkAfter (Window.DealtDamage source damageEffect (toTarget a) damage')
@@ -205,17 +239,27 @@ instance RunMessage AssetAttrs where
                    <> [ mkWhen (Window.WouldTakeDamageOrHorror source (toTarget a) damage' horror')
                       | damage' > 0 || horror' > 0
                       ]
+                   <> takeWindows mkAfter
                ]
       pure a
     Msg.AssignAssetDamageWithCheck aid source damage horror doCheck | aid == assetId -> do
       canDamage <- matches a.id (AssetCanBeDamagedBySource source)
       when canDamage do
         mods <- getModifiers a
+        (soaksDamage, soaksHorror) <- unlimitedSoak a
         let n = sum [x | DamageTaken x <- mods]
             extraHealth = sum [x | HealthModifier x <- mods]
             extraSanity = sum [x | SanityModifier x <- mods]
-        let damage' = maybe 0 (min (damage + n) . subtract (assetDamage a) . (+ extraHealth)) assetHealth
-        let horror' = maybe 0 (min horror . subtract (assetHorror a) . (+ extraSanity)) assetSanity
+        let clamp amount cap current extra = maybe 0 (min amount . subtract current . (+ extra)) cap
+        let n' = if damage > 0 then n else 0
+        let damage' =
+              if soaksDamage
+                then damage + n'
+                else clamp (damage + n') assetHealth (assetDamage a) extraHealth
+        let horror' =
+              if soaksHorror
+                then horror
+                else clamp horror assetSanity (assetHorror a) extraSanity
         if doCheck
           then push $ Msg.DealAssetDirectDamage aid source damage' horror'
           else
@@ -245,10 +289,14 @@ instance RunMessage AssetAttrs where
               }
     SetOriginalCardCode cardCode -> pure $ a & originalCardCodeL .~ cardCode
     SealedChaosToken token _ (isTarget a -> True) -> do
-      pure $ a & sealedChaosTokensL %~ (\ts -> if token `elem` ts then ts else token : ts)
+      pure $ a & sealedChaosTokensL %~ addSealedChaosToken token
     SealedChaosToken token _ _ -> do
       pure $ a & sealedChaosTokensL %~ filter (/= token)
-    UnsealChaosToken token -> pure $ a & sealedChaosTokensL %~ filter (/= token)
+    UnsealChaosToken token -> runQueueT do
+      when (token `elem` assetSealedChaosTokens) do
+        pushM $ checkWhen $ Window.ChaosTokenReleased (toTarget a) token
+        pushM $ checkAfter $ Window.ChaosTokenReleased (toTarget a) token
+      pure $ a & sealedChaosTokensL %~ filter (/= token)
     ReturnChaosTokensToPool tokens -> pure $ a & sealedChaosTokensL %~ filter (`notElem` tokens)
     RemoveAllChaosTokens face -> do
       pure $ a & sealedChaosTokensL %~ filter ((/= face) . chaosTokenFace)
@@ -261,6 +309,7 @@ instance RunMessage AssetAttrs where
         for_ a.controller \iid -> do
           modifiers <- getModifiers iid
           guard $ ControlledAssetsCannotReady `notElem` modifiers
+          guard $ ControlledCardsCannotReady `notElem` modifiers
         lift $ push $ Ready (toTarget a)
       pure a
     RemoveAllDoom _ target | isTarget a target -> pure $ a & tokensL %~ removeAllTokens Doom
@@ -294,15 +343,28 @@ instance RunMessage AssetAttrs where
               push $ PlaceTokens source (toTarget iid) tType n
               pure a
             _ -> do
-              when
-                ( source
-                    == GameSource
-                    && ( (tType == #damage && isJust assetHealth)
-                           || (tType == #horror && isJust assetSanity)
-                       )
-                )
-                $ push
-                $ CheckDefeated source (toTarget a)
+              {- Damage or horror placed on an asset that has the matching stat is
+              damage however it got there, so it has to be answered for. This ran
+              only for GameSource -- the debug tool, which is what it was added
+              for -- so a card that places the token itself (/Unstable Warding/,
+              and the act that seeds it with one) sat at no remaining sanity,
+              never defeated, and so never reached the flip hanging off its
+              defeat.
+
+              The damage-assignment path queues its own 'CheckDefeated' ahead of
+              the 'PlaceTokens' it pushes, so defer to that one: resolving the
+              defeat twice would raise the 'AssetDefeated' window twice, and a
+              card listening there would fire twice. Same guard 'ReassignHorror'
+              uses below. -}
+              let
+                damaging =
+                  (tType == #damage && isJust assetHealth)
+                    || (tType == #horror && isJust assetSanity)
+              when damaging do
+                alreadyChecked <- assertQueue \case
+                  CheckDefeated _ target' -> target' == toTarget a
+                  _ -> False
+                unless alreadyChecked $ push $ CheckDefeated source (toTarget a)
               pure $ a & tokensL %~ addTokens tType n
     InvestigatorDiscardAllClues s iid | a `ownedBy` iid -> do
       runMessage (RemoveAllClues s (toTarget a)) a
@@ -621,7 +683,15 @@ instance RunMessage AssetAttrs where
       pushAll [RemoveFromPlay $ toSource a, ObtainCard a.cardId]
       pure a
     Discard mInvestigator source target | a `isTarget` target -> do
-      cannotLeavePlay <- a `hasModifier` CannotLeavePlay
+      -- A card that cannot leave play and then prints its own way out --
+      -- "it cannot leave play except using the ability below" -- is the one
+      -- thing allowed to discard it, so a discard it sources itself is let
+      -- through. Everything else is still stopped. Permanent is the same rule
+      -- as a keyword rather than a modifier (#5841).
+      cannotLeavePlay <-
+        if isSource a source
+          then pure False
+          else orM [pure (toCardDef a).permanent, a `hasModifier` CannotLeavePlay]
       if cannotLeavePlay
         then pure a
         else do
@@ -673,6 +743,13 @@ instance RunMessage AssetAttrs where
       pure a
     RemovedFromPlay (isSource a -> True) -> do
       pure $ a & placementL .~ OutOfPlay Zone.RemovedZone
+    -- An asset placed directly on a location leaves play with it. An asset in an
+    -- investigator's play area, in a vehicle, or attached to another entity only
+    -- reaches the location through that host and leaves play when the host does,
+    -- #5426.
+    RemovedLocation lid | isDirectlyAtLocation lid a.placement -> do
+      push $ toDiscard GameSource a
+      pure a
     PlaceKey (isTarget a -> True) k -> do
       pure $ a & (keysL %~ insertSet k)
     HealAllDamage (isTarget a -> True) source | assetDamage a > 0 -> do
@@ -719,8 +796,17 @@ instance RunMessage AssetAttrs where
       pure $ a & controllerL .~ Nothing
     ReplacedInvestigatorAsset iid aid | aid == assetId -> do
       pure $ a & placementL .~ InPlayArea iid & controllerL ?~ iid
+    -- An asset reaching the victory display leaves play, so it exits through
+    -- `RemoveFromPlay` like a discard or an exile does. That is what opens the
+    -- leave-play windows and parks the tombstone those reactions match against;
+    -- writing `VictoryDisplayZone` straight into the attrs skipped both, so
+    -- nothing could react to the asset going (#5901). The card itself is
+    -- already in the scenario's victory display by this point, which is what
+    -- the display and the xp count read, so the entity goes with every token it
+    -- held, doom included (#5680).
     AddToVictory _ (AssetTarget aid) | aid == assetId -> do
-      pure $ a & placementL .~ OutOfPlay Zone.VictoryDisplayZone & controllerL .~ Nothing
+      push $ RemoveFromPlay (toSource a)
+      pure a
     AddToScenarioDeck key target | isTarget a target -> do
       pushAll
         [RemoveFromGame (toTarget a), AddCardToScenarioDeck key (toCard a)]
@@ -735,6 +821,8 @@ instance RunMessage AssetAttrs where
         _ -> False
 
       pure a
+    CardIsEnteringPlay _ card ->
+      pure $ a & cardsUnderneathL %~ filter (/= card)
     CardEnteredPlay _ card ->
       pure $ a & cardsUnderneathL %~ filter (/= card)
     Exhaust ea | a `isTarget` ea.target -> do
@@ -746,7 +834,7 @@ instance RunMessage AssetAttrs where
     Ready target | a `isTarget` target -> case a.controller of
       Just iid -> do
         modifiers <- getModifiers (InvestigatorTarget iid)
-        if ControlledAssetsCannotReady `elem` modifiers
+        if any (`elem` modifiers) [ControlledAssetsCannotReady, ControlledCardsCannotReady]
           then pure a
           else pure $ a & exhaustedL .~ False
       Nothing -> pure $ a & exhaustedL .~ False
@@ -759,75 +847,79 @@ instance RunMessage AssetAttrs where
       pure $ a & cardsUnderneathL %~ filter (`notElem` cards)
     AddToDiscard _ c -> do
       pure $ a & cardsUnderneathL %~ filter (/= toCard c)
-    ObtainCard cid | cid == a.cardId -> do
-      push $ RemoveFromPlay (toSource a)
-      pure a
     ObtainCard c -> do
       pure $ a & cardsUnderneathL %~ filter ((/= c) . toCardId)
     CommitCard _ card -> do
       pure $ a & cardsUnderneathL %~ filter (/= card)
     AddToHand _ cards -> do
       pure $ a & cardsUnderneathL %~ filter (`notElem` cards)
-    InvestigatorDrewPlayerCardFrom _ card _ -> do
+    InvestigatorDrewPlayerCardFrom _ card _ _ -> do
       pure $ a & cardsUnderneathL %~ filter (/= toCard card)
     InvestigatorDrewEncounterCard _ card -> do
       pure $ a & cardsUnderneathL %~ filter (/= toCard card)
     InvestigatorDrewEncounterCardFrom _ card _ -> do
       pure $ a & cardsUnderneathL %~ filter (/= toCard card)
     PlaceAsset aid placement | aid == assetId -> do
-      case a.placement of
-        StillInDiscard _ -> do
-          aid' <- getRandom
-          pushAll [ObtainCard (toCardId a), CreateAssetAt aid' (toCard a) placement]
-          pure a
-        StillInHand _ -> do
-          aid' <- getRandom
-          pushAll [ObtainCard (toCardId a), CreateAssetAt aid' (toCard a) placement]
-          pure a
-        _ -> do
-          let entersPlay = not (isInPlayPlacement a.placement) && isInPlayPlacement placement
-          modifiers <- getCombinedModifiers [toTarget a, CardIdTarget (toCardId a)]
-          let currentUses = Map.filterWithKey (\k _ -> tokenIsUse k) assetTokens
-          startingUses <- toModifiedStartingUses a assetPrintedUses
-          let uses = if currentUses == mempty && entersPlay then startingUses else mempty
+      -- An enemy that cannot have attachments refuses the attach, so the asset stays
+      -- where it was rather than landing on a host that cannot hold it.
+      cannotAttach <- case placement of
+        AttachedToEnemy eid -> hasModifier eid CannotHaveAttachments
+        _ -> pure False
+      if cannotAttach
+        then pure a
+        else case a.placement of
+          StillInDiscard _ -> do
+            aid' <- getRandom
+            pushAll [ObtainCard (toCardId a), CreateAssetAt aid' (toCard a) placement]
+            pure a
+          StillInHand _ -> do
+            aid' <- getRandom
+            pushAll [ObtainCard (toCardId a), CreateAssetAt aid' (toCard a) placement]
+            pure a
+          _ -> do
+            let entersPlay = not (isInPlayPlacement a.placement) && isInPlayPlacement placement
+            modifiers <- getCombinedModifiers [toTarget a, CardIdTarget (toCardId a)]
+            let currentUses = Map.filterWithKey (\k _ -> tokenIsUse k) assetTokens
+            startingUses <- toModifiedStartingUses a assetPrintedUses
+            let uses = if currentUses == mempty && entersPlay then startingUses else mempty
 
-          -- If the card wasn't in play, but moves into a play area we need to
-          -- update the controller
-          --
-          -- See: The Beyond: Bleak Netherworld
-          let
-            mController = case placement of
-              InPlayArea iid -> Just iid
-              InThreatArea iid -> Just iid
-              AttachedToAsset _ (Just (InPlayArea iid)) -> Just iid
-              _ -> Nothing
-            controllerF = case mController of
-              Just iid | entersPlay -> controllerL ?~ iid
-              Nothing | assetIsStory a -> controllerL .~ Nothing
-              _ -> id
-          -- we should update control here if need be
-          for_ placement.attachedTo $ pushM . checkAfter . Window.AttachCard a.controller (toCard a)
-          checkEntersThreatArea a placement
-
-          when entersPlay do
-            whenEnterMsg <- checkWindows [mkWhen (Window.EnterPlay $ toTarget a)]
-            afterEnterMsg <- checkWindows [mkAfter (Window.EnterPlay $ toTarget a)]
-            let startingDoom = sum [n | EntersPlayWithDoom n <- modifiers]
-
+            -- If the card wasn't in play, but moves into a play area we need to
+            -- update the controller
+            --
+            -- See: The Beyond: Bleak Netherworld
             let
-              mEnterPlayMsg = case placement of
-                InPlayArea iid -> Just $ CardEnteredPlay iid (toCard a)
-                InThreatArea iid -> Just $ CardEnteredPlay iid (toCard a)
-                AttachedToAsset _ (Just (InPlayArea iid)) -> Just $ CardEnteredPlay iid (toCard a)
+              mController = case placement of
+                InPlayArea iid -> Just iid
+                InThreatArea iid -> Just iid
+                AttachedToAsset _ (Just (InPlayArea iid)) -> Just iid
                 _ -> Nothing
+              controllerF = case mController of
+                Just iid | entersPlay -> controllerL ?~ iid
+                Nothing | assetIsStory a -> controllerL .~ Nothing
+                _ -> id
+            -- we should update control here if need be
+            for_ placement.attachedTo $ pushM . checkAfter . Window.AttachCard a.controller (toCard a)
+            checkEntersThreatArea a placement
 
-            pushAll
-              $ [ActionCannotBeUndone | not assetCanLeavePlayByNormalMeans]
-              <> [whenEnterMsg]
-              <> maybeToList mEnterPlayMsg
-              <> [PlaceDoom GameSource (toTarget a) startingDoom | startingDoom > 0]
-              <> [afterEnterMsg]
-          pure $ a & placementL .~ placement & controllerF & (tokensL %~ Map.unionWith (+) uses . coerce)
+            when entersPlay do
+              whenEnterMsg <- checkWindows [mkWhen (Window.EnterPlay $ toTarget a)]
+              afterEnterMsg <- checkWindows [mkAfter (Window.EnterPlay $ toTarget a)]
+              let startingDoom = sum [n | EntersPlayWithDoom n <- modifiers]
+
+              let
+                mEnterPlayMsg = case placement of
+                  InPlayArea iid -> Just $ CardEnteredPlay iid (toCard a)
+                  InThreatArea iid -> Just $ CardEnteredPlay iid (toCard a)
+                  AttachedToAsset _ (Just (InPlayArea iid)) -> Just $ CardEnteredPlay iid (toCard a)
+                  _ -> Nothing
+
+              pushAll
+                $ [ActionCannotBeUndone | not assetCanLeavePlayByNormalMeans]
+                <> [whenEnterMsg]
+                <> maybeToList mEnterPlayMsg
+                <> [PlaceDoom GameSource (toTarget a) startingDoom | startingDoom > 0]
+                <> [afterEnterMsg]
+            pure $ a & placementL .~ placement & controllerF & (tokensL %~ Map.unionWith (+) uses . coerce)
     Blanked msg' -> runMessage msg' a
     RemoveAllAttachments source target -> do
       case placementToAttached a.placement of
@@ -846,10 +938,14 @@ instance RunMessage AssetAttrs where
     InSearch msg'@(UseAbility _ ab _) | isSource a ab.source || isProxySource a ab.source -> do
       push $ Do msg'
       pure a
-    InDiscard iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
+    -- NOTE: No InDiscard UseAbility handler here. In-discard entities also receive the raw
+    -- message (see RunMessage Game in Game/Runner.hs), so the bare handler above already
+    -- fires for them; a second one pushes `Do (UseAbility)` twice and resolves the ability
+    -- (and pays its cost) twice -- see #4764 and Monastic Training's doubled reaction.
+    InHand iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
       push $ Do msg'
       pure a
-    InHand iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
+    Committed iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
       push $ Do msg'
       pure a
     Flip _ _ target | a `isTarget` target -> do

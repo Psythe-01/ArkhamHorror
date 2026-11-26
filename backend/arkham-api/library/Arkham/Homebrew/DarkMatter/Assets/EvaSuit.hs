@@ -16,7 +16,7 @@ newtype EvaSuit = EvaSuit AssetAttrs
   deriving newtype (Show, Eq, ToJSON, FromJSON, Entity)
 
 evaSuit :: AssetCard EvaSuit
-evaSuit = asset EvaSuit Cards.evaSuit
+evaSuit = assetWith EvaSuit Cards.evaSuit (healthL ?~ 2)
 
 instance HasAbilities EvaSuit where
   getAbilities (EvaSuit a) =
@@ -28,7 +28,7 @@ instance RunMessage EvaSuit where
       investigators <- select Anyone
       chooseOneM iid $ campaignI18n do
         targets investigators (`putCardIntoPlay` attrs)
-        labeled' "evaSuit.doNotPutIntoPlay" $ shuffleIntoScanningDeck [attrs]
+        labeled "evaSuit.doNotPutIntoPlay" $ shuffleIntoScanningDeck [attrs]
       pure a
     UseThisAbility iid (isSource attrs -> True) 1 -> do
       withLocationOf iid \current -> do

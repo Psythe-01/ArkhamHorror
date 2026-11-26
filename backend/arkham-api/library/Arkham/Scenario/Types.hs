@@ -7,6 +7,7 @@ import Arkham.CampaignLog
 import Arkham.CampaignStep
 import Arkham.Card
 import Arkham.ChaosBag.Base
+import Arkham.ChaosToken.Types (ChaosToken)
 import Arkham.Classes.Entity
 import Arkham.Classes.HasChaosTokenValue
 import Arkham.Classes.HasModifiersFor
@@ -20,6 +21,7 @@ import Arkham.Json
 import Arkham.Key
 import Arkham.Layout
 import Arkham.Location.Grid
+import Arkham.Location.Group
 import Arkham.Name
 import Arkham.Prelude
 import Arkham.Projection
@@ -32,6 +34,7 @@ import Arkham.Source
 import Arkham.Target
 import Arkham.Tarot
 import Arkham.Token
+import Arkham.TokenBag (CustomChaosBag)
 import Arkham.Xp
 import Arkham.Zone
 import Control.Lens (_Just)
@@ -57,11 +60,25 @@ class
   ) =>
   IsScenario a
 
+{- | A scenario builder with its concrete type hidden.  Lives here rather than
+in "Arkham.Scenario" so the generated registry can name it without importing
+the module that consumes the registry.
+-}
+data SomeScenario = forall a. IsScenario a => SomeScenario (Difficulty -> a)
+
+{- | Scenarios carry their card code in their attrs, so the registry key is
+recoverable from the builder itself.
+-}
+someScenarioCardCode :: SomeScenario -> CardCode
+someScenarioCardCode (SomeScenario s) = unScenarioId $ scenarioId $ toAttrs $ Scenario (s Easy)
+
 data instance Field Scenario :: Type -> Type where
   ScenarioCardsUnderActDeck :: Field Scenario [Card]
   ScenarioCardsNextToActDeck :: Field Scenario [Card]
   ScenarioCardsUnderAgendaDeck :: Field Scenario [Card]
   ScenarioCardsUnderScenarioReference :: Field Scenario [Card]
+  ScenarioActStack :: Field Scenario (IntMap [Card])
+  ScenarioAgendaStack :: Field Scenario (IntMap [Card])
   ScenarioDiscard :: Field Scenario [EncounterCard]
   ScenarioEncounterDeck :: Field Scenario (Deck EncounterCard)
   ScenarioHasEncounterDeck :: Field Scenario Bool
@@ -77,6 +94,8 @@ data instance Field Scenario :: Type -> Type where
   ScenarioResignedCardCodes :: Field Scenario [CardCode]
   ScenarioResolvedStories :: Field Scenario [StoryId]
   ScenarioChaosBag :: Field Scenario ChaosBag
+  ScenarioSealedChaosTokens :: Field Scenario [ChaosToken]
+  ScenarioCustomChaosBags :: Field Scenario (Map Text CustomChaosBag)
   ScenarioInResolution :: Field Scenario Bool
   ScenarioIsPrelude :: Field Scenario Bool
   ScenarioSetAsideCards :: Field Scenario [Card]
@@ -92,6 +111,8 @@ data instance Field Scenario :: Type -> Type where
   ScenarioDefeatedEnemies :: Field Scenario (Map EnemyId DefeatedEnemyAttrs)
   ScenarioGrid :: Field Scenario Grid
   ScenarioLocationLayout :: Field Scenario [GridTemplateRow]
+  ScenarioLocationGroups :: Field Scenario [LocationGroup]
+  ScenarioSubstitutions :: Field Scenario (Map CardCode CardCode)
 
 deriving stock instance Show (Field Scenario typ)
 
@@ -111,6 +132,12 @@ data ScenarioAttrs = ScenarioAttrs
   , scenarioCompletedAgendaStack :: IntMap [Card]
   , scenarioCompletedActStack :: IntMap [Card]
   , scenarioLocationLayout :: [GridTemplateRow]
+  , scenarioLocationGroups :: [LocationGroup]
+  {- ^ Groups of locations the frontend draws as one box, routing connections to and
+    from the box rather than to each location inside it. Membership is recorded per
+    location ('Arkham.Location.Types.LocationGroupMembership'); this only declares each
+    group's key and how its box arranges its members.
+  -}
   , scenarioGrid :: Grid
   , scenarioDecks :: Map ScenarioDeckKey [Card]
   , scenarioDeckDiscards :: Map ScenarioDeckKey [Card]
@@ -126,6 +153,11 @@ data ScenarioAttrs = ScenarioAttrs
   , scenarioNoRemainingInvestigatorsHandler :: Target
   , scenarioVictoryDisplay :: [Card]
   , scenarioChaosBag :: ChaosBag
+  {- | Chaos tokens sealed on the scenario reference card itself, rather than on
+  an asset, enemy, location or investigator (Traces to Nowhere's codex entries).
+  -}
+  , scenarioSealedChaosTokens :: [ChaosToken]
+  , scenarioCustomChaosBags :: Map Text CustomChaosBag
   , scenarioEncounterDeck :: Deck EncounterCard
   , scenarioHasEncounterDeck :: Bool
   , scenarioDiscard :: [EncounterCard]
@@ -156,6 +188,11 @@ data ScenarioAttrs = ScenarioAttrs
   , scenarioXpBreakdown :: Maybe XpBreakdown
   , scenarioCampaignStep :: Maybe CampaignStep
   , scenarioOptions :: Maybe ScenarioOptions
+  , scenarioSubstitutions :: Map CardCode CardCode
+  {- ^ What 'substitute' swapped during setup, keyed by the card code it replaced. Kept
+    past setup so code that names the original card still finds the one standing in for
+    it -- an agenda shuffling it back in, a search for it.
+  -}
   }
   deriving stock (Show, Eq)
 
@@ -288,6 +325,17 @@ sideStory f cardCode name difficulty layout =
  where
   setSideStory attrs = attrs {scenarioIsSideStory = True}
 
+sideStoryWith
+  :: (ScenarioAttrs -> a)
+  -> CardCode
+  -> Name
+  -> Difficulty
+  -> [GridTemplateRow]
+  -> (ScenarioAttrs -> ScenarioAttrs)
+  -> a
+sideStoryWith f cardCode name difficulty layout g =
+  sideStory (f . g) cardCode name difficulty layout
+
 sideStory_ :: (ScenarioAttrs -> a) -> CardCode -> Name -> Difficulty -> a
 sideStory_ f cardCode name difficulty = sideStory f cardCode name difficulty []
 
@@ -315,11 +363,13 @@ scenario f cardCode name difficulty layout =
       , scenarioCardsNextToActDeck = mempty
       , scenarioCardsNextToAgendaDeck = mempty
       , scenarioLocationLayout = layout
+      , scenarioLocationGroups = []
       , scenarioGrid = initGrid
       , scenarioDecks = mempty
       , scenarioDeckDiscards = mempty
       , scenarioLog = mempty
       , scenarioCounts = mempty
+      , scenarioSubstitutions = mempty
       , scenarioSetAsideCards = mempty
       , scenarioStandaloneCampaignLog = mkCampaignLog
       , scenarioCardsUnderScenarioReference = mempty
@@ -328,6 +378,8 @@ scenario f cardCode name difficulty layout =
       , scenarioNoRemainingInvestigatorsHandler = ScenarioTarget
       , scenarioVictoryDisplay = mempty
       , scenarioChaosBag = emptyChaosBag
+      , scenarioSealedChaosTokens = mempty
+      , scenarioCustomChaosBags = mempty
       , scenarioEncounterDeck = mempty
       , scenarioEncounterDecks = mempty
       , scenarioHasEncounterDeck = True
@@ -442,18 +494,22 @@ instance FromJSON ScenarioAttrs where
     scenarioCompletedAgendaStack <- o .: "completedAgendaStack"
     scenarioCompletedActStack <- o .: "completedActStack"
     scenarioLocationLayout <- o .: "locationLayout"
+    scenarioLocationGroups <- o .:? "locationGroups" .!= []
     scenarioGrid <- o .:? "grid" .!= initGrid
     scenarioDecks <- o .: "decks"
     scenarioDeckDiscards <- o .:? "deckDiscards" .!= mempty
     scenarioLog <- o .: "log"
     scenarioCounts <- o .: "counts"
     scenarioStandaloneCampaignLog <- o .: "standaloneCampaignLog"
+    scenarioSubstitutions <- o .:? "substitutions" .!= mempty
     scenarioSetAsideCards <- o .: "setAsideCards"
     scenarioInResolution <- o .: "inResolution"
     scenarioUseHardExpertReference <- o .:? "useHardExpertReference" .!= False
     scenarioNoRemainingInvestigatorsHandler <- o .: "noRemainingInvestigatorsHandler"
     scenarioVictoryDisplay <- o .: "victoryDisplay"
     scenarioChaosBag <- o .: "chaosBag"
+    scenarioSealedChaosTokens <- o .:? "sealedChaosTokens" .!= []
+    scenarioCustomChaosBags <- o .:? "customChaosBags" .!= mempty
     scenarioEncounterDeck <- o .: "encounterDeck"
     scenarioHasEncounterDeck <- o .: "hasEncounterDeck"
     scenarioDiscard <- o .: "discard"

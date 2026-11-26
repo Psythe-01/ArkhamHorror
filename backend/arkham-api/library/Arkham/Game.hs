@@ -53,6 +53,7 @@ import Arkham.Difficulty
 import Arkham.Discover (IsInvestigate (..))
 import Arkham.Distance
 import Arkham.Effect.Types
+import Arkham.EncounterCard (allEncounterCards)
 import Arkham.Enemy (lookupDefeatedEnemy)
 import Arkham.Enemy.Types (Enemy, EnemyAttrs (..), Field (..), enemyClues, enemyDamage, enemyDoom)
 import Arkham.EnemyLocation.EnemyProxy (toEnemyLocationEnemyProxy)
@@ -69,7 +70,7 @@ import Arkham.Game.Runner (preloadEntities, runPreGameMessage)
 import Arkham.Game.Settings
 import Arkham.Game.State
 import Arkham.Game.Utils
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.GameT
 import Arkham.Git (gitHash)
 import Arkham.Helpers
@@ -80,7 +81,9 @@ import Arkham.Helpers.Campaign (getCurrentDeck)
 import Arkham.Helpers.Card (
   cardListMatches,
   extendedCardMatch,
+  filterCardsSubstituted,
   getHasVictoryPoints,
+  getModifiedCardCost,
   getVictoryPoints,
   iconsForCard,
  )
@@ -88,9 +91,15 @@ import Arkham.Helpers.ChaosBag
 import Arkham.Helpers.ChaosToken
 import Arkham.Helpers.Cost
 import Arkham.Helpers.Criteria
-import Arkham.Helpers.Customization (hasCustomization)
+import Arkham.Helpers.Customization (customizedSlots, hasCustomization)
 import Arkham.Helpers.Doom
-import Arkham.Helpers.Enemy (enemyEngagedInvestigators, getModifiedKeywords)
+import Arkham.Helpers.Dreaming
+import Arkham.Helpers.Enemy (
+  compositeEnemyGroups,
+  enemyEngagedInvestigators,
+  getEnemyAttackDamageAndHorror,
+  getModifiedKeywords,
+ )
 import Arkham.Helpers.Game
 import Arkham.Helpers.GameValue
 import Arkham.Helpers.Investigator hiding (investigator)
@@ -146,7 +155,8 @@ import Arkham.Location
 import Arkham.Location.BreachStatus qualified as Breach
 import Arkham.Location.FloodLevel
 import Arkham.Location.Grid (adjacentPositions, positionColumn, positionRow)
-import Arkham.Location.Runner (getModifiedShroudValueFor)
+import Arkham.Location.Group (membershipKey)
+import Arkham.Location.Runner (getModifiedShroudValueFor, getPrintedShroudValueFor)
 import Arkham.Location.Types (
   Field (..),
   LocationAttrs (..),
@@ -159,6 +169,10 @@ import Arkham.Location.Types (
   toLocationLabel,
   toLocationSymbol,
  )
+import Arkham.Log (toLogRef)
+import Arkham.Log.Entry
+import Arkham.Log.Narrator
+import Arkham.Log.Refs (sourceRefFor)
 import Arkham.Matcher hiding (
   AssetCard,
   AssetDefeated,
@@ -188,28 +202,28 @@ import Arkham.Name
 import Arkham.Phase
 import Arkham.Placement
 import Arkham.Placement qualified as Placement
+import Arkham.PlayerCard (allPlayerCards)
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.Query
-import Arkham.Queue
 import Arkham.Random
 import Arkham.Scenario
 import Arkham.Scenario.Types hiding (scenario)
 import Arkham.ScenarioLogKey
-import Arkham.Scenarios.HorrorInHighGear.Helpers (getRear)
-import Arkham.Scenarios.WakingNightmare.InfestationBag
+import Arkham.Scenarios.TheDreamEaters.WakingNightmare.InfestationBag
+import Arkham.Scenarios.TheInnsmouthConspiracy.HorrorInHighGear.Helpers (getRear)
 import Arkham.Skill.Types (Field (..), Skill, SkillAttrs (..))
 import Arkham.SkillTest.Runner hiding (stepL)
 import Arkham.SkillTestResult
 import Arkham.Source
 import Arkham.Spawn (SpawnAt (..))
 import Arkham.Story
-import Arkham.Story.Cards qualified as Stories
+import Arkham.Story.CardDefs.TheDreamEaters.WakingNightmare qualified as Stories
 import Arkham.Story.Types (Field (..), StoryAttrs (..))
 import Arkham.Target
 import Arkham.Token qualified as Token
 import Arkham.Trait hiding (Game, Haunted)
-import Arkham.Treachery.Cards qualified as Treacheries
+import Arkham.Treachery.CardDefs.TheCircleUndone qualified as Treacheries
 import Arkham.Treachery.Types (
   Field (..),
   Treachery,
@@ -276,8 +290,11 @@ newGame scenarioOrCampaignId seed playerCount difficulty includeTarotReadings =
   let state = IsPending []
    in Game
         { gameCards = mempty
+        , gameCollectionCards = Transient Nothing
+        , gameCustomCards = mempty
         , gameWindowDepth = 0
         , gameWindowStack = Nothing
+        , gameRoundCount = 0
         , gameWindowTick = 0
         , gameWindowTickStack = []
         , gameEntryTicks = mempty
@@ -295,10 +312,13 @@ newGame scenarioOrCampaignId seed playerCount difficulty includeTarotReadings =
         , gameModifiers = mempty
         , gameEncounterDiscardEntities = defaultEntities
         , gameInHandEntities = mempty
+        , gameCommittedEntities = mempty
         , gameInDiscardEntities = mempty
         , gameInSearchEntities = defaultEntities
         , gamePlayers = mempty
+        , gameRetiredInvestigators = mempty
         , gameActionRemovedEntities = mempty
+        , gameTombstones = mempty
         , gameActivePlayerId = PlayerId nil
         , gameActiveInvestigatorId = InvestigatorId "00000"
         , gameTurnPlayerInvestigatorId = Nothing
@@ -307,6 +327,8 @@ newGame scenarioOrCampaignId seed playerCount difficulty includeTarotReadings =
         , gamePhaseStep = Nothing
         , gameSkillTest = Nothing
         , gameGameState = state
+        , gameOutcome = Nothing
+        , gameLastResolution = Nothing
         , gameFocusedCards = mempty
         , gameHighlightedCards = mempty
         , gameFocusedTarotCards = mempty
@@ -340,8 +362,11 @@ newGame scenarioOrCampaignId seed playerCount difficulty includeTarotReadings =
         , gameUndoTurnStep = Nothing
         , gameUndoPhaseStep = Nothing
         , gameUndoRoundStep = Nothing
+        , gameUndoScenarioStep = Nothing
         , gameAsIfAtIgnored = mempty
         , gameLocationOffsets = mempty
+        , gameCardPlayStack = mempty
+        , gameLogBlockStack = mempty
         }
  where
   mode = case scenarioOrCampaignId of
@@ -356,7 +381,6 @@ to be able to replay a seed without changes
 addPlayer :: (MonadReader env m, HasQueue Message m, HasGameRef env, HasGame m) => PlayerId -> m ()
 addPlayer pid = do
   game <- getGame
-  queueRef <- messageQueue
   let
     seed = game.seed
     playerCount = game.playerCount
@@ -371,7 +395,14 @@ addPlayer pid = do
         then IsPending (pendingPlayers <> [pid])
         else IsActive
     game' = game & playersL <>~ [pid] & gameStateL .~ state' & initialSeedL .~ seed & activePlayerF
-  when (state' == IsActive) $ atomicWriteIORef (queueToRef queueRef) [StartCampaign]
+  -- Append rather than overwrite. A WithFriends game is created with only one seat
+  -- filled, so its campaign options are pushed as HandleOption messages that
+  -- runMessages refuses to consume while the game is IsPending. They sit in the
+  -- persisted queue until the lobby fills, and overwriting here would throw them
+  -- away, starting the campaign with no options set (#5418). pushEnd also matches
+  -- the solo ordering: options fold into the campaign log before StartCampaign runs
+  -- (The Dream-Eaters' StartCampaign asks PickCampaignSettings off the log).
+  when (state' == IsActive) $ pushEnd StartCampaign
   putGame game'
 
 -- TODO: Rename this
@@ -404,6 +435,7 @@ withTreacheryMetadata a = do
     tmPeril = case card of
       EncounterCard ec -> Keyword.Peril `member` card.keywords || ecAddedPeril ec
       _ -> Keyword.Peril `member` card.keywords
+  tmTreacheries <- select $ TreacheryIsAttachedTo (TreacheryTarget $ toId a)
   tmModifiers <- getModifiers' (toTarget a)
   pure $ a `with` TreacheryMetadata {..}
 
@@ -417,12 +449,55 @@ withEnemyMetadata a = do
   emSkills <- select $ EnemySkill (toId a)
   emStories <- select $ EnemyStory (toId a)
   emScarletKeys <- select $ ScarletKeyWithPlacement $ AttachedToEnemy $ toId a
+  -- The same fields the engine reads, so the client never has to apply a
+  -- modifier itself. The `*Actual` variants are the printed calculation, which
+  -- is why the printed numbers are calculated rather than read off the card: a
+  -- per-player health is only a number once the player count is known.
+  -- `EnemyFight` reads the ACTIVE investigator's modifiers (for
+  -- `AlternateFightField`), and `getActiveInvestigator` throws rather than
+  -- returning Nothing. That is tolerable where the engine asks for a fight
+  -- value on purpose; here it would run for every enemy on every
+  -- serialization and take the whole game view down with it. Withhold the
+  -- value instead -- the client already draws nothing for a Nothing.
+  activeInvestigatorPresent <-
+    getGame >>= fmap isJust . getInvestigatorMaybe . gameActiveInvestigatorId
+  emModifiedFight <-
+    if activeInvestigatorPresent then field EnemyFight (toId a) else pure Nothing
+  emModifiedHealth <- field EnemyHealth (toId a)
+  emModifiedEvade <- field EnemyEvade (toId a)
+  emPrintedFight <- traverse calculate =<< field EnemyFightActual (toId a)
+  emPrintedHealth <- traverse calculate =<< field EnemyHealthActual (toId a)
+  emPrintedEvade <- traverse calculate =<< field EnemyEvadeActual (toId a)
   pure $ a `with` EnemyMetadata {..}
+
+{- | An agenda's doom threshold resolved for the player count, and again after
+'DoomThresholdModifier' (the Ultimatums and Boons change it). Nothing when the
+agenda has no threshold at all.
+
+One copy of the formula, read both by 'AgendaWantsToAdvance' -- which decides
+whether the agenda really advances -- and by the client, so the number a player
+is shown is the number they are being measured against.
+-}
+agendaDoomThresholds :: HasGame m => Agenda -> m (Maybe (Int, Int))
+agendaDoomThresholds a = case attr agendaDoomThreshold a of
+  Nothing -> pure Nothing
+  Just threshold -> do
+    printed <- getPlayerCountValue threshold
+    modifiers' <- getModifiers (toTarget a)
+    let
+      applyDoomThreshold acc = \case
+        DoomThresholdModifier n -> max 0 (acc + n)
+        _ -> acc
+    pure $ Just (printed, foldl' applyDoomThreshold printed modifiers')
 
 withAgendaMetadata :: HasGame m => Agenda -> m (With Agenda AgendaMetadata)
 withAgendaMetadata a = do
   agendamModifiers <- getModifiers' (toTarget a)
   agendamTreacheries <- select $ TreacheryIsAttachedTo (toTarget a.id)
+  -- Bound monadically, not with `let`: the record wildcard below does not
+  -- count as a use for -Wunused-local-binds, which is an error here.
+  (agendamPrintedDoomThreshold, agendamModifiedDoomThreshold) <-
+    maybe (Nothing, Nothing) (bimap Just Just) <$> agendaDoomThresholds a
   pure $ a `with` AgendaMetadata {..}
 
 withActMetadata :: HasGame m => Act -> m (With Act ActMetadata)
@@ -436,8 +511,13 @@ withLocationConnectionData
   => With Location ModifierData
   -> m (With (With Location ModifierData) LocationMetadata)
 withLocationConnectionData inner@(With target _) = do
-  matcher <- getConnectedMatcher NotForMovement target
-  lmConnectedLocations <- select matcher
+  -- Both halves come out of one pass: the map draws a printed connection from the
+  -- location's group box and a granted one from the location itself.
+  (printedMatchers, grantedMatchers) <- connectedMatcherParts NotForMovement (toId target)
+  printed <- select $ LocationMatchAny printedMatchers
+  lmConnectedLocations <-
+    (printed <>) . filter (`notElem` printed) <$> select (LocationMatchAny grantedMatchers)
+  let lmGrantedConnections = filter (`notElem` printed) lmConnectedLocations
   lmInvestigators <- select $ InvestigatorAt $ IncludeEmptySpace $ LocationWithId $ toId target
   lmEnemies <-
     select
@@ -471,6 +551,11 @@ withLocationConnectionData inner@(With target _) = do
         [ ScarletKeyWithPlacement $ AtLocation $ toId target
         , ScarletKeyWithPlacement $ AttachedToLocation $ toId target
         ]
+  -- `LocationShroud` is already the modified value and is Nothing for an
+  -- unrevealed location or one with no shroud; the printed value is only
+  -- meaningful beside it, so the two are reported together or not at all.
+  lmModifiedShroud <- field LocationShroud (toId target)
+  lmPrintedShroud <- traverse (const $ field LocationBaseShroud (toId target)) lmModifiedShroud
   pure $ inner `with` LocationMetadata {..}
 
 withEnemyLocationAsLocationData :: HasGame m => EnemyLocation -> m Value
@@ -537,6 +622,7 @@ withEnemyLocationAsLocationData el = do
       , "cardsUnderneath" .= emptyArray
       , "modifiers" .= emptyArray
       , "connectedLocations" .= lConnectedLocations
+      , "grantedConnections" .= emptyArray
       , "placement" .= attrs.placement
       , "brazier" .= (Nothing :: Maybe Text)
       , "breaches" .= (Nothing :: Maybe Text)
@@ -545,7 +631,41 @@ withEnemyLocationAsLocationData el = do
       , "seals" .= emptyArray
       , "sealedChaosTokens" .= emptyArray
       , "concealedCards" .= emptyArray
+      , "group" .= (Nothing :: Maybe Text)
       ]
+
+{- | An asset's total health and sanity after modifiers -- what it can take
+before it leaves play, NOT what it has left. One copy of each formula, read
+both by 'AssetRemainingHealth'/'AssetRemainingSanity' and by the client, so the
+number a player is shown is the number the engine will use.
+-}
+assetModifiedHealth :: HasGame m => AssetAttrs -> m (Maybe Int)
+assetModifiedHealth attrs = case assetHealth attrs of
+  Nothing -> pure Nothing
+  Just n -> do
+    mods <- getModifiers (AssetTarget $ toId attrs)
+    let
+      applyHealthModifiers h (HealthModifier m) = max 0 (h + m)
+      applyHealthModifiers h _ = h
+      applyPreHealthModifiers h (Helpers.HealthModifierWithMin m (Min minVal)) = max (min h minVal) (h + m)
+      applyPreHealthModifiers h _ = h
+    pure $ Just $ foldl' applyHealthModifiers (foldl' applyPreHealthModifiers n mods) mods
+
+assetModifiedSanity :: HasGame m => AssetAttrs -> m (Maybe Int)
+assetModifiedSanity attrs = case assetSanity attrs of
+  Nothing -> pure Nothing
+  Just n -> do
+    mods <- getModifiers (AssetTarget $ toId attrs)
+    let
+      applySanityModifiers s (SanityModifier m) = max 0 (s + m)
+      applySanityModifiers s _ = s
+    pure $ Just $ foldl' applySanityModifiers n mods
+
+-- | A spirit asset reports no health or sanity at all; it cannot be damaged.
+assetIsSpirit :: HasGame m => AssetId -> m Bool
+assetIsSpirit aid = do
+  mods <- getModifiers (AssetTarget aid)
+  pure $ notNull [() | IsSpirit _ <- mods]
 
 withAssetMetadata :: HasGame m => Asset -> m (With Asset AssetMetadata)
 withAssetMetadata a = do
@@ -556,6 +676,21 @@ withAssetMetadata a = do
   amTreacheries <- select (TreacheryIsAttachedTo $ toTarget a)
   amScarletKeys <- select $ ScarletKeyWithPlacement $ AttachedToAsset (toId a) Nothing
   let amPermanent = cdPermanent $ toCardDef a
+  -- Total health and sanity after modifiers, beside what the card prints. A
+  -- spirit has neither, so both halves are withheld together.
+  isSpirit <- assetIsSpirit (toId a)
+  amModifiedHealth <- if isSpirit then pure Nothing else assetModifiedHealth (toAttrs a)
+  amModifiedSanity <- if isSpirit then pure Nothing else assetModifiedSanity (toAttrs a)
+  -- `Nothing >> v` is Nothing: the printed value is reported only where the
+  -- modified one is, so the client never has half a pair to draw.
+  --
+  -- A tuple pattern bind, because -Wunused-local-binds (an error here) does
+  -- not count the record wildcard below as a use of a plain `let` or `<- pure`.
+  (amPrintedHealth, amPrintedSanity) <-
+    pure
+      ( amModifiedHealth >> assetHealth (toAttrs a)
+      , amModifiedSanity >> assetSanity (toAttrs a)
+      )
   pure $ a `with` AssetMetadata {..}
 
 withSkillTestMetadata :: HasGame m => SkillTest -> m (With SkillTest SkillTestMetadata)
@@ -564,7 +699,50 @@ withSkillTestMetadata st = do
   stmSkills <- getSkillTestSkillTypes
   stmModifiedDifficulty <- fromJustNote "withSkillTestMetadata: impossible" <$> getSkillTestDifficulty
   stmModifiers <- getFullModifiers st
+  stmValueBreakdown <- getSkillTestValueBreakdown st
+  stmRevealStrategy <- getSkillTestRevealStrategy st
   pure $ st `with` SkillTestMetadata {..}
+
+{- | What an effect forbids doing with each card an investigator could use, and
+what is forbidding it.
+
+Prohibitions only -- 'preventsPlay' and 'preventsCommit', the same predicates
+'getIsPlayable' and 'getIsCommittable' consult. Cost, timing, icons, criteria
+and limits are deliberately left out: those change from moment to moment and the
+client already learns them from whether the card is offered as a choice, whereas
+"Dissonant Voices is in your threat area" holds all round and is invisible until
+you try. An entry is kept even when no ref resolves, so the card is still badged
+when the source has left play.
+-}
+prohibitionRefs :: HasGame m => [(Card, [Modifier])] -> m [(CardId, [LogRef])]
+prohibitionRefs prohibited = do
+  entries <- for prohibited \(c, mods) ->
+    if null mods
+      then pure Nothing
+      else do
+        refs <- modifierRefs mods
+        pure $ Just (toCardId c, refs)
+  pure (catMaybes entries)
+
+{- | What to name as responsible for a set of modifiers. May come back empty:
+the effect still applies, we just cannot say what did it.
+-}
+modifierRefs :: HasGame m => [Modifier] -> m [LogRef]
+modifierRefs mods = do
+  -- A modifier whose source has left play still has the card it came on.
+  refs <- for mods \m -> do
+    mRef <- sourceRefFor m.source
+    pure $ mRef <|> (toLogRef <$> modifierCard m)
+  pure $ nub (catMaybes refs)
+
+{- | A prohibition that is about the investigator rather than about one card:
+'Nothing' when they are not under it at all, and the refs naming what is
+responsible when they are.
+-}
+investigatorProhibition :: HasGame m => [Modifier] -> m (Maybe [LogRef])
+investigatorProhibition mods
+  | null mods = pure Nothing
+  | otherwise = Just <$> modifierRefs mods
 
 withInvestigatorConnectionData
   :: HasGame m
@@ -596,11 +774,42 @@ withInvestigatorConnectionData inner@(With target _) = case target of
     intellect <- field InvestigatorBaseIntellect (toId investigator')
     combat <- field InvestigatorBaseCombat (toId investigator')
     agility <- field InvestigatorBaseAgility (toId investigator')
+    -- The four above are the BASE values. These are what a test would actually
+    -- use, granted the way handSize is, so the frontend never re-derives them:
+    -- 'skillValueFor' is the only copy of the formula, and it handles far more
+    -- than a client reasonably could -- SkillCannotBeIncreased, AddSkillToOtherSkill,
+    -- DoubleBaseSkillValue, CalculatedSkillModifier and the clamping between them.
+    --
+    -- The action is passed because 'ActionSkillModifier' only counts for the
+    -- action being taken, so during a test the number shown must be the number
+    -- that test will use.
+    mSkillTest <- gameSkillTest <$> getGame
+    let
+      testAction = case mSkillTest of
+        Just st | skillTestInvestigator st == toId investigator' -> skillTestAction st
+        _ -> Nothing
+    modifiedWillpower <- skillValueFor #willpower testAction (toId investigator')
+    modifiedIntellect <- skillValueFor #intellect testAction (toId investigator')
+    modifiedCombat <- skillValueFor #combat testAction (toId investigator')
+    modifiedAgility <- skillValueFor #agility testAction (toId investigator')
     handSize <- getHandSize (toAttrs investigator')
+    -- Granted the way handSize is, so the frontend never re-derives the cap from
+    -- modifiers. 'getDreamingCardLimit' stays the only copy of the formula.
+    dreamingCardLimit <- getDreamingCardLimit (toId investigator')
+    playProhibitions <- prohibitionRefs =<< getPlayProhibitions (toId investigator')
+    commitProhibitions <- prohibitionRefs =<< getCommitProhibitions (toId investigator')
+    cannotDiscoverClues <-
+      investigatorProhibition =<< getCannotDiscoverCluesModifiers (toId investigator')
+    cannotSpendClues <-
+      investigatorProhibition =<< getCannotSpendCluesModifiers (toId investigator')
     let
       additionalData =
         object
           [ "additionalActions" .= additionalActions
+          , "playProhibitions" .= playProhibitions
+          , "commitProhibitions" .= commitProhibitions
+          , "cannotDiscoverClues" .= cannotDiscoverClues
+          , "cannotSpendClues" .= cannotSpendClues
           , "engagedEnemies" .= engagedEnemies
           , "assets" .= (assets <> assets')
           , "events" .= events
@@ -610,7 +819,12 @@ withInvestigatorConnectionData inner@(With target _) = case target of
           , "intellect" .= intellect
           , "combat" .= combat
           , "agility" .= agility
+          , "modifiedWillpower" .= modifiedWillpower
+          , "modifiedIntellect" .= modifiedIntellect
+          , "modifiedCombat" .= modifiedCombat
+          , "modifiedAgility" .= modifiedAgility
           , "handSize" .= handSize
+          , "dreamingCardLimit" .= dreamingCardLimit
           , "scarletKeys" .= scarletKeys
           ]
     case mLocation of
@@ -632,10 +846,22 @@ withInvestigatorConnectionData inner@(With target _) = case target of
 newtype WithDeckSize = WithDeckSize Investigator
   deriving newtype (Show, Targetable)
 
+-- The attrs keep the original investigator's printed values so the form can be
+-- dropped again, so the transfigured class is applied here, on the wire, the same
+-- way `field InvestigatorClass` applies it for the engine.
 instance ToJSON WithDeckSize where
   toJSON (WithDeckSize i) = case toJSON i of
-    Object o -> Object $ KeyMap.insert "deckSize" (toJSON $ length $ investigatorDeck $ toAttrs i) o
+    Object o ->
+      Object
+        $ KeyMap.insert "deckSize" (toJSON $ length $ investigatorDeck attrs)
+        $ case investigatorForm attrs of
+          TransfiguredForm inner ->
+            let iinvestigator = lookupInvestigator (InvestigatorId inner) attrs.player
+             in KeyMap.insert "class" (toJSON (toAttrs iinvestigator).classSymbol) o
+          _ -> o
     _ -> error "failed to serialize investigator"
+   where
+    attrs = toAttrs i
 
 withSkillTestModifiers :: HasGame m => ChaosToken -> m (With ChaosToken Value)
 withSkillTestModifiers token = do
@@ -660,7 +886,15 @@ withSkillTestModifiers token = do
     | face == original = faces
   applyForcedTokenChange faces _ = faces
 
-data PublicGame gid = PublicGame gid Text [Text] Game | FailedToLoadGame Text
+{- | A game as the client sees it, plus the tail of its log.
+
+The log field was @[Text]@: the whole history, every time, as flat brace-DSL
+strings. Measured on a 2,885-step campaign that was 481 entries and 51,934
+bytes -- 20.5% of a 252,726-byte payload, the second-largest field, of which the
+client rendered the last ten. It is now a bounded tail of structured rows; see
+'Api.Arkham.Helpers.gameLogTailSize' and @docs/game-log/@.
+-}
+data PublicGame gid = PublicGame gid Text [LogRow] Game | FailedToLoadGame Text
   deriving stock Show
 
 getConnectedMatcher :: HasGame m => ForMovement -> Location -> m LocationMatcher
@@ -741,9 +975,17 @@ publicOtherInvestigators = \case
           $ map (\iid -> (iid, asPublicInvestigator $ lookupInvestigator iid (PlayerId nil)))
           $ Map.keys (campaignDecks attrs)
 
+-- The wire encoding must never see tombstones. `getAssetsMatching` revives a
+-- defeated asset with its pre-removal placement while a leave-play window is open
+-- (#5518), which is right for a reaction asking "what was this when it left?" and
+-- wrong for everything here: `select (AssetWithPlacement (InPlayArea iid))` put the
+-- dead asset back in the investigator's published asset list, but `game.assets`
+-- only carries live entities, so the frontend dereferenced an id that was not
+-- there. Same class of bug as `getDoomCount` projecting a field off that id.
+-- Blinding the whole encoder is one line and covers every published list at once.
 instance ToJSON gid => ToJSON (PublicGame gid) where
   toEncoding (FailedToLoadGame e) = pairs ("tag" .= String "FailedToLoadGame" <> "error" .= toJSON e)
-  toEncoding (PublicGame gid name glog g@Game {..}) = flip runReader g do
+  toEncoding (PublicGame gid name glog g@Game {..}) = flip runReader (g & tombstonesL .~ mempty) do
     locations <-
       traverse withLocationConnectionData
         =<< traverse withModifiers (filterMap (attr (not . locationOutOfGame)) $ gameLocations g)
@@ -781,6 +1023,7 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
       <> ("investigators" .= investigators)
       <> ("otherInvestigators" .= otherInvestigators)
       <> ("killedInvestigators" .= killedInvestigators)
+      <> ("retiredInvestigators" .= retiredInvestigators)
       <> ("enemies" .= enemies)
       <> ("assets" .= assets)
       <> ("acts" .= acts)
@@ -810,6 +1053,7 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
       <> ("activeCard" .= gameActiveCard)
       <> ("removedFromPlay" .= gameRemovedFromPlay)
       <> ("gameState" .= gameGameState)
+      <> ("outcome" .= gameOutcomeOf g)
       <> ("inSetup" .= gameInSetup)
       <> ("skillTestResults" .= gameSkillTestResults)
       <> ("question" .= gameQuestion)
@@ -821,12 +1065,14 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
       <> ("undoTurnStep" .= gameUndoTurnStep)
       <> ("undoPhaseStep" .= gameUndoPhaseStep)
       <> ("undoRoundStep" .= gameUndoRoundStep)
+      <> ("undoScenarioStep" .= gameUndoScenarioStep)
       <> ("roundHistory" .= gameRoundHistory)
       <> ("phaseHistory" .= gamePhaseHistory)
       <> ("turnHistory" .= gameTurnHistory)
       <> ("enemyAttackTargets" .= gameEnemyAttackTargets g)
    where
     otherInvestigators = publicOtherInvestigators gameMode
+    retiredInvestigators = Map.map asPublicInvestigator gameRetiredInvestigators
     killedInvestigators = case gameMode of
       This c -> killedInvestigatorsFrom (attr campaignLog c)
       That _ -> mempty
@@ -843,7 +1089,7 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
           . map (\iid -> (iid, asPublicInvestigator $ lookupInvestigator iid (PlayerId nil)))
           $ deadIids
   toJSON (FailedToLoadGame e) = object ["tag" .= String "FailedToLoadGame", "error" .= toJSON e]
-  toJSON (PublicGame gid name glog g@Game {..}) = flip runReader g do
+  toJSON (PublicGame gid name glog g@Game {..}) = flip runReader (g & tombstonesL .~ mempty) do
     locations <-
       traverse withLocationConnectionData
         =<< traverse withModifiers (filterMap (attr (not . locationOutOfGame)) $ gameLocations g)
@@ -883,6 +1129,7 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
         , "investigators" .= toJSON investigators
         , "otherInvestigators" .= toJSON otherInvestigators
         , "killedInvestigators" .= toJSON killedInvestigators
+        , "retiredInvestigators" .= toJSON retiredInvestigators
         , "enemies" .= toJSON enemies
         , "assets" .= toJSON assets
         , "acts" .= toJSON acts
@@ -912,6 +1159,7 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
         , "activeCard" .= toJSON gameActiveCard
         , "removedFromPlay" .= toJSON gameRemovedFromPlay
         , "gameState" .= toJSON gameGameState
+        , "outcome" .= toJSON (gameOutcomeOf g)
         , "inSetup" .= toJSON gameInSetup
         , "skillTestResults" .= toJSON gameSkillTestResults
         , "question" .= toJSON gameQuestion
@@ -923,6 +1171,7 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
         , "undoTurnStep" .= toJSON gameUndoTurnStep
         , "undoPhaseStep" .= toJSON gameUndoPhaseStep
         , "undoRoundStep" .= toJSON gameUndoRoundStep
+        , "undoScenarioStep" .= toJSON gameUndoScenarioStep
         , "roundHistory" .= toJSON gameRoundHistory
         , "phaseHistory" .= toJSON gamePhaseHistory
         , "turnHistory" .= toJSON gameTurnHistory
@@ -930,6 +1179,7 @@ instance ToJSON gid => ToJSON (PublicGame gid) where
         ]
    where
     otherInvestigators = publicOtherInvestigators gameMode
+    retiredInvestigators = Map.map asPublicInvestigator gameRetiredInvestigators
     killedInvestigators = case gameMode of
       This c -> killedInvestigatorsFrom (attr campaignLog c)
       That _ -> mempty
@@ -1056,6 +1306,11 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
             . attr investigatorSealedChaosTokens
         )
         as
+    InvestigatorWithMostSealedChaosToken chaosTokenMatcher -> do
+      most <-
+        highestAmongst UneliminatedInvestigator
+          $ fieldMapM InvestigatorSealedChaosTokens (countM (`matches` IncludeSealed chaosTokenMatcher))
+      as & runMatchesM \i -> pure $ toId i `elem` most
     ThatInvestigator -> error "ThatInvestigator must be resolved in criteria"
     InvestigatorWithAnyFailedSkillTestsThisTurn -> flip runMatchesM as \i -> do
       x <- getHistoryField TurnHistory (toId i) HistorySkillTestsPerformed
@@ -1100,11 +1355,21 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
     AliveInvestigator -> flip runMatchesM as $ \i -> do
       let attrs = toAttrs i
       pure $ not $ investigatorKilled attrs || investigatorDrivenInsane attrs
-    FewestCardsInHand -> flip runMatchesM as $ \i ->
-      isLowestAmongst (toId i) UneliminatedInvestigator (fieldMap InvestigatorHand length)
-    MostDamage -> flip runMatchesM as $ \i -> isHighestAmongst (toId i) UneliminatedInvestigator (field InvestigatorDamage)
-    MostCardsInHand -> flip runMatchesM as $ \i ->
-      isHighestAmongst (toId i) UneliminatedInvestigator (fieldMap InvestigatorHand length)
+    FewestCardsInHand -> do
+      fewest <- lowestAmongst UneliminatedInvestigator (fieldMap InvestigatorHand length)
+      flip runMatchesM as $ \i -> pure $ toId i `elem` fewest
+    MostDamage -> do
+      most <- highestAmongst UneliminatedInvestigator (field InvestigatorDamage)
+      flip runMatchesM as $ \i -> pure $ toId i `elem` most
+    MostDamageIncludingAssets assetMatcher -> do
+      most <- highestAmongst UneliminatedInvestigator \iid -> do
+        own <- field InvestigatorDamage iid
+        onAssets <- selectSum AssetDamage (assetMatcher <> assetControlledBy iid)
+        pure $ own + onAssets
+      flip runMatchesM as $ \i -> pure $ toId i `elem` most
+    MostCardsInHand -> do
+      most <- highestAmongst UneliminatedInvestigator (fieldMap InvestigatorHand length)
+      flip runMatchesM as $ \i -> pure $ toId i `elem` most
     LowestRemainingHealth -> do
       lowestRemainingHealth <-
         getMin <$> selectAgg Min InvestigatorRemainingHealth UneliminatedInvestigator
@@ -1180,7 +1445,8 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
       mostKeyCount <- getMax0 <$> selectAgg (Max0 . Set.size) InvestigatorKeys UneliminatedInvestigator
       pure $ mostKeyCount == Set.size (investigatorKeys $ toAttrs i)
     InvestigatorWithHiddenCard -> flip runMatchesM as $ \i -> do
-      andM
+      -- A hidden card in hand is an enemy *or* a treachery, not both.
+      orM
         [ selectAny $ EnemyInHandOf (InvestigatorWithId $ toId i)
         , selectAny $ TreacheryInHandOf (InvestigatorWithId $ toId i)
         ]
@@ -1199,9 +1465,8 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
       activeId <- view activeInvestigatorIdL <$> getGame
       pure $ runMatches ((== activeId) . toId) as
     YetToTakeTurn -> do
-      getTurnInvestigator <&> \case
-        Nothing -> asMatch as
-        Just (toId -> turnId) -> runMatches (\i -> toId i /= turnId && not (investigatorEndedTurn $ toAttrs i)) as
+      turnId <- fmap toId <$> getTurnInvestigator
+      pure $ runMatches (\i -> Just (toId i) /= turnId && not (investigatorEndedTurn $ toAttrs i)) as
     LeadInvestigator -> do
       leadId <- gameLeadInvestigatorId <$> getGame
       pure $ runMatches ((== leadId) . toId) as
@@ -1251,10 +1516,12 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
         HomunculusForm -> coerce (toId a) == cardCode
         ShatteredForm -> coerce (toId a) == cardCode
         RegularForm -> False
-    InvestigatorWithLowestSkill skillType inner -> flip runMatchesM as $ \i ->
-      isLowestAmongst (toId i) inner (getSkillValue skillType)
-    InvestigatorWithHighestSkill skillType inner -> flip runMatchesM as $ \i ->
-      isHighestAmongst (toId i) inner (getSkillValue skillType)
+    InvestigatorWithLowestSkill skillType inner -> do
+      lowest <- lowestAmongst inner (getSkillValue skillType)
+      flip runMatchesM as $ \i -> pure $ toId i `elem` lowest
+    InvestigatorWithHighestSkill skillType inner -> do
+      highest <- highestAmongst inner (getSkillValue skillType)
+      flip runMatchesM as $ \i -> pure $ toId i `elem` highest
     InvestigatorWithCluesInPool gameValueMatcher -> flip runMatchesM as $ \i -> do
       clues <- field InvestigatorCluesInPool (toId i)
       gameValueMatches clues gameValueMatcher
@@ -1266,10 +1533,9 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
     InvestigatorWithSpendableResources gameValueMatcher ->
       flip runMatchesM as $ (`gameValueMatches` gameValueMatcher) <=< getSpendableResources . toId
     InvestigatorWithActionsRemaining gameValueMatcher ->
-      flip runMatchesM as
-        $ field InvestigatorRemainingActions
-        . toId
-        >=> (`gameValueMatches` gameValueMatcher)
+      flip runMatchesM as $ getAllRemainingActions . toId >=> (`gameValueMatches` gameValueMatcher)
+    InvestigatorWithUnrestrictedActionsRemaining gameValueMatcher ->
+      flip runMatchesM as $ getUnrestrictedActions . toId >=> (`gameValueMatches` gameValueMatcher)
     InvestigatorWithActionsPerformed gameValueMatcher ->
       flip runMatchesM as
         $ fieldMap InvestigatorActionsPerformed length
@@ -1325,6 +1591,9 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
     InvestigatorThatMovedDuringTurn -> flip runMatchesM as \i -> do
       history <- getHistory TurnHistory (toId i)
       pure $ historyMoved history > 0
+    InvestigatorThatMovedDuringRound -> flip runMatchesM as \i -> do
+      history <- getHistory RoundHistory (toId i)
+      pure $ historyMoved history > 0
     InvestigatorWhenCriteria criteria -> flip runMatchesM as $ \i -> passesCriteria (toId i) Nothing GameSource GameSource [] criteria
     NotInvestigator x -> negateMatches x as go
     InvestigatorIfLocation lMatcher i1 i2 -> do
@@ -1353,6 +1622,10 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
         let iid = toId a
         taken <- nub . concat <$> field InvestigatorActionsTaken iid
         anyM (\action -> actionMatches iid action actionMatcher) taken
+    InvestigatorWithNoRepeatedActionsThisTurn -> do
+      flip runMatchesM as \a -> do
+        performed <- fieldMap InvestigatorActionsPerformed concat (toId a)
+        pure $ length performed == length (nub performed)
     InvestigatorSkippedWindow -> pure $ as & runMatches (attr investigatorSkippedWindow)
     CanTakeUntakenAction -> do
       flip runMatchesM as \a -> do
@@ -1423,6 +1696,10 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
         [] -> False
         x : _ -> cardMatch (PlayerCard x) cardMatcher
     UnengagedInvestigator -> flip runMatchesM as $ selectNone . enemyEngagedWith . toId
+    TestingInvestigator ->
+      getSkillTestInvestigator <&> \case
+        Nothing -> noMatch
+        Just iid -> runMatches ((== iid) . toId) as
     NoDamageDealtThisTurn -> flip runMatchesM as $ \i -> do
       history <- getHistory TurnHistory (toId i)
       pure $ null (historyDealtDamageTo history)
@@ -1437,15 +1714,16 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
       pure $ count (not . isEmptySlot) slots > 0
     InvestigatorWithMetaKey k -> flip runMatchesM as $ \i -> do
       hasEffectKey <- hasModifier (toId i) (MetaModifier (String k))
-      if hasEffectKey
-        then pure True
-        else
-          field InvestigatorMeta (toId i) >>= \case
-            Object o ->
-              case KeyMap.lookup (Key.fromText k) o of
-                Just (Bool b) -> pure b
-                _ -> pure False
-            _ -> pure False
+      -- a transfigured form's bookkeeping lands in formMeta, ours stays in meta
+      let
+        hasMetaKey = \case
+          Object o | Just (Bool b) <- KeyMap.lookup (Key.fromText k) o -> b
+          _ -> False
+        attrs = toAttrs i
+      pure
+        $ hasEffectKey
+        || hasMetaKey (investigatorMeta attrs)
+        || hasMetaKey (investigatorFormMeta attrs)
     ContributedMatchingIcons valueMatcher -> flip runMatchesM as $ \i -> do
       mSkillTest <- getSkillTest
       case mSkillTest of
@@ -1503,8 +1781,9 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
                 if CannotHealHorror `elem` mods
                   then elem (toId i) <$> select (healGuard $ matcher' <> You)
                   else elem (toId i) <$> select (healGuard matcher')
-    InvestigatorWithMostCardsInPlayArea -> flip runMatchesM as $ \i ->
-      isHighestAmongst (toId i) UneliminatedInvestigator getCardsInPlayCount
+    InvestigatorWithMostCardsInPlayArea -> do
+      most <- highestAmongst UneliminatedInvestigator getCardsInPlayCount
+      flip runMatchesM as $ \i -> pure $ toId i `elem` most
     InvestigatorWithPhysicalTrauma -> pure $ runMatches ((> 0) . attr investigatorPhysicalTrauma) as
     InvestigatorWithMentalTrauma -> pure $ runMatches ((> 0) . attr investigatorMentalTrauma) as
     InvestigatorCanAddCardsToDeck -> pure $ runMatches (or . sequence [(/= "11068b") . toId, attr investigatorKilled]) as
@@ -1580,35 +1859,13 @@ getInvestigatorsMatching MatcherFunc {..} matcher = do
         EncounterDeckTarget -> scenarioField ScenarioHasEncounterDeck
         _ -> pure True
 
-isHighestAmongst
-  :: HasGame m
-  => InvestigatorId
-  -> InvestigatorMatcher
-  -> (InvestigatorId -> m Int)
-  -> m Bool
-isHighestAmongst iid matcher f = do
-  allIds <- select matcher
-  if iid `elem` allIds
-    then do
-      highestCount <- getMax0 <$> foldMapM (fmap Max0 . f) allIds
-      thisCount <- f iid
-      pure $ highestCount == thisCount
-    else pure False
+highestAmongst
+  :: HasGame m => InvestigatorMatcher -> (InvestigatorId -> m Int) -> m [InvestigatorId]
+highestAmongst matcher f = maxes <$> (select matcher >>= (`forToSnd` f))
 
-isLowestAmongst
-  :: HasGame m
-  => InvestigatorId
-  -> InvestigatorMatcher
-  -> (InvestigatorId -> m Int)
-  -> m Bool
-isLowestAmongst iid matcher f = do
-  allIds <- select matcher
-  if iid `elem` allIds
-    then do
-      lowestCount <- getMin <$> foldMapM (fmap Min . f) allIds
-      thisCount <- f iid
-      pure $ lowestCount == thisCount
-    else pure False
+lowestAmongst
+  :: HasGame m => InvestigatorMatcher -> (InvestigatorId -> m Int) -> m [InvestigatorId]
+lowestAmongst matcher f = mins <$> (select matcher >>= (`forToSnd` f))
 
 getCardsInPlayCount :: HasGame m => InvestigatorId -> m Int
 getCardsInPlayCount i = do
@@ -1660,17 +1917,11 @@ getAgendasMatching matcher = do
       if cannotBeAdvanced
         then pure False
         else do
-          case attr agendaDoomThreshold a of
+          agendaDoomThresholds a >>= \case
             Nothing -> pure False
-            Just threshold -> do
-              perPlayerDoomThreshold <- getPlayerCountValue threshold
+            Just (_, modifiedPerPlayerDoomThreshold) -> do
               modifiers' <- getModifiers (toTarget a)
               let
-                modifyDoomThreshold acc = \case
-                  DoomThresholdModifier n -> max 0 (acc + n)
-                  _ -> acc
-                modifiedPerPlayerDoomThreshold =
-                  foldl' modifyDoomThreshold perPlayerDoomThreshold modifiers'
                 otherDoomSubtracts = OtherDoomSubtracts `elem` modifiers'
               -- handle multiple agendas, this might need to be specific to the
               -- scenario, but for now given there is only once scenario and the rules
@@ -1712,6 +1963,8 @@ getActsMatching matcher = do
     ActWithTreachery treacheryMatcher -> \act ->
       selectAny $ TreacheryIsAttachedTo (toTarget act.id) <> treacheryMatcher
     ActWithModifier modifier -> \act -> elem modifier <$> getModifiers (toTarget act)
+    ActWithTokens tkn valueMatcher -> \act ->
+      gameValueMatches (Token.countTokens tkn $ attr actTokens act) valueMatcher
     ActCanWheelOfFortuneX -> pure . not . attr actUsedWheelOfFortuneX
     NotAct matcher' -> fmap not . matcherFilter matcher'
 
@@ -1734,6 +1987,7 @@ getRemainingActsMatching matcher = do
     ActWithStep _ -> pure . const False
     ActWithTreachery _ -> pure . const False
     ActWithModifier _ -> pure . const False
+    ActWithTokens _ _ -> pure . const False
     ActWithSide _ -> error "Can't check side, since not on def"
     ActWithDeckId _ -> error "Can't check side, since not on def"
     ActCanWheelOfFortuneX -> pure . const True
@@ -1768,13 +2022,14 @@ getTreacheriesMatching matcher = do
       pure $ discardee `elem` iids
     TreacheryIsNonWeakness ->
       fieldMap TreacheryCard (`cardMatch` NonWeaknessTreachery) . toId
+    TreacheryDrawnFromDeck deck -> fieldMap TreacheryDrawnFrom (== Just deck) . toId
     TreacheryWithTitle title -> pure . (`hasTitle` title)
     TreacheryWithFullTitle title subtitle ->
       pure . (== (title <:> subtitle)) . toName
     TreacheryWithId treacheryId -> pure . (== treacheryId) . toId
     TreacheryWithTrait t -> fmap (member t) . field TreacheryTraits . toId
     TreacheryWithCardId cardId -> pure . (== cardId) . toCardId
-    TreacheryIs cardCode -> pure . (== cardCode) . toCardCode
+    TreacheryIs cardCode -> pure . isPrintingOf cardCode
     TreacheryWithVictory -> getHasVictoryPoints . toId
     TreacheryAt locationMatcher -> \treachery -> do
       targets <- select locationMatcher
@@ -1867,6 +2122,7 @@ abilityMatches a@Ability {..} = \case
   AnyAbility -> pure True
   BasicAbility -> pure abilityBasic
   HauntedAbility -> pure $ abilityType == Haunted
+  AbilityWithCustomKeyword keyword -> pure $ abilityType == CustomKeywordAbility keyword
   AssetAbility assetMatcher -> do
     assetIds <- select assetMatcher
     abilities <- concatMap getAbilities <$> traverse getAsset assetIds
@@ -1916,12 +2172,17 @@ abilityMatches a@Ability {..} = \case
   AbilityOnEnemy enemyMatcher -> case abilitySource.enemy of
     Just eid -> elem eid <$> select enemyMatcher
     _ -> pure False
+  AbilityOnTreachery treacheryMatcher -> case abilitySource.treachery of
+    Just tid -> elem tid <$> select treacheryMatcher
+    _ -> pure False
   AbilityOnInvestigator investigatorMatcher -> case abilitySource.investigator of
     Just iid' -> elem iid' <$> select investigatorMatcher
     _ -> pure False
   AbilityIsAction Action.Activate -> pure $ abilityIsActivate a
   AbilityIsAction action -> pure $ action `elem` abilityActions a
-  AbilityIsActionAbility -> pure $ abilityIsActionAbility a && not (abilityIndex >= 100 && abilityIndex <= 105)
+  AbilityIsActionAbility -> pure $ abilityIsActionAbility a && not (basicActionIndex abilityIndex)
+  AbilityWithoutActionDesignator ->
+    pure $ abilityIsActionAbility a && null (abilityActions a)
   AbilityIsFastAbility -> pure $ abilityIsFastAbility a
   AbilityIsForcedAbility -> pure $ abilityIsForcedAbility a
   AbilityIsReactionAbility -> pure $ abilityIsReactionAbility a
@@ -1939,7 +2200,7 @@ abilityMatches a@Ability {..} = \case
     andM
       [ pure
           $ abilityIndex
-          `notElem` [AbilityAttack, AbilityInvestigate, AbilityEvade, AbilityEngage, AbilityMove]
+          `notElem` [AbilityAttack, AbilityInvestigate, AbilityEvade, AbilityEngage, AbilityMove, ActAdvancement]
       , abilitySource `sourceMatches` M.EncounterCardSource
       ]
   AbilityOnCard _ | abilityBasic -> pure False
@@ -1974,6 +2235,7 @@ getAbilitiesMatching matcher = guardYourLocation $ \_ -> do
     AnyAbility -> pure as
     BasicAbility -> pure $ filter abilityBasic as
     HauntedAbility -> pure $ filter ((== Haunted) . abilityType) as
+    AbilityWithCustomKeyword keyword -> pure $ filter ((== CustomKeywordAbility keyword) . abilityType) as
     AssetAbility assetMatcher -> do
       assetIds <- select assetMatcher
       abilities <- concatMap getAbilities <$> traverse getAsset assetIds
@@ -2020,13 +2282,18 @@ getAbilitiesMatching matcher = guardYourLocation $ \_ -> do
     AbilityOnEnemy enemyMatcher -> flip filterM as \a -> case a.source.enemy of
       Just eid -> elem eid <$> select enemyMatcher
       _ -> pure False
+    AbilityOnTreachery treacheryMatcher -> flip filterM as \a -> case a.source.treachery of
+      Just tid -> elem tid <$> select treacheryMatcher
+      _ -> pure False
     AbilityOnInvestigator investigatorMatcher -> flip filterM as \a -> case a.source.investigator of
       Just iid' -> elem iid' <$> select investigatorMatcher
       _ -> pure False
     AbilityIsAction Action.Activate -> pure $ filter abilityIsActivate as
     AbilityIsAction action -> pure $ filter (elem action . abilityActions) as
     AbilityIsActionAbility ->
-      pure $ filter (\a -> abilityIsActionAbility a && not (a.index >= 100 && a.index <= 105)) as
+      pure $ filter (\a -> abilityIsActionAbility a && not (basicActionIndex a.index)) as
+    AbilityWithoutActionDesignator ->
+      pure $ filter (\a -> abilityIsActionAbility a && null (abilityActions a)) as
     AbilityIsFastAbility -> pure $ filter abilityIsFastAbility as
     AbilityIsForcedAbility -> pure $ filter abilityIsForcedAbility as
     AbilityIsReactionAbility -> pure $ filter abilityIsReactionAbility as
@@ -2037,7 +2304,9 @@ getAbilitiesMatching matcher = guardYourLocation $ \_ -> do
     AbilityOnEncounterCard ->
       as
         & filter
-          ( \a -> a.index `notElem` [AbilityAttack, AbilityInvestigate, AbilityEvade, AbilityEngage, AbilityMove]
+          ( \a ->
+              a.index
+                `notElem` [AbilityAttack, AbilityInvestigate, AbilityEvade, AbilityEngage, AbilityMove, ActAdvancement]
           )
         & filterM (\a -> a.source `sourceMatches` M.EncounterCardSource)
     AbilityOnCard cardMatcher ->
@@ -2091,12 +2360,32 @@ getGameAbilities = do
   inHandAssetAbilities <-
     concatMap (filter inHandAbility . getAbilities)
       <$> filterM unblanked (toList $ g ^. inHandEntitiesL . each . assetsL)
+  -- INVARIANT: a committed card's abilities surface iff their criteria carry
+  -- IsCommitted, the same guard shape as the in-hand zone. (Cards only land in
+  -- gameCommittedEntities when their def has cdCardCommittedEffects.)
+  committedAssetAbilities <-
+    concatMap (filter committedAbility . getAbilities)
+      <$> filterM unblanked (toList $ g ^. committedEntitiesL . each . assetsL)
+  committedEventAbilities <-
+    concatMap (filter committedAbility . getAbilities)
+      <$> filterM unblanked (toList $ g ^. committedEntitiesL . each . eventsL)
+  -- A skill is preloaded in hand the same way, and a skill that acts from hand
+  -- is the whole point of the InHandEffect zone, so it needs the same guard
+  -- rather than being reachable only through the pure sweep.
+  inHandSkillAbilities <-
+    concatMap (filter inHandAbility . getAbilities)
+      <$> filterM unblanked (toList $ g ^. inHandEntitiesL . each . skillsL)
   -- True Magick (5) re-sources its controller's in-hand [Spell] asset [action]
   -- abilities onto itself. These cannot come from the path above (the spells
   -- carry no InHandEffect, so they are not preloaded, and getAbilities is pure)
   -- so the HasGame-aware collector produces them here, already proxied so that
   -- ability.source.asset == trueMagickId for the matcher DSL.
   trueMagickInHandAbilities <- getTrueMagickInHandAbilities
+  -- Abilities the campaign grants onto cards in play (Circus Ex Mortis grants
+  -- reactions to Curse of the Rougarou / Lady Esprit for the rest of the
+  -- campaign). They are anchored by matcher-source proxies, so
+  -- replaceMatcherSources below drops them when the card is not in play.
+  let campaignAbilities' = foldMap getAbilities (modeCampaign $ g ^. modeL)
   inDiscardAssetAbilities <-
     concatMap (filter inDiscardAbility . getAbilities)
       <$> filterM unblanked (toList $ g ^. inDiscardEntitiesL . each . assetsL)
@@ -2111,7 +2400,11 @@ getGameAbilities = do
     <> eventAbilities
     <> inHandEventAbilities
     <> inHandAssetAbilities
+    <> inHandSkillAbilities
+    <> committedAssetAbilities
+    <> committedEventAbilities
     <> trueMagickInHandAbilities
+    <> campaignAbilities'
     <> inDiscardAssetAbilities
     <> actAbilities
     <> agendaAbilities
@@ -2137,6 +2430,15 @@ replaceMatcherSources ability = case abilitySource ability of
     pure $ map (\source -> ability {abilitySource = ProxySource source base}) sources
   ProxySource (EnemyMatcherSource m) base -> do
     sources <- selectMap EnemySource m
+    pure $ map (\source -> ability {abilitySource = ProxySource source base}) sources
+  ProxySource (TreacheryMatcherSource m) base -> do
+    sources <- selectMap TreacherySource m
+    pure $ map (\source -> ability {abilitySource = ProxySource source base}) sources
+  -- See the matching case in 'Arkham.Helpers.Action.getActionsWith', which is
+  -- what actually offers these abilities; this path only serves the ability
+  -- matcher DSL, and has no seat to anchor on, so `You` stands in.
+  ProxySource YouSource base -> do
+    sources <- selectMap InvestigatorSource You
     pure $ map (\source -> ability {abilitySource = ProxySource source base}) sources
   _ -> pure [ability]
 
@@ -2182,8 +2484,93 @@ getLocationsMatching lmatcher = do
     else runCacheReaderT (g {gameAllowEmptySpaces = doAllowEmpty}) (go ls lmatcher')
  where
   go :: forall n. HasGame n => [Location] -> LocationMatcher -> n [Location]
-  go [] = const (pure [])
-  go ls = \case
+  go [] _ = pure []
+  go ls matcher
+    | isEncounterDistanceMatcher matcher = withEncounterDistanceConnections $ goUnscoped ls matcher
+    | otherwise = goUnscoped ls matcher
+
+  -- \| 'CanMoveCloserToLocation', and its mandatory-instruction variant
+  --  'CanBeMovedCloserToLocation' when @payAdditionalCosts@ is False. Logic is similar to
+  --  'LocationWithAccessiblePath' with a few exceptions: we don't care if the entire path is
+  --  traversable, only that a path exists and the investigator can take a single step, so we
+  --  exclude checking if the investigator can enter until we verify the paths and we only need
+  --  to look at the first step of the path. We also have no specific distance to check.
+  --
+  --  A mandatory instruction does not pay the additional costs to move, leave or enter (Rules
+  --  Reference, "Additional Costs"), so on that path they neither gate the step here nor get
+  --  charged by the move itself. See #5968.
+  --
+  canMoveCloserToLocation
+    :: forall n
+     . HasGame n
+    => Bool
+    -> [Location]
+    -> Source
+    -> InvestigatorMatcher
+    -> LocationMatcher
+    -> n [Location]
+  canMoveCloserToLocation payAdditionalCosts ls source investigatorMatcher destinationMatcher = do
+    investigator <- selectJust investigatorMatcher
+    onlyScenarioEffects <- hasModifier investigator CannotMoveExceptByScenarioCardEffects
+    isScenarioEffect <- sourceMatches source SourceIsScenarioCardEffect
+    if onlyScenarioEffects && not isScenarioEffect
+      then pure []
+      else
+        field InvestigatorLocation investigator >>= \case
+          Just start -> do
+            let
+              go1 :: LocationId -> Seq LocationId -> StateT PathState n ()
+              go1 loc path = do
+                doesMatch <- lift $ loc <=~> destinationMatcher
+                ps@PathState {..} <- get
+                put
+                  $ ps
+                    { _psVisitedLocations = insertSet loc _psVisitedLocations
+                    , _psPaths = if doesMatch then Map.insertWith (<>) loc [path] _psPaths else _psPaths
+                    }
+                connections <-
+                  lift $ select $ ConnectedFrom ForMovement (LocationWithId loc)
+                for_ connections \conn -> do
+                  unless (conn `elem` _psVisitedLocations) do
+                    go1 conn (path |> loc)
+            PathState {_psPaths} <-
+              execStateT (go1 start mempty) (PathState (singleton start) mempty)
+
+            imods <- getModifiers investigator
+            let
+              moveCost = mconcat [c | AdditionalCostToMove c <- imods]
+              getEnterCost loc = do
+                mods <- getModifiers loc
+                pcosts <- filterM ((loc <=~>) . fst) [(ma, c) | AdditionalCostToEnterMatching ma c <- imods]
+                pure $ moveCost <> concatMap snd pcosts <> mconcat [c | AdditionalCostToEnter c <- mods]
+              getLeaveCost loc = do
+                mods <- getModifiers loc
+                pure $ mconcat [c | AdditionalCostToLeave c <- mods]
+              canStepTo step = do
+                canEnter <-
+                  if payAdditionalCosts
+                    then getCanMoveTo investigator source step
+                    else getCanForcedMoveTo investigator source step
+                if canEnter && payAdditionalCosts
+                  then do
+                    leaveCost <- getLeaveCost start
+                    enterCost <- getEnterCost step
+                    getCanAffordCost investigator source [] [] (leaveCost <> enterCost)
+                  else pure canEnter
+
+            valids <- forMaybeM (mapToList _psPaths) \(loc, paths) -> do
+              valid <- flip anyM paths \case
+                Empty -> pure False
+                -- single step
+                (_ :<| Empty) -> canStepTo loc
+                (_ :<| (step :<| _)) -> canStepTo step
+              pure $ guard valid $> loc
+
+            pure $ filter ((`elem` valids) . toId) ls
+          Nothing -> pure []
+
+  goUnscoped :: forall n. HasGame n => [Location] -> LocationMatcher -> n [Location]
+  goUnscoped ls = \case
     OutOfGameLocation -> pure [] -- Handled above
     ThatLocation -> error "ThatLocation must be resolved in criteria"
     IncludeEmptySpace inner -> go ls inner
@@ -2288,10 +2675,32 @@ getLocationsMatching lmatcher = do
     LocationWithFullTitle title subtitle -> pure $ filter ((== (title <:> subtitle)) . toName) ls
     LocationWithUnrevealedTitle title -> pure $ filter ((`hasTitle` title) . Unrevealed) ls
     LocationWithId locationId -> pure $ filter ((== locationId) . toId) ls
-    LocationWithSymbol locationSymbol -> pure $ filter ((== locationSymbol) . toLocationSymbol) ls
+    -- Every connection, distance and pathing query resolves a source location's
+    -- printed connections through this matcher, so excluding a DoesNotConnect
+    -- location here is the whole inbound half of its isolation (the outbound half
+    -- is Arkham.Helpers.Location.connectedMatcherParts). The symbol test comes
+    -- first so the modifier read only runs for a location carrying the symbol.
+    LocationWithSymbol locationSymbol -> flip filterM ls \l ->
+      if toLocationSymbol l == locationSymbol
+        then notElem DoesNotConnect <$> getModifiers (toId l)
+        else pure False
+    LeftmostConnectionOf matcher -> do
+      -- A location's connections are stored in printed order, so the first LocationWithSymbol
+      -- among them is the leftmost icon on its card.
+      origins <- select matcher
+      leftmosts <- for origins \origin -> do
+        revealed <- field LocationRevealed origin
+        connections <-
+          field (if revealed then LocationRevealedConnectedMatchers else LocationConnectedMatchers) origin
+        pure $ listToMaybe [m | m@(LocationWithSymbol _) <- connections]
+      case catMaybes leftmosts of
+        [] -> pure []
+        ms -> do
+          matching <- select (oneOf ms)
+          pure $ filter ((`elem` matching) . toId) ls
     LocationNotInPlay -> pure [] -- TODO: Should this check out of play locations
     Anywhere -> pure ls
-    LocationIs cardCode -> pure $ filter ((== cardCode) . toCardCode) ls
+    LocationIs cardCode -> pure $ filter (isPrintingOf cardCode) ls
     EmptyLocation ->
       filterM (andM . sequence [selectNone . investigatorAt . toId, selectNone . enemyAt . toId]) ls
     LocationWithToken tkn -> filterM (fieldMap LocationTokens (Token.hasToken tkn) . toId) ls
@@ -2312,6 +2721,10 @@ getLocationsMatching lmatcher = do
         . toId
     LocationWithAsset assetMatcher -> do
       locations <- catMaybes <$> selectFields AssetLocation assetMatcher
+      pure $ filter ((`elem` locations) . toId) ls
+    LocationWithStory storyMatcher -> do
+      placements <- selectFields StoryPlacement storyMatcher
+      locations <- catMaybes <$> traverse Helpers.placementLocation placements
       pure $ filter ((`elem` locations) . toId) ls
     LocationWithAttachedEvent eventMatcher -> do
       events <- select eventMatcher
@@ -2355,6 +2768,13 @@ getLocationsMatching lmatcher = do
       filterM
         (field LocationShroud . toId >=> maybe (pure False) (`gameValueMatches` gameValueMatcher))
         ls
+    LocationWithPrintedShroud gameValueMatcher -> do
+      filterM
+        ( field LocationPrintedShroud
+            . toId
+            >=> maybe (pure False) (getGameValue >=> (`gameValueMatches` gameValueMatcher))
+        )
+        ls
     LocationWithShroudLessThanOrEqualToLessThanEnemyMaybeField eid fld -> do
       mval <- field fld eid
       case mval of
@@ -2378,6 +2798,9 @@ getLocationsMatching lmatcher = do
     LocationWithMostClues locationMatcher -> do
       matches' <- go ls locationMatcher
       maxes <$> forToSnd matches' (pure . attr locationClues)
+    LocationWithMostCardsUnderneath locationMatcher -> do
+      matches' <- go ls locationMatcher
+      maxes <$> forToSnd matches' (fieldMap LocationCardsUnderneath length . toId)
     LocationCanBeEnteredBy enemyId -> do
       emods <- getModifiers enemyId
       flip filterM ls $ \l -> do
@@ -2445,7 +2868,19 @@ getLocationsMatching lmatcher = do
       iid <- selectJust investigatorMatcher
       blocked <- go ls BlockedLocation
       cannotEnter <- (<> map toId blocked) . mapMaybe (preview _CannotEnter) <$> getModifiers iid
-      pure $ filter ((`notElem` cannotEnter) . toId) ls
+      -- You need no permission to enter where you already stand. Only asked of a
+      -- location carrying 'ConnectsToSelfWhenIsolated', whose self-destination move
+      -- exists to be retargeted before anyone arrives -- Night of Fire's Cramped
+      -- Passage blocks itself while occupied, which would otherwise make the
+      -- location the permission is for the one place it cannot be used.
+      standingOn <- do
+        mlid <- field InvestigatorLocation iid
+        case mlid of
+          Just lid | lid `elem` cannotEnter -> do
+            mods <- getModifiers lid
+            pure [lid | ConnectsToSelfWhenIsolated `elem` mods]
+          _ -> pure []
+      pure $ filter ((`notElem` (cannotEnter \\ standingOn)) . toId) ls
     CanMoveToLocation investigatorMatcher source matcher -> do
       iid <- selectJust investigatorMatcher
       inner <- select $ matcher <> not_ BlockedLocation
@@ -2528,10 +2963,13 @@ getLocationsMatching lmatcher = do
 
           imods <- getModifiers investigator
           let
+            -- an additional cost to move is paid once per step, so it rides along
+            -- with the enter half of each step's cost
+            moveCost = mconcat [c | AdditionalCostToMove c <- imods]
             getEnterCost loc = do
               mods <- getModifiers loc
               pcosts <- filterM ((loc <=~>) . fst) [(ma, c) | AdditionalCostToEnterMatching ma c <- imods]
-              pure $ concatMap snd pcosts <> mconcat [c | AdditionalCostToEnter c <- mods]
+              pure $ moveCost <> concatMap snd pcosts <> mconcat [c | AdditionalCostToEnter c <- mods]
             getLeaveCost loc = do
               mods <- getModifiers loc
               pure $ mconcat [c | AdditionalCostToLeave c <- mods]
@@ -2563,74 +3001,10 @@ getLocationsMatching lmatcher = do
 
           pure $ filter ((`elem` valids) . toId) ls
         Nothing -> pure []
-    CanMoveCloserToLocation source investigatorMatcher destinationMatcher -> do
-      -- Logic is similar to LocationWithAccessiblePath with a few
-      -- exceptions, we don't care if the entire path is traversable, only if
-      -- a path exists and the investigator can take a single step. So we
-      -- exclude checking if the investigator can enter until we verify the
-      -- paths and we only need to look at the first step of the path. We
-      -- also have no specific distance to check
-
-      investigator <- selectJust investigatorMatcher
-      onlyScenarioEffects <- hasModifier investigator CannotMoveExceptByScenarioCardEffects
-      isScenarioEffect <- sourceMatches source SourceIsScenarioCardEffect
-      if onlyScenarioEffects && not isScenarioEffect
-        then pure []
-        else
-          field InvestigatorLocation investigator >>= \case
-            Just start -> do
-              let
-                go1 :: LocationId -> Seq LocationId -> StateT PathState n ()
-                go1 loc path = do
-                  doesMatch <- lift $ loc <=~> destinationMatcher
-                  ps@PathState {..} <- get
-                  put
-                    $ ps
-                      { _psVisitedLocations = insertSet loc _psVisitedLocations
-                      , _psPaths = if doesMatch then Map.insertWith (<>) loc [path] _psPaths else _psPaths
-                      }
-                  connections <-
-                    lift $ select $ ConnectedFrom ForMovement (LocationWithId loc)
-                  for_ connections \conn -> do
-                    unless (conn `elem` _psVisitedLocations) do
-                      go1 conn (path |> loc)
-              PathState {_psPaths} <-
-                execStateT (go1 start mempty) (PathState (singleton start) mempty)
-
-              imods <- getModifiers investigator
-              let
-                getEnterCost loc = do
-                  mods <- getModifiers loc
-                  pcosts <- filterM ((loc <=~>) . fst) [(ma, c) | AdditionalCostToEnterMatching ma c <- imods]
-                  pure $ concatMap snd pcosts <> mconcat [c | AdditionalCostToEnter c <- mods]
-                getLeaveCost loc = do
-                  mods <- getModifiers loc
-                  pure $ mconcat [c | AdditionalCostToLeave c <- mods]
-
-              valids <- forMaybeM (mapToList _psPaths) \(loc, paths) -> do
-                valid <- flip anyM paths \case
-                  Empty -> pure False
-                  (_ :<| Empty) -> do
-                    -- single step
-                    canEnter <- getCanMoveTo investigator source loc
-                    if canEnter
-                      then do
-                        leaveCost <- getLeaveCost start
-                        enterCost <- getEnterCost loc
-                        getCanAffordCost investigator source [] [] (leaveCost <> enterCost)
-                      else pure False
-                  (_ :<| (step :<| _)) -> do
-                    canEnter <- getCanMoveTo investigator source step
-                    if canEnter
-                      then do
-                        leaveCost <- getLeaveCost start
-                        enterCost <- getEnterCost step
-                        getCanAffordCost investigator source [] [] (leaveCost <> enterCost)
-                      else pure False
-                pure $ guard valid $> loc
-
-              pure $ filter ((`elem` valids) . toId) ls
-            Nothing -> pure []
+    CanMoveCloserToLocation source investigatorMatcher destinationMatcher ->
+      canMoveCloserToLocation True ls source investigatorMatcher destinationMatcher
+    CanBeMovedCloserToLocation source investigatorMatcher destinationMatcher ->
+      canMoveCloserToLocation False ls source investigatorMatcher destinationMatcher
     LocationBetween startMatcher endMatcher destinationMatcher -> do
       starts <- select startMatcher
       destinations <- select destinationMatcher
@@ -2686,9 +3060,7 @@ getLocationsMatching lmatcher = do
       matches' <-
         if currentMatch
           then pure [start]
-          else do
-            matchingLocationIds <- map toId <$> getLocationsMatching matcher
-            getShortestPath start (pure . (`elem` matchingLocationIds)) mempty
+          else getNearestLocations start . map toId =<< getLocationsMatching matcher
       pure $ filter ((`elem` matches') . toId) ls
     NearestLocationToMost matcher -> do
       -- "Nearest to the most investigators" is a vote count, not a single
@@ -2741,12 +3113,8 @@ getLocationsMatching lmatcher = do
           matches' <-
             if currentMatch
               then pure [start]
-              else do
-                matchingLocationIds <- map toId <$> getLocationsMatching matcher
-                getShortestPath start (pure . (`elem` matchingLocationIds)) mempty
+              else getNearestLocations start . map toId =<< getLocationsMatching matcher
           pure $ filter ((`elem` matches') . toId) ls
-    AccessibleLocation -> guardYourLocation \yourLocation -> do
-      go ls (AccessibleFrom NotForMovement $ LocationWithId yourLocation)
     ConnectedLocation forMovement -> guardYourLocation $ \yourLocation -> do
       go ls (ConnectedFrom forMovement $ LocationWithId yourLocation)
     YourLocation -> guardYourLocation $ fmap (\l -> [l | l `elem` ls]) . getLocation
@@ -2773,6 +3141,12 @@ getLocationsMatching lmatcher = do
       flip filterM ls \l ->
         andM
           [ fieldMap LocationShroud isJust l.id
+          , notElem CannotInvestigate <$> getModifiers (toTarget l)
+          ]
+    PotentiallyInvestigatableLocation -> do
+      flip filterM ls \l ->
+        andM
+          [ fieldMap LocationPrintedShroud isJust l.id
           , notElem CannotInvestigate <$> getModifiers (toTarget l)
           ]
     ConnectedTo forMovement matcher -> do
@@ -2808,7 +3182,10 @@ getLocationsMatching lmatcher = do
             if valid then getLocationsMatching connectedTo' else pure []
           matcherSupreme <- AnyLocationMatcher <$> Helpers.getConnectedMatcher forMovement start
           allOptions <- (<> others) <$> getLocationsMatching (getAnyLocationMatcher matcherSupreme)
-          pure $ filter (and . sequence [(`elem` allOptions), (`notElem` barricades) . toId]) ls
+          pure
+            $ filter
+              (and . sequence [(`elem` allOptions), (`notElem` (start : barricades)) . toId])
+              ls
         _ -> error "not designed to handle no or multiple starts"
     ConnectedFrom forMovement matcher -> do
       starts <- select matcher
@@ -2849,7 +3226,20 @@ getLocationsMatching lmatcher = do
         foldMapM (fmap AnyLocationMatcher . Helpers.getConnectedMatcher forMovement) starts
       allOptions <-
         (<> others) <$> getLocationsMatching (Unblocked <> getAnyLocationMatcher matcherSupreme)
-      pure $ filter (`elem` allOptions) ls
+      let normal = filter ((`notElem` starts) . toId) $ filter (`elem` allOptions) ls
+      -- Last resort: an isolated location granted 'ConnectsToSelfWhenIsolated' is
+      -- accessible to itself. Computed from the already-empty ordinary answer rather
+      -- than by asking this matcher again, so the helpers that consult it for the same
+      -- question cannot loop. Only for a single start, where "isolated" is unambiguous
+      -- (every caller that can reach this asks about one location).
+      case starts of
+        [start] | null normal -> do
+          startMods <- getModifiers start
+          pure
+            $ if ConnectsToSelfWhenIsolated `elem` startMods
+              then filter ((== start) . toId) ls
+              else normal
+        _ -> pure normal
     LocationWhenCriteria criteria -> do
       iid <- getLead
       passes <- passesCriteria iid Nothing GameSource GameSource [] criteria
@@ -2999,6 +3389,8 @@ getLocationsMatching lmatcher = do
       xs <-
         catMaybes <$> selectMapM (fmap (fmap positionColumn . attr locationPosition) . getLocation) inner
       pure $ filter (maybe False ((`elem` xs) . positionColumn) . attr locationPosition) ls
+    LocationInGroup key -> do
+      pure $ filter ((== Just key) . fmap membershipKey . attr locationGroup) ls
     LocationInPosition pos -> do
       pure $ filter ((== Just pos) . attr locationPosition) ls
     LocationWithAbility abMatcher -> do
@@ -3032,8 +3424,96 @@ guardYourLocation body = do
     Nothing -> pure []
     Just lid -> body lid
 
+{- | The out-of-play location @YourLocation@ also means for 'M.EnemyWasAt'. An
+enemy-location IS its room, so its disposal moves you off it (#5980) and the room
+cannot be selected at all, yet "an enemy was defeated at your location" still
+holds. Only a location that really left play counts, so a move never widens this.
+-}
+displacedYourLocation :: HasGame m => LocationMatcher -> m [LocationId]
+displacedYourLocation = \case
+  YourLocation -> do
+    iid <- view activeInvestigatorIdL <$> getGame
+    mlid <- join <$> fieldMay InvestigatorPreviousLocation iid
+    case mlid of
+      Nothing -> pure []
+      Just lid -> do
+        stillInPlay <- selectAny $ LocationWithId lid
+        pure [lid | not stillInPlay]
+  _ -> pure []
+
+{- | The assets named by leave-play windows currently on the stack.
+
+Only these are resurrected, not every tombstone: a leave-play window is open for
+a whole frame, and during it unrelated queries (@getDoomCount@ totalling doom for
+the UI, say) run too. Widening the result set for them surfaced ids that nothing
+downstream could dereference, throwing MissingEntity from `selectAgg`. Scoping to
+the window's own subject keeps the visibility to the entity the window is
+actually about. #5518
+
+Outside such a window nothing is resurrected at all: `select` is the liveness
+test that placement is not (#5426), and quietly reviving removed entities in
+ordinary queries is exactly the bug that comment exists to prevent.
+-}
+leavePlayWindowAssets :: HasGame m => m (Set AssetId)
+leavePlayWindowAssets = do
+  stack <- fromMaybe [] . gameWindowStack <$> getGame
+  pure $ setFromList $ mapMaybe (subjectOf . windowType) (concat stack)
+ where
+  subjectOf = \case
+    Window.AssetDefeated aid _ -> Just aid
+    Window.AssetFlippedFacedown _ aid -> Just aid
+    Window.LeavePlay (AssetTarget aid) -> Just aid
+    Window.EntityDiscarded _ (AssetTarget aid) -> Just aid
+    _ -> Nothing
+
+{- | Assets mid-removal, which can no longer soak the damage/horror their own
+leave-play trigger deals. Narrower than 'leavePlayWindowAssets': a defeat can
+still be rescued mid-window, so @AssetDefeated@ alone is not leaving. #5551
+-}
+assetsLeavingPlay :: HasGame m => m (Set AssetId)
+assetsLeavingPlay = do
+  stack <- fromMaybe [] . gameWindowStack <$> getGame
+  pure $ setFromList $ mapMaybe (subjectOf . windowType) (concat stack)
+ where
+  subjectOf = \case
+    Window.LeavePlay (AssetTarget aid) -> Just aid
+    _ -> Nothing
+
+{- | While a leave-play window is open, resolve asset queries against a game in
+which assets blanked by this frame's removals are restored to the snapshots
+parked by @RemoveFromPlay@ into @gameTombstones@ -- frozen copies that still
+carry their real placement. They have to live outside @gameActionRemovedEntities@:
+that map is in the message-dispatch chain, so @RemovedFromPlay@ reaches the parked
+copy too and blanks it exactly like the live one.
+
+It has to be the whole game, not just the candidate list: @filterMatcher@'s
+branches re-project by id (@AssetAt@ is
+@filterM (fieldP AssetLocation ... . toId) as@), so an entity handed in by value
+is ignored and the live, blanked copy is read instead. Same reason
+@getEnemiesMatching@'s @DefeatedEnemy@ branch re-inserts into the game env rather
+than filtering a list.
+
+The ReaderT layer has a no-op query cache (#4985), so this only wraps when a
+leave-play window is actually open; otherwise the hot path is untouched.
+-}
 getAssetsMatching :: HasGame m => AssetMatcher -> m [Asset]
 getAssetsMatching matcher = do
+  g <- getGame
+  let parked = g ^. tombstonesL . assetsL
+  if null parked
+    then getAssetsMatching' matcher
+    else do
+      subjects <- leavePlayWindowAssets
+      let revive = Map.filterWithKey (\aid _ -> aid `member` subjects) parked
+      if null revive
+        then getAssetsMatching' matcher
+        else do
+          let restore aid a = if a.placement.outOfGame then findWithDefault a aid revive else a
+          let g' = g & entitiesL . assetsL %~ \live -> mapWithKey restore live <> revive
+          runReaderT (getAssetsMatching' matcher) g'
+
+getAssetsMatching' :: HasGame m => AssetMatcher -> m [Asset]
+getAssetsMatching' matcher = do
   let
     ignoreVisibility = case matcher of
       IgnoreVisibility _ -> const True
@@ -3092,8 +3572,11 @@ getAssetsMatching matcher = do
         pure $ current - totalHeal > 0
     AssetWithDoom valueMatcher ->
       filterM ((`gameValueMatches` valueMatcher) . attr assetDoom) as
-    AssetWithClues valueMatcher ->
-      filterM ((`gameValueMatches` valueMatcher) . attr assetClues) as
+    -- clue counts read through 'IgnoreCluesOnThis', so an asset whose clues are
+    -- not clues is not offered as one anywhere this matcher chooses a source
+    AssetWithClues valueMatcher -> flip filterM as \a -> do
+      mods <- getModifiers (toId a)
+      gameValueMatches (subtractIgnoredClues mods (attr assetClues a)) valueMatcher
     AssetWithTokens valueMatcher tokenType ->
       filterM ((`gameValueMatches` valueMatcher) . Token.countTokens tokenType . attr assetTokens) as
     AssetWithSpendableUses valueMatcher tokenType -> flip filterM as \a -> do
@@ -3118,6 +3601,12 @@ getAssetsMatching matcher = do
       slotMaps <- Map.unionsWith (<>) <$> selectField InvestigatorSlots Anyone
       let inSlots = concatMap (.assets) $ Map.findWithDefault mempty slot slotMaps
       pure $ filter ((`elem` inSlots) . toId) as
+    AssetInExcessOfSlots -> do
+      slotMaps <- Map.unionsWith (<>) <$> selectField InvestigatorSlots Anyone
+      let slotted = concatMap (.assets) (concat (Map.elems slotMaps))
+      -- An asset that takes no slots is never in one, and is not in excess of
+      -- anything; only one that wanted a slot and did not get it counts.
+      pure $ filter (\a -> notNull (attr assetSlots a) && toId a `notElem` slotted) as
     AssetWithSlot slot ->
       as & filterM \a -> do
         slots <- field AssetSlots a.id
@@ -3128,13 +3617,18 @@ getAssetsMatching matcher = do
     AssetWithPlacement placement -> pure $ filter ((== placement) . attr assetPlacement) as
     AssetControlledBy investigatorMatcher -> do
       iids <- select investigatorMatcher
-      as & filterM \a -> do
-        mods <- getModifiers a.id
-        let asIfControllers = [iid | AsIfUnderControlOf iid <- mods]
-        orM
-          [ pure $ any (`elem` iids) asIfControllers
-          , fieldP AssetController (maybe False (`elem` iids)) a.id
-          ]
+      -- A card still in hand gets a pseudo-asset entity with a controller set (for
+      -- `cdCardInHandEffects`, or temporarily via `withCardEntity`) so its own abilities
+      -- resolve. It is not an asset you control. #5695
+      as & filterM \a -> case attr assetPlacement a of
+        Placement.StillInHand _ -> pure False
+        _ -> do
+          mods <- getModifiers a.id
+          let asIfControllers = [iid | AsIfUnderControlOf iid <- mods]
+          orM
+            [ pure $ any (`elem` iids) asIfControllers
+            , fieldP AssetController (maybe False (`elem` iids)) a.id
+            ]
     UnownedAsset -> filterM (fieldP AssetOwner isNothing . toId) as
     AssetOwnedBy investigatorMatcher -> do
       iids <- select investigatorMatcher
@@ -3158,6 +3652,13 @@ getAssetsMatching matcher = do
           AttachedToAsset _ (Just inner) -> inThreatArea inner
           _ -> False
       filterM (fieldP AssetPlacement inThreatArea . toId) as
+    AssetFacedownInThreatAreaOf investigatorMatcher -> do
+      iids <- select $ IncludeEliminated investigatorMatcher
+      let
+        facedownInThreatArea = \case
+          FacedownInThreatArea iid' -> iid' `elem` iids
+          _ -> False
+      filterM (fieldP AssetPlacement facedownInThreatArea . toId) as
     AssetAttachedTo targetMatcher -> do
       let
         isValid a = case (assetPlacement (toAttrs a)).attachedTo of
@@ -3180,6 +3681,14 @@ getAssetsMatching matcher = do
           Just (AssetTarget aid) -> Just aid
           _ -> Nothing
       pure $ filter ((`elem` aids) . toId) as
+    AssetWithAttachedAsset assetMatcher -> do
+      attached <- select assetMatcher
+      aids <- flip mapMaybeM attached $ \aid -> do
+        placement <- field AssetPlacement aid
+        pure $ case placementToAttached placement of
+          Just (AssetTarget host) -> Just host
+          _ -> Nothing
+      pure $ filter ((`elem` aids) . toId) as
     AssetWithAttachedTreachery treacheryMatcher -> do
       treacheries <- select treacheryMatcher
       aids <- flip mapMaybeM treacheries \tid -> do
@@ -3192,7 +3701,7 @@ getAssetsMatching matcher = do
       (== Just lid) <$> field AssetLocation a.id
     AssetOneOf ms -> nub . concat <$> traverse (filterMatcher as) ms
     AssetNonStory -> pure $ filter (not . attr assetIsStory) as
-    AssetIs cardCode -> pure $ filter ((== cardCode) . toCardCode) as
+    AssetIs cardCode -> pure $ filter (isPrintingOf cardCode) as
     AssetWithMatchingSkillTestIcon -> do
       skillIcons <- getSkillTestMatchingSkillIcons
       valids <- select (AssetCardMatch $ CardWithOneOf $ map CardWithSkillIcon $ setToList skillIcons)
@@ -3247,6 +3756,10 @@ getAssetsMatching matcher = do
     AssetWithMostClues assetMatcher -> do
       matches' <- filterMatcher as assetMatcher
       maxes <$> forToSnd matches' (field AssetClues . toId)
+    AssetWithMostTokensExcluding excluded assetMatcher -> do
+      matches' <- filterMatcher as assetMatcher
+      let total = sum . Map.elems . Map.filterWithKey (\tkn _ -> tkn `notElem` excluded)
+      maxes <$> forToSnd matches' (fieldMap AssetTokens total . toId)
     AssetWithUses uType -> filterM (fieldMap AssetUses ((> 0) . findWithDefault 0 uType) . toId) as
     AssetWithoutUses -> filterM (fieldMap AssetStartingUses (== NoUses) . toId) as
     AssetWithAnyRemainingHealth -> do
@@ -3259,6 +3772,7 @@ getAssetsMatching matcher = do
       filterM isSanityDamageable as
     AssetCanBeAssignedDamageBy iid -> do
       modifiers' <- getModifiers (InvestigatorTarget iid)
+      leaving <- assetsLeavingPlay
       let
         otherDamageableAssetIds = flip mapMaybe modifiers' $ \case
           CanAssignDamageToAsset aid -> Just aid
@@ -3272,9 +3786,10 @@ getAssetsMatching matcher = do
       let
         isHealthDamageable a =
           fieldP AssetRemainingHealth (maybe (toId a `elem` otherDamageableAssetIds) (> 0)) (toId a)
-      filterM isHealthDamageable assets
+      filterM isHealthDamageable $ filter ((`notMember` leaving) . toId) assets
     AssetCanBeAssignedHorrorBy iid -> do
       modifiers' <- getModifiers (InvestigatorTarget iid)
+      leaving <- assetsLeavingPlay
       let
         otherDamageableAssetIds = flip mapMaybe modifiers' $ \case
           CanAssignHorrorToAsset aid -> Just aid
@@ -3288,7 +3803,7 @@ getAssetsMatching matcher = do
       let
         isSanityDamageable a =
           fieldP AssetRemainingSanity (maybe (toId a `elem` otherDamageableAssetIds) (> 0)) (toId a)
-      filterM isSanityDamageable assets
+      filterM isSanityDamageable $ filter ((`notMember` leaving) . toId) assets
     AssetCanBeDamagedBySource source -> flip filterM as \asset -> do
       mods <- getModifiers asset
       flip allM mods $ \case
@@ -3417,7 +3932,7 @@ getEventsMatching matcher = case matcher of
     EventWithTitle title -> pure $ filter (`hasTitle` title) as
     EventWithFullTitle title subtitle -> pure $ filter ((== (title <:> subtitle)) . toName) as
     EventWithId eventId -> pure $ filter ((== eventId) . toId) as
-    EventIs cardCode -> pure $ filter ((== cardCode) . toCardCode) as
+    EventIs cardCode -> pure $ filter (isPrintingOf cardCode) as
     EventWithClass role -> pure $ filter (member role . cdClassSymbols . toCardDef) as
     EventWithTrait t -> filterM (fmap (member t) . field EventTraits . toId) as
     EventWillNotBeRemoved -> do
@@ -3455,6 +3970,16 @@ getEventsMatching matcher = case matcher of
     EventWithDoom valueMatcher -> filterM ((`gameValueMatches` valueMatcher) . (.doom) . toAttrs) as
     EventWithToken tkn -> filterM (fieldMap EventTokens (Token.hasToken tkn) . toId) as
     EventReady -> pure $ filter (not . attr eventExhausted) as
+    EventTargetsInvestigator ->
+      pure $ filter (\a -> case attr eventTarget a of Just (InvestigatorTarget _) -> True; _ -> False) as
+    EventTargetsEnemy ->
+      pure $ filter (\a -> case attr eventTarget a of Just (EnemyTarget _) -> True; _ -> False) as
+    EventTargetsAsset assetMatcher -> do
+      aids <- select assetMatcher
+      pure
+        $ filter
+          (\a -> case attr eventTarget a of Just (AssetTarget aid) -> aid `elem` aids; _ -> False)
+          as
     EventMatches ms -> foldM filterMatcher as ms
     EventOneOf ms -> nub . concat <$> traverse (filterMatcher as) ms
     AnyEvent -> pure as
@@ -3512,7 +4037,7 @@ getSkillsMatching matcher = do
         OutOfPlay RemovedZone -> False
         _ -> True
     SkillWithToken _ -> pure [] -- update if we ever have a skill that can hold tokens
-    SkillIs cardCode -> pure $ filter ((== cardCode) . toCardCode) as
+    SkillIs cardCode -> pure $ filter (isPrintingOf cardCode) as
     SkillMatches ms -> foldM filterMatcher as ms
     NotSkill m -> do
       matches' <- filterMatcher as m
@@ -3594,6 +4119,7 @@ getStoriesMatching matcher = do
     StoryMatchAll ms -> foldM filterMatcher as ms
     StoryWithPlacement placement -> pure $ filter ((== placement) . attr storyPlacement) as
     StoryWithModifier modifier -> as & filterM \s -> elem modifier <$> getModifiers (toTarget s)
+    StoryWithTrait t -> pure $ filter (member t . toTraits . toAttrs) as
     StoryIs cardCode -> pure $ filter ((== cardCode) . toCardCode) as
     StoryWithCardId cardId -> pure $ filter ((== cardId) . attr storyCardId) as
     EnemyStory eid -> filterM (fieldP StoryPlacement (== AttachedToEnemy eid) . toId) as
@@ -3614,14 +4140,21 @@ getMaybeOutOfPlayEnemy outOfPlayZone eid = do
     _ -> False
 
 {- | Enemy queries default to enemies that are NOT sitting in an out-of-play
-zone (@OutOfPlay VoidZone/PursuitZone/TheDepths/SetAsideZone/...@). To reach
-those, a matcher must decorate itself (@OutOfPlayEnemy zone@,
-@IncludeOutOfPlayEnemy@, @EnemyWithPlacement (OutOfPlay ...)@, or
-@DefeatedEnemy@); when it does, we leave the full candidate set intact so the
-decorator can find them. This makes @InPlayEnemy@ redundant (a no-op) for its
-one real job of excluding zone-resident enemies. Non-zone placements that are
-also \"not in play\" (hidden-in-hand, limbo, on-top-of-deck, unplaced) are
-left matchable exactly as before -- this only scopes the OutOfPlay zones.
+zone (@OutOfPlay VoidZone/PursuitZone/TheDepths/SetAsideZone/...@) and not
+face-down in a threat area. To reach those, a matcher must decorate itself
+(@OutOfPlayEnemy zone@, @IncludeOutOfPlayEnemy@, @EnemyWithPlacement (OutOfPlay
+...)@, @EnemyWithPlacement (FacedownInThreatArea ...)@,
+@EnemyFacedownInThreatAreaOf@, or @DefeatedEnemy@);
+when it does, we leave the full candidate set intact so the decorator can find
+them. This makes @InPlayEnemy@ redundant (a no-op) for its one real job of
+excluding zone-resident enemies. Non-zone placements that are also \"not in
+play\" (hidden-in-hand, limbo, on-top-of-deck, unplaced) are left matchable
+exactly as before -- this only scopes the OutOfPlay zones and face-down cards.
+
+A face-down card in a threat area (Lost Quantum) is an unresolved encounter
+card, not an enemy on the table: The Quantum Maelstrom's "move each
+non-[[Liminal]] enemy" was otherwise dragging face-down Quantum Phantoms out of
+the threat area and into play.
 -}
 restrictToInPlayZones :: EnemyMatcher -> [Enemy] -> [Enemy]
 restrictToInPlayZones matcher es
@@ -3630,6 +4163,7 @@ restrictToInPlayZones matcher es
  where
   isOutOfPlayZone = \case
     OutOfPlay {} -> True
+    FacedownInThreatArea {} -> True
     _ -> False
 
 referencesOutOfPlay :: EnemyMatcher -> Bool
@@ -3639,7 +4173,9 @@ referencesOutOfPlay = any isOutOfPlayReference . universe
     OutOfPlayEnemy {} -> True
     IncludeOutOfPlayEnemy {} -> True
     DefeatedEnemy {} -> True
+    EnemyWasAt {} -> True
     EnemyWithPlacement p -> isOutOfPlayPlacement p
+    EnemyFacedownInThreatAreaOf {} -> True
     _ -> False
 
 getEnemiesMatching :: (HasCallStack, HasGame m) => EnemyMatcher -> m [Enemy]
@@ -3682,6 +4218,10 @@ enemyMatcherFilter [] _ = pure []
 enemyMatcherFilter es matcher' = do
   case matcher' of
     AttackingEnemy -> filterM (fieldMap EnemyAttacking isJust . toId) es
+    EnemyDealsDamageOrHorror ->
+      flip filterM es \e -> do
+        (damage, horror) <- getEnemyAttackDamageAndHorror (toId e)
+        pure $ damage > 0 || horror > 0
     EnemyWithToken tkn -> filterM (fieldMap EnemyTokens (Token.hasToken tkn) . toId) es
     EnemyWithTokens gv tkn -> do
       n <- getGameValue gv
@@ -4043,7 +4583,7 @@ enemyMatcherFilter es matcher' = do
     ExhaustedEnemy -> pure $ filter (attr enemyExhausted) es
     ReadyEnemy -> pure $ filter (not . attr enemyExhausted) es
     AnyEnemy -> pure es
-    EnemyIs cardCode -> pure $ filter ((== cardCode) . toCardCode) es
+    EnemyIs cardCode -> pure $ filter (isPrintingOf cardCode) es
     EnemyIsExact cardCode -> pure $ filter ((== exactCardCode cardCode) . exactCardCode . toCardCode) es
     NonWeaknessEnemy -> pure $ filter (isNothing . cdCardSubType . toCardDef) es
     SignatureEnemy -> pure $ filter (isSignature . toCardDef) es
@@ -4076,8 +4616,12 @@ enemyMatcherFilter es matcher' = do
                   _ -> pure False
             anyM canBeEngaged iids
     OnlyEnemyEngagedWith investigatorMatcher -> do
-      select (EnemyIsEngagedWith investigatorMatcher) >>= \case
-        [x] -> pure $ filter (\enemy -> enemy.id == x) es
+      -- A composite enemy counts once, not once per card: Cthulhu and the facets on
+      -- the Cthulhu Board are the only enemy engaged with you, so Machete still gets
+      -- its bonus damage.
+      engaged <- select (EnemyIsEngagedWith investigatorMatcher)
+      compositeEnemyGroups engaged >>= \case
+        [grp] -> pure $ filter (\enemy -> enemy.id `elem` grp) es
         _ -> pure []
     EnemyOwnedBy investigatorMatcher -> do
       iids <- select investigatorMatcher
@@ -4134,6 +4678,11 @@ enemyMatcherFilter es matcher' = do
     EnemyWithEvadeValue n -> filterM (fieldP EnemyEvade (== Just n) . toId) es
     EnemyWithFight -> filterM (fieldP EnemyFight isJust . toId) es
     EnemyWithPlacement p -> filterM (fieldP EnemyPlacement (== p) . toId) es
+    EnemyFacedownInThreatAreaOf investigatorMatcher -> do
+      iids <- select $ IncludeEliminated investigatorMatcher
+      pure $ flip filter es \enemy -> case enemyPlacement (toAttrs enemy) of
+        FacedownInThreatArea iid -> iid `elem` iids
+        _ -> False
     EnemyHiddenInHand investigatorMatcher -> do
       iids <- select investigatorMatcher
       pure $ flip filter es \enemy -> case enemyPlacement (toAttrs enemy) of
@@ -4164,14 +4713,14 @@ enemyMatcherFilter es matcher' = do
     M.EnemyAt locationMatcher -> do
       locations <- select locationMatcher
       es & filterM \enemy -> do
-        if enemy.placement.isAttached
+        if enemy.placement.isAttachedWithoutLocation
           then pure False
-          else Helpers.placementLocation enemy.placement <&> maybe False (`elem` locations)
+          else Helpers.placementLocations enemy.placement <&> any (`elem` locations)
     M.EnemyWasAt locationMatcher -> do
-      locations <- select locationMatcher
+      locations <- (<>) <$> select locationMatcher <*> displacedYourLocation locationMatcher
       es & filterM \enemy -> do
         if
-          | enemy.placement.isAttached -> pure False
+          | enemy.placement.isAttachedWithoutLocation -> pure False
           | isOutOfPlayPlacement enemy.placement ->
               pure $ maybe False (`elem` locations) enemy.lastKnownLocation
           | otherwise ->
@@ -4320,16 +4869,17 @@ enemyMatcherFilter es matcher' = do
         if excluded || sourceIsExcluded
           then pure False
           else
-            anyM
-              ( andM
-                  . sequence
-                    [ pure . (`abilityIs` Action.Evade)
-                    , getCanPerformAbility iid [window]
-                        . (`decreaseAbilityActionCost` 1)
-                        . overrideFunc
-                    ]
-              )
-              (getAbilities enemy)
+            Helpers.withModifiersOf iid GameSource [IgnoreActionCost]
+              $ anyM
+                ( andM
+                    . sequence
+                      [ pure . (`abilityIs` Action.Evade)
+                      , getCanPerformAbility iid [window] . overrideFunc
+                      ]
+                )
+                -- Mirrors the fight side: an enemy whose evade is restricted to
+                -- certain sources (OnlySources) reads them off the requestor.
+                (map (setRequestor source) $ getAbilities enemy)
     EnemyCanBeDefeatedBy source -> flip filterM es \enemy -> do
       modifiers <- getModifiers enemy
       let
@@ -4568,6 +5118,7 @@ instance Projection Location where
         blank <- hasModifier attrs Blank
         pure $ if blank then Free else replaceThisLocation lid locationCostToEnterUnrevealed
       LocationPosition -> pure locationPosition
+      LocationGroupMembership -> pure locationGroup
       LocationInFrontOf -> pure $ case locationPlacement of
         Just (InPlayArea iid) -> Just iid
         _ -> Nothing
@@ -4584,7 +5135,7 @@ instance Projection Location where
       LocationDamage -> pure $ locationDamage attrs
       LocationDoom -> pure $ locationDoom attrs
       LocationPrintedShroud -> case locationShroud of
-        Just ValueX -> Just . Static <$> getModifiedShroudValueFor attrs
+        Just ValueX -> Just . Static <$> getPrintedShroudValueFor attrs
         shroud -> pure shroud
       LocationShroud ->
         if isRevealed l && isJust locationShroud
@@ -4593,6 +5144,7 @@ instance Projection Location where
       LocationSealedChaosTokens -> pure locationSealedChaosTokens
       LocationPlacedChaosTokens -> pure locationPlacedChaosTokens
       LocationJustShroud -> getModifiedShroudValueFor attrs
+      LocationBaseShroud -> getPrintedShroudValueFor attrs
       LocationInvestigateDifficulty -> pure $ LocationMaybeFieldCalculation l.id LocationShroud
       LocationBrazier -> pure locationBrazier
       LocationFloodLevel -> pure locationFloodLevel
@@ -4672,30 +5224,29 @@ instance Projection Asset where
       AssetMeta -> pure assetMeta
       AssetName -> pure $ toName attrs
       AssetCost -> pure . maybe 0 toPrintedCost . cdCost $ toCardDef attrs
-      AssetClues -> pure $ assetClues attrs
+      -- "clues on this do not count as clues": the tokens stay on the card, but
+      -- every clue count the engine reads off it sees the reduction, including
+      -- the controller's InvestigatorClues, which is what makes them spendable
+      AssetClues -> do
+        mods <- getModifiers (AssetTarget aid)
+        pure $ subtractIgnoredClues mods (assetClues attrs)
       AssetResources -> pure $ assetResources attrs
       AssetHorror -> pure $ assetHorror attrs
       AssetDamage -> pure $ assetDamage attrs
-      AssetRemainingHealth -> case assetHealth of
-        Nothing -> pure Nothing
-        Just n -> do
-          mods <- getModifiers (AssetTarget aid)
-          let isSpirit = notNull [() | IsSpirit _ <- mods]
-          let
-            modifiedHealth = foldl' applyHealthModifiers n mods
-            applyHealthModifiers h (HealthModifier m) = max 0 (h + m)
-            applyHealthModifiers h _ = h
-          pure $ guard (not isSpirit) $> max 0 (modifiedHealth - assetDamage attrs)
-      AssetRemainingSanity -> case assetSanity of
-        Nothing -> pure Nothing
-        Just n -> do
-          mods <- getModifiers (AssetTarget aid)
-          let isSpirit = notNull [() | IsSpirit _ <- mods]
-          let
-            modifiedSanity = foldl' applySanityModifiers n mods
-            applySanityModifiers s (SanityModifier m) = max 0 (s + m)
-            applySanityModifiers s _ = s
-          pure $ guard (not isSpirit) $> max 0 (modifiedSanity - assetHorror attrs)
+      AssetRemainingHealth -> do
+        mTotal <- assetModifiedHealth attrs
+        isSpirit <- assetIsSpirit aid
+        pure $ do
+          total <- mTotal
+          guard (not isSpirit)
+          pure $ max 0 (total - assetDamage attrs)
+      AssetRemainingSanity -> do
+        mTotal <- assetModifiedSanity attrs
+        isSpirit <- assetIsSpirit aid
+        pure $ do
+          total <- mTotal
+          guard (not isSpirit)
+          pure $ max 0 (total - assetHorror attrs)
       AssetDoom -> pure $ assetDoom attrs
       AssetExhausted -> pure assetExhausted
       AssetPlacement -> pure assetPlacement
@@ -4718,17 +5269,20 @@ instance Projection Asset where
       AssetCardCode -> pure assetCardCode
       AssetCardId -> pure assetCardId
       AssetSlots -> do
-        -- TODO: if you go back to adding in the card target we have an issue
-        -- with Hunter's Armor duplicating its slots
         mods <- getModifiers aid
+        -- Suppression can be applied to the card, since it may land before the asset
+        -- exists (The Raven Quill's Spectral Binding). Additive slot modifiers stay
+        -- asset-only or Hunter's Armor duplicates its slots.
+        cardMods <- getModifiers assetCardId
         let isSpirit = notNull [() | IsSpirit _ <- mods]
-        if isSpirit || DoNotTakeUpSlots `elem` mods
+        if isSpirit || DoNotTakeUpSlots `elem` (mods <> cardMods)
           then pure []
           else do
             let slotsToRemove = concat [replicate n s | TakeUpFewerSlots s n <- mods]
+            let suppressed = [s | DoNotTakeUpSlot s <- mods <> cardMods]
             pure
               $ (\\ slotsToRemove)
-              $ filter ((`notElem` mods) . DoNotTakeUpSlot)
+              $ filter (`notElem` suppressed)
               $ assetSlots
               <> [s | AdditionalSlot s <- mods]
       AssetPrintedSlots -> do
@@ -4810,6 +5364,7 @@ instance Projection Act where
       ActDeckId -> pure actDeckId
       ActAbilities -> pure $ getAbilities a
       ActCard -> pure $ lookupCard (unActId aid) actCardId
+      ActCardsUnderneath -> pure actCardsUnderneath
       ActUsedWheelOfFortuneX -> pure actUsedWheelOfFortuneX
       ActFlipped -> pure actFlipped
       ActKeys -> pure actKeys
@@ -4847,6 +5402,7 @@ getEnemyField f e = do
           then setFromList <$> select (InvestigatorAt $ locationWithEnemy enemyId)
           else pure mempty
     EnemyPlacement -> pure enemyPlacement
+    EnemyAsSelfLocation -> pure enemyAsSelfLocation
     EnemyCardsUnderneath -> pure enemyCardsUnderneath
     EnemyLastKnownLocation -> pure enemyLastKnownLocation
     Arkham.Enemy.Types.EnemyDrawnFrom -> pure enemyDrawnFrom
@@ -4957,7 +5513,9 @@ getEnemyField f e = do
     EnemyKeywords -> do
       modifiers' <- foldMapM getModifiers [toTarget e, CardIdTarget $ toCardId $ toAttrs e]
       let
-        printedKeywords = toList $ cdKeywords (toCardDef attrs)
+        {- Keywords are printed in the text box, so a blanked one takes them with it
+        (FAQ: an enemy "loses the swarming keyword or its text box is blanked"). -}
+        printedKeywords = if Blank `elem` modifiers' then [] else toList $ cdKeywords (toCardDef attrs)
         keywords' =
           foldl'
             (\k m -> k & (`applyModifier` m) & (`applyRemoves` m) & (`applyForced` m))
@@ -4978,14 +5536,14 @@ getEnemyField f e = do
           _ -> ks
       setFromList
         <$> ( keywords' & mapMaybeM \case
-                Keyword.ScenarioModifierKeyword k v kw -> do
-                  ok <- selectAny (ScenarioWithModifier (ScenarioModifierValue k v))
-                  if ok
-                    then pure $ Just kw
-                    else
-                      selectAny (EnemyWithModifier (ScenarioModifierValue k v)) <&> \case
-                        True -> Just kw
-                        False -> Nothing
+                Keyword.ScenarioModifierKeyword k v kw ->
+                  {- The enemy's own value for the key overrides the scenario's: The Lost
+                  Sister is globally Day and marks only enemies at Dark locations Night. -}
+                  case [v' | ScenarioModifierValue k' v' <- modifiers', k' == k] of
+                    (v' : _) -> pure $ if v' == v then Just kw else Nothing
+                    [] -> do
+                      ok <- selectAny (ScenarioWithModifier (ScenarioModifierValue k v))
+                      pure $ if ok then Just kw else Nothing
                 other -> pure $ Just other
             )
     EnemyAbilities -> pure $ getAbilities e
@@ -5013,6 +5571,7 @@ instance Projection Investigator where
       InvestigatorName -> pure investigatorName
       InvestigatorSettings -> pure investigatorSettings
       InvestigatorTaboo -> pure investigatorTaboo
+      InvestigatorCardPool -> pure investigatorCardPool
       InvestigatorSealedChaosTokens -> pure investigatorSealedChaosTokens
       InvestigatorRemainingActions -> pure $ investigatorRemainingActions
       InvestigatorAdditionalActions -> getAdditionalActions attrs
@@ -5020,12 +5579,15 @@ instance Projection Investigator where
         let
           applyModifier (HealthModifier m) n = max 0 (n + m)
           applyModifier _ n = n
+          applyPreModifier (Helpers.HealthModifierWithMin m (Min minVal)) n = max (min n minVal) (n + m)
+          applyPreModifier _ n = n
           baseHealth = case investigatorForm of
             TransfiguredForm inner ->
               (toAttrs (lookupInvestigator (InvestigatorId inner) investigatorPlayerId)).health
             _ -> investigatorHealth
 
-        foldr applyModifier baseHealth <$> getModifiers attrs
+        mods <- getModifiers attrs
+        pure $ foldr applyModifier (foldr applyPreModifier baseHealth mods) mods
       InvestigatorSanity -> do
         let
           applyModifier (SanityModifier m) n = max 0 (n + m)
@@ -5120,21 +5682,46 @@ instance Projection Investigator where
         committed <- field InvestigatorCommittedCards attrs.id
         pure $ filter (`notElem` committed) $ investigatorHand <> ts <> es
       InvestigatorHandSize -> getHandSize (toAttrs i)
+      InvestigatorDreamingCards -> pure investigatorDreamingCards
       InvestigatorCardsUnderneath -> pure investigatorCardsUnderneath
       InvestigatorDeck -> pure investigatorDeck
       InvestigatorSideDeck -> pure investigatorSideDeck
       InvestigatorDecks -> pure investigatorDecks
       InvestigatorDiscard -> pure investigatorDiscard
-      InvestigatorClass -> pure investigatorClass
+      InvestigatorDeckLength -> pure $ length (unDeck investigatorDeck)
+      InvestigatorDiscardLength -> pure $ length investigatorDiscard
+      InvestigatorClass -> case investigatorForm of
+        TransfiguredForm inner ->
+          pure
+            $ let iinvestigator = lookupInvestigator (InvestigatorId inner) investigatorPlayerId
+               in (toAttrs iinvestigator).classSymbol
+        _ -> pure investigatorClass
       InvestigatorActionsTaken -> pure investigatorActionsTaken
-      InvestigatorActionsPerformed -> pure investigatorActionsPerformed
-      InvestigatorSlots -> pure investigatorSlots
+      -- Both lists: an action a card was told to ignore for repeat checks is
+      -- still an action this investigator performed.
+      InvestigatorActionsPerformed -> pure $ investigatorActionsPerformed <> investigatorIgnoredPerformedActions
+      InvestigatorSlots -> do
+        mods <- getModifiers attrs
+        let
+          -- take an empty slot first, so an occupied one is never hidden from its asset
+          removeSlots 0 slots = slots
+          removeSlots n slots =
+            removeSlots (n - 1 :: Int) $ case break isEmptySlot slots of
+              (before, _ : after) -> before <> after
+              _ -> drop 1 slots
+          fewer sType n = ix sType %~ removeSlots n
+        pure $ foldr (uncurry fewer) investigatorSlots [(s, n) | FewerSlots s n <- mods]
       InvestigatorUsedAbilities -> pure investigatorUsedAbilities
-      InvestigatorTraits -> case investigatorForm of
-        TransfiguredForm inner -> case lookup inner allInvestigatorCards of
-          Nothing -> error "no valid card def"
-          Just c -> pure $ cdCardTraits c
-        _ -> pure investigatorTraits
+      InvestigatorTraits -> do
+        printedTraits <- case investigatorForm of
+          TransfiguredForm inner -> case lookup inner allInvestigatorCards of
+            Nothing -> error "no valid card def"
+            Just c -> pure $ cdCardTraits c
+          _ -> pure investigatorTraits
+        mods <- getModifiers iid
+        let addedTraits = setFromList [t | AddTrait t <- mods]
+        let removedTraits = setFromList [t | RemoveTrait t <- mods]
+        pure $ (printedTraits <> addedTraits) `difference` removedTraits
       InvestigatorAbilities -> pure $ filter ((< 1000) . abilityIndex) $ getAbilities i
       InvestigatorCommittedCards -> do
         mskillTest <- getSkillTest
@@ -5179,6 +5766,22 @@ instance Query KeyMatcher where
         KeyIs k -> pure $ filter ((== k) . (.key)) as
 
     go (locationKeys <> investigatorKeys <> enemyKeys <> scenarioKeys) matcher
+
+instance Query DreamingCardMatcher where
+  toSomeQuery = DreamingCardQuery
+  select_ matcher = do
+    iids <- select UneliminatedInvestigator
+    cards <- concatForM iids \iid -> map (iid,) <$> getDreamingCards iid
+    let
+      go as = \case
+        AnyDreamingCard -> pure as
+        DreamingCardMatches ms -> foldM go as ms
+        DreamingCardControlledBy who -> do
+          controllers <- select who
+          pure $ filter ((`elem` controllers) . fst) as
+        DreamingCardWithDreams valueMatcher ->
+          filterM (\(_, dc) -> dc.dreams `gameValueMatches` valueMatcher) as
+    map snd <$> go cards matcher
 
 instance Query TargetMatcher where
   toSomeQuery = TargetQuery
@@ -5259,7 +5862,9 @@ instance Query ChaosTokenMatcher where
       IncludeTokenPool m -> includeSealed m
       SealedOnAsset _ _ -> True
       SealedOnEnemy _ _ -> True
+      SealedOnScenarioReference _ -> True
       SealedOnInvestigator _ _ -> True
+      SealedOnLocation _ _ -> True
       _ -> False
     includeTokenPool = \case
       IncludeSealed m -> includeTokenPool m
@@ -5280,11 +5885,7 @@ instance Query ChaosTokenMatcher where
         Nothing -> pure []
         Just s -> do
           bag <- infestationBag <$> getAttrs @Story s
-          pure
-            $ map asChaosToken
-            $ infestationTokens bag
-            <> infestationSetAside bag
-            <> maybeToList (infestationCurrentToken bag)
+          pure $ map asChaosToken $ allBagTokens bag
     go :: HasGame m => ChaosTokenMatcher -> ChaosToken -> m Bool
     go = \case
       ChaosTokenIs cid -> pure . (== cid) . chaosTokenId
@@ -5300,16 +5901,30 @@ instance Query ChaosTokenMatcher where
       InTokenPool m -> go m
       OnlyInBag m -> go m
       NotChaosToken m -> fmap not . go m
+      SealedOnLocation locationMatcher chaosTokenMatcher -> \t -> do
+        sealedTokens <- selectAgg id LocationSealedChaosTokens locationMatcher
+        isMatch' <- go chaosTokenMatcher t
+        pure $ isMatch' && t `elem` sealedTokens
       SealedOnEnemy enemyMatcher chaosTokenMatcher -> \t -> do
         sealedTokens <- selectAgg id EnemySealedChaosTokens enemyMatcher
         isMatch' <- go chaosTokenMatcher t
         pure $ isMatch' && t `elem` sealedTokens
       SealedOnInvestigator investigatorMatcher chaosTokenMatcher -> \t -> do
-        sealedTokens <- selectAgg id InvestigatorSealedChaosTokens investigatorMatcher
+        -- Where a token physically sits is not a question about whether its
+        -- holder can still act, and a scenario resolution runs with everyone
+        -- eliminated. 'IncludeEliminated' keeps 'getInvestigatorsMatching''s
+        -- pre-filter from hiding the seal piles, matching the 'Anyone' that
+        -- 'getSealedChaosTokens' already uses.
+        sealedTokens <-
+          selectAgg id InvestigatorSealedChaosTokens (IncludeEliminated investigatorMatcher)
         isMatch' <- go chaosTokenMatcher t
         pure $ isMatch' && t `elem` sealedTokens
       SealedOnAsset assetMatcher chaosTokenMatcher -> \t -> do
         sealedTokens <- selectAgg id AssetSealedChaosTokens assetMatcher
+        isMatch' <- go chaosTokenMatcher t
+        pure $ isMatch' && t `elem` sealedTokens
+      SealedOnScenarioReference chaosTokenMatcher -> \t -> do
+        sealedTokens <- scenarioField ScenarioSealedChaosTokens
         isMatch' <- go chaosTokenMatcher t
         pure $ isMatch' && t `elem` sealedTokens
       WouldReduceYourSkillValueToZero -> \t ->
@@ -5452,6 +6067,8 @@ instance Query ExtendedCardMatcher where
             Nothing -> []
           _ -> []
       CardWithVictory -> cs & filterM (fmap isJust . getVictoryPoints)
+      CardWithDreaming valueMatcher ->
+        cs & filterM (getDreamingValue >=> maybe (pure False) (`gameValueMatches` valueMatcher))
       CardWithSharedTraitToAttackingEnemy -> do
         mEnemy <- selectOne AttackingEnemy
         case mEnemy of
@@ -5539,15 +6156,16 @@ instance Query ExtendedCardMatcher where
           _ -> pure handCards
         pure $ filter (`elem` cards) cs
       SetAsideCardMatch matcher' -> do
-        cards <- scenarioField ScenarioSetAsideCards
-        pure $ filter (`elem` filterCards matcher' cards) cs
+        cards <- filterCardsSubstituted matcher' =<< scenarioField ScenarioSetAsideCards
+        pure $ filter (`elem` cards) cs
       PassesCommitRestrictions inner -> do
         let
           passesCommitRestriction card = \case
             CanCommitAfterRevealingTokens -> pure True
             OnlySkillTestSource smatcher ->
               getSkillTestSource >>= \case
-                Just source -> sourceMatches source smatcher
+                Just source ->
+                  sourceMatches source $ maybe smatcher (`replaceYouMatcher` smatcher) card.owner
                 Nothing -> pure False
             OnlySkillTest smatcher ->
               getSkillTest >>= \case
@@ -5619,6 +6237,10 @@ instance Query ExtendedCardMatcher where
       VictoryDisplayCardMatch matcher' -> do
         cards <- filter (`elem` cs) <$> getVictoryDisplay
         go cards matcher'
+      CardWithModifiedCostAtLeast n -> do
+        iid <- fromMaybeM (selectJust ActiveInvestigator) (selectOne TurnInvestigator)
+        -- encounter cards have no cost to modify and 'getModifiedCardCost' errors on them
+        filterM (fmap (maybe False (>= n)) . getModifiedCardCost iid) (filterCards IsPlayerCard cs)
       PlayableCardWithCostReduction actionStatus n matcher' -> do
         mTurnInvestigator <- selectOne TurnInvestigator
         active <- selectJust ActiveInvestigator
@@ -5669,7 +6291,7 @@ instance Query ExtendedCardMatcher where
       CommittableCard imatch matcher' -> do
         iid <- selectJust imatch
         filterM (getIsCommittable iid) =<< go cs matcher'
-      BasicCardMatch cm -> pure $ filter (`cardMatch` cm) cs
+      BasicCardMatch cm -> filterCardsSubstituted cm cs
       InHandOf forPlay who -> do
         iids <- select who
         cards <- case forPlay of
@@ -5679,6 +6301,11 @@ instance Query ExtendedCardMatcher where
               <*> concatMapM getAsIfInHandCards iids
           NotForPlay -> concatMapM (field InvestigatorHand) iids
         pure $ filter (`elem` cards) cs
+      DoesNotFitSlotsOf who -> do
+        iids <- select who
+        attrs <- traverse (fmap toAttrs . getInvestigator) iids
+        flip filterM cs \c ->
+          anyM (fmap not . cardFitsAvailableSlots c) attrs
       InDeckOf who -> do
         iids <- select who
         cards <- concatMapM (fmap (map PlayerCard . unDeck) . getCurrentDeck) iids
@@ -5742,6 +6369,16 @@ instance Query ExtendedCardMatcher where
         iids <- select who
         discards <- concatMapM (fieldMap InvestigatorDiscard (map PlayerCard)) iids
         pure $ filter (`elem` discards) cs
+      -- The first match from the top, whatever sits above it: the "topmost event in
+      -- their discard pile" wording, and the same semantics getAsIfInHandCardsFor
+      -- gives CanPlayTopmostOfDiscard.
+      TopmostOfDiscardOf who cardMatcher -> do
+        iids <- select who
+        tops <-
+          concatMapM
+            (fieldMap InvestigatorDiscard (take 1 . filter (`cardMatch` cardMatcher) . map PlayerCard))
+            iids
+        pure $ filter (`elem` tops) cs
       InPlayAreaOf who -> do
         iids <- select who
         cards <- concatForM iids \i -> do
@@ -5774,7 +6411,7 @@ instance Query ExtendedCardMatcher where
           let slots =
                 (\\ slotsToRemove)
                   . filter ((`notElem` mods) . DoNotTakeUpSlot)
-                  $ cdSlots (toCardDef c)
+                  $ customizedSlots c
                   <> [t | AdditionalSlot t <- mods]
           pure $ s `elem` slots
       CardIsBeneathInvestigator who -> do
@@ -5783,6 +6420,9 @@ instance Query ExtendedCardMatcher where
         pure $ filter (`elem` cards) cs
       CardIsBeneathActDeck -> do
         cards <- scenarioField ScenarioCardsUnderActDeck
+        pure $ filter (`elem` cards) cs
+      CardIsBeneathAct -> do
+        cards <- concatMapM (field ActCardsUnderneath) =<< select AnyAct
         pure $ filter (`elem` cards) cs
       CardSharesTitleWith inner -> do
         titles <- map toTitle <$> select inner
@@ -5826,6 +6466,69 @@ instance HasModifiersFor Entities where
     traverse_ getModifiersFor (e ^. treacheriesL)
     traverse_ getModifiersFor (e ^. investigatorsL)
     traverse_ getModifiersFor (e ^. storiesL)
+
+-- Scope Open Season's connection change to distance queries, rather than the
+-- entire revelation/ability: an encounter effect may also move an investigator
+-- or resolve hunter, both of which must keep the ordinary directed connections.
+isEncounterDistanceMatcher :: LocationMatcher -> Bool
+isEncounterDistanceMatcher = \case
+  NearestLocationToYou _ -> True
+  NearestLocationTo _ _ -> True
+  NearestLocationToLocation _ _ -> True
+  NearestLocationToAny _ -> True
+  NearestLocationToMost _ -> True
+  FarthestLocationFromInvestigator _ _ -> True
+  FarthestLocationFromLocation _ _ -> True
+  FarthestLocationFromLocationMatching _ _ -> True
+  FarthestLocationFromAll _ -> True
+  _ -> False
+
+withEncounterDistanceConnections :: HasGame m => (forall n. HasGame n => n a) -> m a
+withEncounterDistanceConnections body = do
+  enabled <- hasModifier GameTarget EncounterCardDistancesAreBidirectional
+  if not enabled
+    then body
+    else do
+      g <- getGame
+      mcard <- case gameActiveAbilities g of
+        ability : _ -> sourceToMaybeCard (abilitySource ability)
+        [] -> pure $ gameResolvingCard g <|> gameActiveCard g
+      let encounter = case mcard of
+            Just (EncounterCard _) -> True
+            -- A weakness treachery/enemy remains an encounter card even though its
+            -- backing representation may be PlayerCard and isEncounterCard excludes
+            -- weaknesses for encounter-deck filtering.
+            Just card ->
+              toCardType card
+                `elem` [ TreacheryType
+                       , PlayerTreacheryType
+                       , EnemyType
+                       , PlayerEnemyType
+                       , LocationType
+                       , EnemyLocationCardType
+                       ]
+            Nothing -> False
+      if not encounter
+        then body
+        else do
+          locations <- select Anywhere
+          reverseEdges <-
+            concat <$> for locations \lid -> do
+              outgoing <- select $ connectedFrom (LocationWithId lid)
+              for outgoing \destination -> do
+                mods <- toModifiers GameSource [ConnectedToWhen Anywhere (LocationWithId lid)]
+                pure (LocationTarget destination, mods)
+          let extra = Map.fromListWith (<>) reverseEdges
+          -- ReaderT deliberately has an uncached query environment: reverse edges
+          -- must never reuse or populate the ordinary directed connection cache.
+          runReaderT body g {gameModifiers = Map.unionWith (<>) extra (gameModifiers g)}
+
+-- FAQ: an eligible location with no valid path counts as "nearest" only when no
+-- eligible location has one.
+getNearestLocations :: HasGame m => LocationId -> [LocationId] -> m [LocationId]
+getNearestLocations start candidates = do
+  nearest <- getShortestPath start (pure . (`elem` candidates)) mempty
+  pure $ if null nearest then candidates else nearest
 
 -- the results will have the initial location at 0, we need to drop
 -- this otherwise this will only ever return the current location
@@ -6006,7 +6709,14 @@ instance Projection Agenda where
     let AgendaAttrs {..} = toAttrs a
     case fld of
       AgendaSequence -> pure agendaSequence
-      AgendaDoom -> pure agendaDoom
+      -- "treat the agenda as if there were N fewer doom on it" -- every read of
+      -- its doom sees the reduction, including its own advance check, which
+      -- reaches this field through getDoomCount
+      AgendaDoom -> do
+        let ignore n = \case
+              IgnoreDoomOnThis k -> max 0 (n - k)
+              _ -> n
+        foldl' ignore agendaDoom <$> getModifiers aid
       AgendaDoomThreshold -> pure agendaDoomThreshold
       AgendaDeckId -> pure agendaDeckId
       AgendaAbilities -> pure $ getAbilities a
@@ -6057,6 +6767,7 @@ eventField e fld = do
     EventUses -> pure $ Map.filterWithKey (\k _ -> Token.tokenIsUse k) eventTokens
     EventTokens -> pure eventTokens
     EventPlacement -> pure eventPlacement
+    EventPlayedFrom -> pure eventPlayedFrom
     EventCustomizations -> pure eventCustomizations
     EventMeta -> pure eventMeta
     EventTraits -> pure $ cdCardTraits cdef
@@ -6065,6 +6776,7 @@ eventField e fld = do
     EventController -> pure eventController
     EventDoom -> pure attrs.doom
     EventCard -> pure $ toCard e
+    EventPlayTarget -> pure eventTarget
 
 instance Projection Event where
   getAttrs eid = toAttrs <$> getEvent eid
@@ -6160,10 +6872,14 @@ instance Projection Scenario where
     let ScenarioAttrs {..} = toAttrs s
     case fld of
       ScenarioLocationLayout -> pure scenarioLocationLayout
+      ScenarioLocationGroups -> pure scenarioLocationGroups
+      ScenarioSubstitutions -> pure scenarioSubstitutions
       ScenarioGrid -> pure scenarioGrid
       ScenarioCardsUnderActDeck -> pure scenarioCardsUnderActDeck
       ScenarioCardsNextToActDeck -> pure scenarioCardsNextToActDeck
       ScenarioCardsUnderAgendaDeck -> pure scenarioCardsUnderAgendaDeck
+      ScenarioActStack -> pure scenarioActStack
+      ScenarioAgendaStack -> pure scenarioAgendaStack
       ScenarioDiscard -> pure scenarioDiscard
       ScenarioEncounterDeck -> pure scenarioEncounterDeck
       ScenarioEncounterDecks -> pure scenarioEncounterDecks
@@ -6179,6 +6895,8 @@ instance Projection Scenario where
       ScenarioResignedCardCodes -> pure scenarioResignedCardCodes
       ScenarioResolvedStories -> pure scenarioResolvedStories
       ScenarioChaosBag -> pure scenarioChaosBag
+      ScenarioSealedChaosTokens -> pure scenarioSealedChaosTokens
+      ScenarioCustomChaosBags -> pure scenarioCustomChaosBags
       ScenarioInResolution -> pure scenarioInResolution
       ScenarioIsPrelude -> pure scenarioIsPrelude
       ScenarioSetAsideCards -> do
@@ -6211,6 +6929,7 @@ instance Projection Skill where
       SkillOwner -> pure skillOwner
       SkillController -> pure skillOwner -- for now controller and owner are the same
       SkillPlacement -> pure skillPlacement
+      SkillSealedChaosTokens -> pure skillSealedChaosTokens
 
 instance Projection (InDiscardEntity Skill) where
   getAttrs aid = do
@@ -6291,7 +7010,13 @@ instance Projection Treachery where
       TreacheryResources -> pure $ treacheryResources attrs
       TreacheryDoom -> pure $ treacheryDoom attrs
       TreacheryAttachedTarget -> pure $ treacheryAttachedTarget attrs
-      TreacheryTraits -> pure $ cdCardTraits cdef
+      TreacheryTraits -> do
+        -- Locations, assets, enemies and investigators all fold granted traits
+        -- in; a treachery that gains one (Ambush on the river) needs it too.
+        modifiers' <- foldMapM getModifiers [toTarget t, CardIdTarget $ toCardId t]
+        let addedTraits = setFromList [tr | AddTrait tr <- modifiers']
+        let removedTraits = setFromList [tr | RemoveTrait tr <- modifiers']
+        pure $ (cdCardTraits cdef <> addedTraits) `difference` removedTraits
       TreacheryKeywords -> do
         modifiers' <- foldMapM getModifiers [toTarget t, CardIdTarget $ toCardId t]
         let
@@ -6391,6 +7116,7 @@ interleaveSimultaneously seqs
 isDeckQuestion :: Question Message -> Bool
 isDeckQuestion = \case
   ChooseDeck -> True
+  ChooseJoinDeck {} -> True
   ChooseUpgradeDeck -> True
   QuestionLabel _ _ q -> isDeckQuestion q
   QuestionWithSource _ _ q -> isDeckQuestion q
@@ -6423,6 +7149,25 @@ captureSharedDelta key amount = do
     let d = SharedDelta {sharedDeltaId = did, sharedDeltaKey = key, sharedDeltaAmount = amount}
     liftIO $ atomicModifyIORef' (epicEnvDeltaRef epic) \ds -> (ds <> [d], ())
 
+{- | Observers attached to one @runMessages@ run.
+
+Both are optional and neither may affect the game: they see each message as it
+is popped, before it runs.
+-}
+data RunObservers = RunObservers
+  { observeMessage :: Maybe (Message -> IO ())
+  -- ^ Raw message sink. Used to harvest achievements and phase entries.
+  , observeNarration :: Maybe (IORef Narrator)
+  {- ^ The game log's narrator state. See "Arkham.Log.Narrator"; absent means
+  the run produces no derived log, which is what the replay tool and the
+  test harness want unless they ask for it.
+  -}
+  }
+
+-- | Observe nothing.
+noRunObservers :: RunObservers
+noRunObservers = RunObservers Nothing Nothing
+
 runMessages
   :: ( HasGameRef env
      , HasStdGen env
@@ -6434,9 +7179,9 @@ runMessages
      , MonadMask m
      )
   => Text
-  -> Maybe (Message -> IO ())
+  -> RunObservers
   -> m ()
-runMessages gameId mLogger = do
+runMessages gameId observers = do
   g <- readGame
   debugLevel <- getDebugLevel
   when (debugLevel == 2) $ peekQueue >>= pPrint >> putStrLn "\n"
@@ -6467,7 +7212,7 @@ runMessages gameId mLogger = do
             -- choosing decks with no deck question left parked can only mean the
             -- continuation is gone, so re-push it. A healthy flow never gets
             -- here: its drain happens after DoneChoosingDecks has already run.
-            push DoneChoosingDecks >> runMessages gameId mLogger
+            push DoneChoosingDecks >> runMessages gameId observers
       -- The phase is whatever the last scenario left behind: StartScenario sets
       -- InvestigationPhase and ResetGame drops the scenario from the mode without
       -- resetting it. Between scenarios a drained queue must therefore NOT resume the
@@ -6485,34 +7230,12 @@ runMessages gameId mLogger = do
         InvestigationPhase {} | not (gameRunWindows g) -> pure ()
         InvestigationPhase {} -> do
           mTurnInvestigator <- runWithEnv $ traverse getInvestigator =<< selectOne TurnInvestigator
-          let
-            doneWithRound =
-              or
-                . sequence
-                  [ attr investigatorEndedTurn
-                  , attr investigatorResigned
-                  , attr investigatorDefeated
-                  ]
-          if all doneWithRound mTurnInvestigator
+          if all doneWithTurn mTurnInvestigator
             then do
-              playingInvestigators <-
-                runWithEnv $ filterM (fmap (not . doneWithRound) . getInvestigator) (gamePlayerOrder g)
-              case playingInvestigators of
-                [] -> pushEnd EndInvestigation
-                [x] -> push $ ChoosePlayer x SetTurnPlayer
-                xs -> do
-                  if view leadInvestigatorIdL g == "00000"
-                    then push ChooseLeadInvestigator
-                    else do
-                      player <- runWithEnv $ getPlayer (g ^. leadInvestigatorIdL)
-                      push
-                        $ questionLabel "$label.choosePlayerToTakeTurn" player
-                        $ ChooseOne
-                          [ PortraitLabel iid [ChoosePlayer iid SetTurnPlayer]
-                          | iid <- xs
-                          ]
-
-              runMessages gameId mLogger
+              -- Who takes the next turn is 'ChooseTurnPlayer''s decision alone, so
+              -- that a turn-order modifier has one place to be honored.
+              push ChooseTurnPlayer
+              runMessages gameId observers
             else do
               let turnPlayer = fromJustNote "verified above" mTurnInvestigator
               pushAllEnd
@@ -6520,13 +7243,24 @@ runMessages gameId mLogger = do
                     (InvestigationPhaseStep InvestigatorTakesActionStep)
                     [PlayerWindow (toId turnPlayer) [] False False]
                 ]
-                >> runMessages gameId mLogger
+                >> runMessages gameId observers
       Just msg -> do
         when (debugLevel == 1) $ do
           pPrint msg
           putStrLn "\n"
 
-        for_ mLogger $ liftIO . ($ msg)
+        for_ observers.observeMessage $ liftIO . ($ msg)
+        {- The game log. The match is pure, so only a message that actually
+        narrates pays for a 'runWithEnv'; the narrator then reads state to turn
+        the ids in the message into chips, and sends at most one entry. It
+        never touches the queue.
+
+        'placeNarration', not the logger directly: it decides whether the entry
+        goes out now or waits to be attached to the next one, and a path around
+        it defeats that silently. See "Arkham.Log.Narrator". -}
+        for_ observers.observeNarration $ \ref ->
+          for_ (narrationFor msg) \build ->
+            runWithEnv build >>= traverse_ (runWithEnv . placeNarration ref msg)
 
         let
           shouldPreloadModifiers = \case
@@ -6537,8 +7271,11 @@ runMessages gameId mLogger = do
             CheckWindows {} -> False
             Do (CheckWindows {}) -> False
             ClearUI {} -> False
-            ExhaustMessage {} -> False
+            ExhaustMessage m | isSwarmExhaust g m -> False
             After {} -> False
+            -- Ready applies its state change inside the cancellable batch,
+            -- after the outer Ready message's modifier refresh has run.
+            DoBatch _ (ExhaustMessage m) -> not (isSwarmExhaust g m)
             DoBatch {} -> False
             CreatedCost {} -> False
             EndCheckWindow {} -> False
@@ -6568,20 +7305,23 @@ runMessages gameId mLogger = do
           go = go' False
           go' retained = \case
             Retain msg' -> go' True msg'
-            Priority msg' -> push msg' >> runMessages gameId mLogger
+            Priority msg' -> push msg' >> runMessages gameId observers
             Run msgs -> do
               pushAll msgs
-              runMessages gameId mLogger
+              runMessages gameId observers
             -- Epic Multiplayer: shared-counter mutations never touch this game's
             -- state. When the game belongs to an event we capture them as
             -- invertible deltas (drained under the locked event row at commit);
             -- for ordinary games they are inert no-ops.
-            SpendShared k n -> captureSharedDelta k (negate n) >> runMessages gameId mLogger
-            RaiseShared k n -> captureSharedDelta k n >> runMessages gameId mLogger
-            ClearUI -> runWithEnv (overGameM $ runMessage ClearUI) >> runMessages gameId mLogger
-            Ask _ (ChooseOneAtATime []) -> runMessages gameId mLogger
-            Ask _ (ChooseOneAtATimeWithAuto _ []) -> runMessages gameId mLogger
-            Ask _ (ChooseN _ []) -> runMessages gameId mLogger
+            SpendShared k n -> captureSharedDelta k (negate n) >> runMessages gameId observers
+            RaiseShared k n -> captureSharedDelta k n >> runMessages gameId observers
+            ClearUI -> runWithEnv (overGameM $ runMessage ClearUI) >> runMessages gameId observers
+            Ask _ (ChooseOneAtATime []) -> runMessages gameId observers
+            Ask _ (ChooseOneAtATimeWithAuto _ []) -> runMessages gameId observers
+            Ask _ (ChooseN _ []) -> runMessages gameId observers
+            -- "Choose 0 of these" is nothing to choose. Asking anyway strands the player in a
+            -- question that never counts down (see @ChooseN@ in @Entity.Answer@).
+            Ask _ (ChooseN n _) | n <= 0 -> runMessages gameId observers
             Ask pid q -> do
               -- if we are choosing decks, we do not want to clobber other ChooseDeck
               moreChooseDecks <-
@@ -6597,7 +7337,7 @@ runMessages gameId mLogger = do
                       AskMap askMap | not (null askMap) && ChooseDeck `elem` Map.elems askMap -> AskMap $ insertMap pid q askMap
                       _ -> other
                   withQueue_ (map updateChooseDeck)
-                  runMessages gameId mLogger
+                  runMessages gameId observers
                 else do
                   let
                     shouldCheckTarget = \case
@@ -6627,7 +7367,7 @@ runMessages gameId mLogger = do
                             (singletonMap pid q)
                         )
                         >>= putGame
-                    else runMessages gameId mLogger
+                    else runMessages gameId observers
             AskMap askMap -> do
               -- Read might have only one player being prompted so we need to find the active player
               let current = g ^. activePlayerIdL
@@ -6640,26 +7380,40 @@ runMessages gameId mLogger = do
                 -- No one can answer (only stale empty-choice Reads left over from a
                 -- previous storyWithChooseOne). Skip rather than parking on an
                 -- unanswerable question.
-                [] -> runMessages gameId mLogger
+                [] -> runMessages gameId observers
                 _ -> do
-                  let activePid = fromMaybe current $ find (`elem` activePids) (current : keys askMap)
+                  -- `keys askMap` is UUID order, not seat order, so its head sends the
+                  -- client to whichever pending seat happens to sort first (#5925).
+                  -- Walk the table's seats instead.
+                  let seatOrder = filter (`Map.member` askMap) (g ^. playersL) <> keys askMap
+                  let activePid = fromMaybe current $ find (`elem` activePids) (current : seatOrder)
                   runWithEnv
                     ( toExternalGame
                         (g & activePlayerIdL .~ activePid & scenarioStepsL +~ 1 & retainedQuestionL .~ retained)
                         askMap
                     )
                     >>= putGame
-            CheckWindows {} | not (gameRunWindows g) -> runMessages gameId mLogger
-            Do (CheckWindows {}) | not (gameRunWindows g) -> runMessages gameId mLogger
+            CheckWindows {} | not (gameRunWindows g) -> runMessages gameId observers
+            Do (CheckWindows {}) | not (gameRunWindows g) -> runMessages gameId observers
             -- Setup pushes a CheckWindows for every location placed and every
             -- clue placed. No triggered ability can resolve during setup, so
             -- the entire preload + runWindow pipeline for those windows is
             -- pure waste. Skip them outright while gameInSetup is True.
-            CheckWindows ws | gameInSetup g && all Window.isSetupSkippableWindow ws -> runMessages gameId mLogger
-            Do (CheckWindows ws) | gameInSetup g && all Window.isSetupSkippableWindow ws -> runMessages gameId mLogger
-            CheckWindows ws | all Window.isEnemyReadyWindow ws && not (hasEnemyReadyAbilities g) -> runMessages gameId mLogger
-            Do (CheckWindows ws) | all Window.isEnemyReadyWindow ws && not (hasEnemyReadyAbilities g) -> runMessages gameId mLogger
-            Simultaneously [] -> runMessages gameId mLogger
+            CheckWindows ws | gameInSetup g && all Window.isSetupSkippableWindow ws -> runMessages gameId observers
+            Do (CheckWindows ws) | gameInSetup g && all Window.isSetupSkippableWindow ws -> runMessages gameId observers
+            CheckWindows ws
+              | all Window.isEnemyReadyWindow ws && not (hasEnemyReadyAbilities g) -> runMessages gameId observers
+            Do (CheckWindows ws)
+              | all Window.isEnemyReadyWindow ws && not (hasEnemyReadyAbilities g) -> runMessages gameId observers
+            -- "The [elder_sign] token cannot be sealed." (Diana's Blessing, and anything
+            -- else publishing 'CannotSealChaosToken'). Both halves of a seal are dropped
+            -- here rather than at each of the ~15 seal sites, which is also what makes it
+            -- hold for the debug seal.
+            -- ponytail: a seal paid as a cost still counts as paid; the cost would have to
+            -- consult this before it is offered.
+            SealChaosToken token | sealForbidden g token -> runMessages gameId observers
+            SealedChaosToken token _ _ | sealForbidden g token -> runMessages gameId observers
+            Simultaneously [] -> runMessages gameId observers
             Simultaneously msgs -> do
               -- Save the rest of the queue so we can restore it after collecting results
               savedQueue <- peekQueue
@@ -6668,6 +7422,14 @@ runMessages gameId mLogger = do
               allResults <-
                 traverse
                   ( \m -> do
+                      {- Narrate the sub-message too. These never reach the hook
+                      above -- they are run straight through the pipeline here --
+                      so without this an event resolved simultaneously is
+                      invisible to the log. Standard movement is one:
+                      @EnterLocation@ arrives only inside a @Simultaneously@. -}
+                      for_ observers.observeNarration $ \ref ->
+                        for_ (narrationFor m) \build ->
+                          runWithEnv build >>= traverse_ (runWithEnv . placeNarration ref m)
                       asIfLocations' <- runWithEnv getAsIfLocationMap
                       aloofEnemies' <- runWithEnv (select AloofEnemy)
                       investigatorSanityHealth' <- runWithEnv getInvestigatorSanityHealthMap
@@ -6694,7 +7456,7 @@ runMessages gameId mLogger = do
                   msgs
               -- Restore the saved queue with interleaved results at the front
               setQueue (interleaveSimultaneously allResults <> savedQueue)
-              runMessages gameId mLogger
+              runMessages gameId observers
             _ -> do
               -- Hidden Library handling
               -- > While an enemy is moving, Hidden Library gains the Passageway trait.
@@ -6761,7 +7523,7 @@ runMessages gameId mLogger = do
                       >=> handleDefeatedByModifiers investigatorSanityHealth
                   else overGameM $ runMessage msg
                 overGame $ set enemyMovingL Nothing . set enemyEvadingL Nothing
-              runMessages gameId mLogger
+              runMessages gameId observers
         go msg
 
 getAsIfLocationMap :: HasGame m => m (Map InvestigatorId LocationId)
@@ -6838,6 +7600,53 @@ asActive iid body = do
   g <- getGame
   runReaderT body (g {gameActiveInvestigatorId = iid})
 
+{- | Entities for cards sitting on the current skill test that the engine has not
+turned into real entities yet.
+
+@SkillTestCommitCard@ only files the card under @skillTestCommittedCards@; the
+Skill entity is not built until @StartSkillTest@ -> @CheckAllAdditionalCommitCosts@
+emits @CommitCard@. A card whose icons depend on game state therefore has nothing
+to run its 'HasModifiersFor' on for the whole commit window, and the skill value
+the player is deciding against reads low (#5777, Armed to the Teeth on a Machete
+fight: 1 icon instead of 3).
+
+These are built fresh inside 'preloadModifiers' and thrown away with it. They are
+never stored on 'Game', so they never receive messages and never reach
+'getAbilities' -- a duplicate entity on those paths resolves abilities twice (see
+the note above 'runActionRemovedEntities', #5555 / #4764).
+
+Cards already loaded anywhere else are skipped: the real entity once @CommitCard@
+has run (it and 'ObtainCard' are a message apart, so both would otherwise be live
+at once), and the out-of-play zones for a card that also carries 'InHandEffect'.
+Double-loading would double the icons rather than fix them.
+-}
+pendingCommitEntities :: Game -> Entities
+pendingCommitEntities g = case gameSkillTest g of
+  Nothing -> defaultEntities
+  Just st -> foldl' addPending defaultEntities (pending st)
+ where
+  alreadyLoaded =
+    loadedCardIds (gameEntities g)
+      <> foldMap loadedCardIds (gameInHandEntities g)
+      <> foldMap loadedCardIds (gameCommittedEntities g)
+      <> foldMap loadedCardIds (gameInDiscardEntities g)
+      <> loadedCardIds (gameInSearchEntities g)
+  pending st =
+    [ (iid, c)
+    | (iid, cs) <- mapToList (skillTestCommittedCards st)
+    , c <- cs
+    , cdCardPendingCommitEffects (toCardDef c)
+    , c.id `notMember` alreadyLoaded
+    ]
+  -- Matches the real entity: @InvestigatorCommittedSkill@ parks a committed skill
+  -- in 'Limbo' (Skill/Runner.hs), so the stand-in looks the same to any matcher
+  -- that reads placement.
+  setPlacement :: forall a. Typeable a => a -> a
+  setPlacement a
+    | Just Refl <- eqT @a @Skill = overAttrs (\attrs -> attrs {skillPlacement = Limbo}) a
+    | otherwise = a
+  addPending e (iid, c) = addCardEntityWith iid setPlacement (unsafeCardIdToUUID c.id) e c
+
 {- | Preloads Modifiers
 We only preload modifiers while the scenario is active in order to prevent
 scenario specific modifiers from causing an exception. For instance when we
@@ -6854,7 +7663,9 @@ preloadModifiers g = case gameMode g of
     let rawModifiers = buildModifiers g do
           getModifiersFor $ gameEntities g
           traverse_ getModifiersFor $ gameInHandEntities g
+          traverse_ getModifiersFor $ gameCommittedEntities g
           traverse_ getModifiersFor $ gameInDiscardEntities g
+          getModifiersFor $ pendingCommitEntities g
           for_ (activeUltimatumsAndBoons (gameSettings g)) getModifiersFor
           for_ (modeScenario (gameMode g)) getModifiersFor
           for_ (modeCampaign (gameMode g)) \c -> do
@@ -6869,7 +7680,9 @@ preloadModifiers g = case gameMode g of
     allModifiers <- traverse (foldMapM expandForEach . foldMap handleMoving) rawModifiers
     let offsetModifiers =
           Map.fromList
-            [ (LocationTarget lid, [Modifier GameSource (UIModifier (Positioned x y)) True Nothing])
+            [ ( LocationTarget lid
+              , [Modifier GameSource (UIModifier (Positioned x y)) True Nothing Nothing False False]
+              )
             | (lid, (x, y)) <- mapToList (gameLocationOffsets g)
             ]
     pure
@@ -6893,12 +7706,12 @@ handleTraitRestrictedModifiers g = do
     modifiers'' <- get
     for_ (mapToList modifiers'') $ \(target, targetModifiers) -> do
       for_ targetModifiers \case
-        Modifier source (TraitRestrictedModifier t mt) isSetup mcard -> do
+        m@(Modifier {modifierType = TraitRestrictedModifier t mt}) -> do
           traits <- runReaderT (targetTraits target) g
-          when (t `member` traits) $ modify $ insertWith (<>) target [Modifier source mt isSetup mcard]
-        Modifier source (NonTraitRestrictedModifier t mt) isSetup mcard -> do
+          when (t `member` traits) $ modify $ insertWith (<>) target [m {modifierType = mt}]
+        m@(Modifier {modifierType = NonTraitRestrictedModifier t mt}) -> do
           traits <- runReaderT (targetTraits target) g
-          when (t `notMember` traits) $ modify $ insertWith (<>) target [Modifier source mt isSetup mcard]
+          when (t `notMember` traits) $ modify $ insertWith (<>) target [m {modifierType = mt}]
         _ -> pure ()
   pure $ g {gameModifiers = modifiers'}
 
@@ -6908,20 +7721,32 @@ handleBlanked g = do
     modifiers'' <- get
     for_ (mapToList modifiers'') $ \(target, targetModifiers) -> do
       for_ targetModifiers $ \case
-        Modifier _ Blank _ _ -> applyBlank (targetToSource target)
-        Modifier _ BlankExceptForcedAbilities _ _ -> applyBlank (targetToSource target)
+        Modifier {modifierType = Blank} -> applyBlank (targetToSource target)
+        Modifier {modifierType = BlankExceptForcedAbilities} -> applyBlank (targetToSource target)
         _ -> pure ()
   pure $ g {gameModifiers = modifiers'}
 
 handleDefeatedByModifiers :: Map InvestigatorId (Int, Int) -> Game -> GameT Game
 handleDefeatedByModifiers beforeMap g = flip runReaderT g $ do
-  for_ (mapToList beforeMap) \(iid, (beforeHealth, beforeSanity)) -> do
-    whenJustM (getInvestigatorMaybe iid) \_ -> do
-      afterHealth <- field InvestigatorHealth iid
-      afterSanity <- field InvestigatorSanity iid
-      when (afterHealth < beforeHealth || afterSanity < beforeSanity)
-        $ push
-        $ CheckDefeated GameSource (InvestigatorTarget iid)
+  -- Once the resolution starts the scenario is over, and teardown is exactly what
+  -- lowers a maximum: EndOfGame reverting Transfiguration's form, a resolution
+  -- removing a story asset that granted health. Neither may defeat anyone -- with
+  -- Charon's Obol in play it killed the investigator outright (#5829). A
+  -- resolution that means to defeat someone pushes InvestigatorDefeated itself.
+  -- A MISSING scenario counts as past the resolution too: in campaign mode
+  -- 'ForTarget GameTarget (EndOfScenario _)' drops the scenario out of the mode in
+  -- the same message that wipes every non-Persist asset, so the guard above read
+  -- False at the single biggest maximum drop in the game and a permanent Directive's
+  -- +3 sanity leaving play defeated whoever it was holding up (#5918).
+  inResolution <- fromMaybe True <$> scenarioFieldMaybe ScenarioInResolution
+  unless inResolution do
+    for_ (mapToList beforeMap) \(iid, (beforeHealth, beforeSanity)) -> do
+      whenJustM (getInvestigatorMaybe iid) \_ -> do
+        afterHealth <- field InvestigatorHealth iid
+        afterSanity <- field InvestigatorSanity iid
+        when (afterHealth < beforeHealth || afterSanity < beforeSanity)
+          $ push
+          $ CheckDefeated GameSource (InvestigatorTarget iid)
   getGame
 
 applyBlank :: Monad m => Source -> StateT (Map Target [Modifier]) m ()
@@ -6930,17 +7755,71 @@ applyBlank s = do
   for_ (mapToList current) $ \(target, targetModifiers) -> do
     let
       modifiers' = flip mapMaybe targetModifiers $ \case
-        Modifier s' _ _ _ | s == s' -> Nothing
+        Modifier {modifierSource = s'} | s == s' -> Nothing
         other -> Just other
     modify $ insertMap target modifiers'
 
+{- | Every card code whose 'CardDef' opts into the enemy-ready window via
+'enemyReadyTag'. Derived from the card registry rather than hand-listed so a card only
+has to tag itself to stay visible to the fast path below (see #5440).
+-}
+enemyReadyCardCodes :: Set CardCode
+enemyReadyCardCodes =
+  setFromList
+    [ cdCardCode def
+    | def <- toList (allPlayerCards <> allEncounterCards)
+    , enemyReadyTag `elem` cdTags def
+    ]
+
+{- | Whether any card that reacts to an enemy readying is in play. When nothing is, the
+whole enemy-ready window is skipped. Every card-backed entity map has to be scanned: the
+ability can live on an enemy (Gug Sentinel) just as easily as on an asset or event.
+-}
+
+{- | Exhausting or readying flips any modifier gated on an entity's ready state
+(New Moon Drudge stops locking down encounter card abilities the moment it
+exhausts), so those messages must preload modifiers. Swarm cards are the
+exception they were skipped for: they exhaust and ready in bulk and nothing
+reads a swarm card's exhaust state.
+-}
+isSwarmExhaust :: Game -> ExhaustMessage -> Bool
+isSwarmExhaust g = \case
+  Exhaust_ e -> isSwarmTarget e.target
+  Ready_ t -> isSwarmTarget t
+  ReadyAlternative_ _ t -> isSwarmTarget t
+  ReadyExhausted_ -> False
+ where
+  isSwarmTarget = \case
+    EnemyTarget eid -> case preview (entitiesL . enemiesL . ix eid) g of
+      Just e -> case enemyPlacement (toAttrs e) of
+        AsSwarm {} -> True
+        _ -> False
+      Nothing -> False
+    _ -> False
+
+{- | Whether something in play forbids sealing this token's face, read straight off the
+preloaded modifier map so the check stays pure.
+-}
+sealForbidden :: Game -> ChaosToken -> Bool
+sealForbidden g token =
+  CannotSealChaosToken token.face
+    `elem` map modifierType (findWithDefault [] GameTarget (gameModifiers g))
+
 hasEnemyReadyAbilities :: Game -> Bool
 hasEnemyReadyAbilities g =
-  any ((`elem` enemyReadyCodes) . toCardCode) (gameEntities g ^. assetsL)
-    || any ((`elem` enemyReadyCodes) . toCardCode) (gameEntities g ^. eventsL)
+  hasCode (e ^. assetsL)
+    || hasCode (e ^. eventsL)
+    || hasCode (e ^. enemiesL)
+    || hasCode (e ^. treacheriesL)
+    || hasCode (e ^. locationsL)
+    || hasCode (e ^. skillsL)
+    || hasCode (e ^. storiesL)
+    || hasCode (e ^. actsL)
+    || hasCode (e ^. agendasL)
  where
-  enemyReadyCodes :: [CardCode]
-  enemyReadyCodes = ["90038", "02031", "03199"]
+  e = gameEntities g
+  hasCode :: HasCardCode a => Map k a -> Bool
+  hasCode = any ((`member` enemyReadyCardCodes) . toCardCode)
 
 delve :: Game -> Game
 delve = over depthLockL (+ 1)
@@ -6953,6 +7832,7 @@ instance HasAbilities Game where
     getAbilities (gameEntities g)
       <> getAbilities (gameInSearchEntities g)
       <> concatMap getAbilities (gameInHandEntities g)
+      <> concatMap getAbilities (gameCommittedEntities g)
       <> concatMap getAbilities (gameInDiscardEntities g)
       <> getAbilities (gameMode g)
       <> concatMap ultimatumOrBoonAbilities (toList $ activeUltimatumsAndBoons $ gameSettings g)

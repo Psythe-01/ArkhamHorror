@@ -6,7 +6,7 @@ import Arkham.Helpers.Discover
 import Arkham.Matcher
 import Arkham.Message.Lifted.Discover
 import Arkham.Modifier
-import Arkham.Treachery.Cards qualified as Cards
+import Arkham.Treachery.CardDefs.Standalone qualified as Cards
 import Arkham.Treachery.Import.Lifted
 
 newtype UnbrokenWeb = UnbrokenWeb TreacheryAttrs
@@ -18,7 +18,8 @@ unbrokenWeb = treachery UnbrokenWeb Cards.unbrokenWeb
 
 instance HasAbilities UnbrokenWeb where
   getAbilities (UnbrokenWeb a) = mapFold a.owner \iid ->
-    [ restricted a 1 OnSameLocation $ freeReaction (WouldDiscoverClues #when You YourLocation $ atLeast 1)
+    [ restricted a 1 OnSameLocation
+        $ freeReaction (WouldDiscoverClues #when You YourLocation (atLeast 1) AnySource)
     , mkAbility a 2 $ forcedOnElimination iid
     ]
 

@@ -1,6 +1,8 @@
 <script lang="ts" setup>
-import { useAttrs, inject, ref, computed, watch, type Ref } from 'vue'
-import { cardImg, imgsrc } from '@/arkham/helpers'
+import { useAttrs, inject, onBeforeUnmount, ref, computed, watch, type Ref } from 'vue'
+import { backImageCandidates, cardBackImage, cardFrontImage, frontImageCandidates } from '@/arkham/cardArt'
+import { nextImageCandidate } from '@/arkham/helpers'
+import { isMarked, warmCard } from '@/arkham/unwatermark'
 import { CardDef } from '@/arkham/types/CardDef'
 import { ArrowPathIcon } from '@heroicons/vue/20/solid'
 
@@ -18,65 +20,44 @@ const props = defineProps<{ card: CardDef }>()
 // cards rendered later (a new filter) start on the side everything else is on.
 const flipAll = inject<Ref<boolean> | null>('cardFlipAll', null)
 
-const flipped = ref(flipAll?.value ?? false)
+// The card browser shows every printing as it was printed, rather than the art
+// the player's preferences would swap in during a game.
+const ignoreVariants = inject<boolean>('cardIgnoreArtVariants', false)
 
-if (flipAll) watch(flipAll, (value) => { flipped.value = value })
+const wantsFlip = ref(flipAll?.value ?? false)
 
-// A double-sided card whose OWN art is the 'b' side (e.g. an enemy that is the
-// back of an agenda: art "…016b", otherSide "…016"). Its front is the other
-// side, so default to showing that and put its own art on the back.
-const backPrimary = computed(() => {
-  const {otherSide, doubleSided, art} = props.card
-  return !!(doubleSided && otherSide && /b$/.test(art)
-    && otherSide.replace(/^c/, '') === art.replace(/b$/, ''))
-})
+if (flipAll) watch(flipAll, (value) => { wantsFlip.value = value })
 
-const image = computed(() => {
-  const {cardType} = props.card
-  if (cardType == 'LocationType' && props.card.doubleSided)
-    return cardImg(`${props.card.art}b`)
+const image = computed(() => cardFrontImage(props.card, ignoreVariants))
+const backImage = computed(() => cardBackImage(props.card, ignoreVariants))
 
-  if (backPrimary.value)
-    return cardImg(props.card.otherSide!.replace(/^c/, ''))
+// Every card can be turned over, generic backs included; only a back whose art
+// turns out not to exist (an unimplemented placeholder) loses the flip.
+const backMissing = ref(false)
+const backSrc = ref(backImage.value)
+watch(backImage, (src) => { backSrc.value = src; backMissing.value = false })
 
-  return cardImg(props.card.art)
-})
-const backImage = computed(() => {
-  const {cardType, otherSide, doubleSided} = props.card
-  if (backPrimary.value)
-    return cardImg(props.card.art)
+// A localized back that is missing falls back to the English one; only when
+// that fails too is the back treated as absent.
+function onBackError() {
+  const next = nextImageCandidate(backImageCandidates(backImage.value), backSrc.value)
+  if (next) backSrc.value = next
+  else backMissing.value = true
+}
 
-  if (otherSide)
-    return cardImg(otherSide.replace(/^c/, ''))
+const flippable = computed(() => !backMissing.value)
+const flipped = computed(() => wantsFlip.value && flippable.value)
 
-  if (['ActType', 'AgendaType', 'ScenarioType', 'InvestigatorType'].includes(cardType))
-    return cardImg(`${props.card.art.replace(/a$/, '')}b`)
+// Some cards store their front art as an 'a' side, and a localized face can be
+// missing from the host; walk frontImageCandidates (localized, its 'a' side,
+// then the English pair) one failure at a time.
+const frontSrc = ref(image.value)
+watch(image, (src) => { frontSrc.value = src })
 
-  if ('LocationType' == cardType) {
-    if (props.card.doubleSided)
-      return cardImg(props.card.art)
-    return imgsrc('backs/back_encounter.jpg')
-  }
-
-  if (['EnemyType', 'StoryType'].includes(cardType) && props.card.doubleSided)
-    return cardImg(`${props.card.art}b`)
-
-  if (doubleSided)
-    return cardImg(`${props.card.art.replace(/a$/, '')}b`)
-
-  if (['EnemyType', 'StoryType', 'TreacheryType', 'EncounterAssetType', 'EncounterEventType'].includes(cardType)) {
-    if (props.card.meta?.customBack)
-      return imgsrc(`backs/${props.card.meta.customBack}`)
-    return imgsrc('backs/back_encounter.jpg')
-  }
-
-  // Player-type cards (e.g. earned Artifact assets) may also define a custom back.
-  if (props.card.meta?.customBack)
-    return imgsrc(`backs/${props.card.meta.customBack}`)
-
-  return imgsrc('backs/back_player.jpg')
-
-})
+function onFrontError() {
+  const next = nextImageCandidate(frontImageCandidates(image.value), frontSrc.value)
+  if (next) frontSrc.value = next
+}
 
 // Full-height backs (an act/agenda that flips to an enemy or location) are stored
 // portrait; act/agenda faces are landscape. Detect from the loaded back image
@@ -89,28 +70,65 @@ function updateBackOrientation(e: Event) {
 watch(backImage, () => { backVertical.value = false })
 const vertical = computed(() => flipped.value && backVertical.value)
 
+/* The CDN watermarks card faces. Each image loads exactly as it always did --
+ * which keeps the grid's lazy loading and its layout -- and is then replaced
+ * by the same picture without the mark. Nothing unmarked (card backs,
+ * homebrew, custom art) is touched. */
+const frontClean = ref<string | null>(null)
+const backClean = ref<string | null>(null)
+let dropFront: (() => void) | null = null
+let dropBack: (() => void) | null = null
+
+function reverse(which: 'front' | 'back') {
+  const clean = which === 'front' ? frontClean : backClean
+  /* Swapping in the reversed image fires load again; the watches below clear
+   * this when the card itself changes, so it is the right thing to stop on. */
+  if (clean.value) return
+  ;(which === 'front' ? dropFront : dropBack)?.()
+  const src = which === 'front' ? frontSrc.value : backSrc.value
+  if (!src || !isMarked(src)) return
+  const stop = warmCard(src, (objectUrl) => { clean.value = objectUrl })
+  if (which === 'front') dropFront = stop
+  else dropBack = stop
+}
+
+watch(frontSrc, () => { frontClean.value = null })
+watch(backSrc, () => { backClean.value = null })
+onBeforeUnmount(() => { dropFront?.(); dropBack?.() })
+
 </script>
 
 <template>
   <div class='card-container' :class="[{vertical}]">
     <div class='front' :class="{flipped}">
+      <!-- crossorigin is bound BEFORE src on purpose: Vue sets attributes in
+           template order, and an <img> starts loading the moment src lands, so
+           setting it after would leave the fetch non-CORS and make the reversal
+           download the card all over again. -->
       <img
         loading="lazy"
+        :crossorigin="isMarked(frontSrc) ? 'anonymous' : undefined"
         :class="['card', 'card-front', { flipped }, attrs.class]"
-        :src="image"
+        :src="frontClean ?? frontSrc"
+        @load="reverse('front')"
+        @error="onFrontError"
+        data-fallback-chain
         v-bind="attrs"
       />
-      <button @click.prevent="flipped = !flipped"><ArrowPathIcon aria-hidden="true" /></button>
+      <button v-if="flippable" @click.prevent.stop="wantsFlip = !wantsFlip"><ArrowPathIcon aria-hidden="true" /></button>
     </div>
-    <div class="back" :class="{flipped}">
+    <div v-if="flippable" class="back" :class="{flipped}">
       <img
         loading="lazy"
+        :crossorigin="isMarked(backSrc) ? 'anonymous' : undefined"
         :class="['card', 'card-back', { flipped }, attrs.class]"
-        :src="backImage"
-        @load="updateBackOrientation"
+        :src="backClean ?? backSrc"
+        @load="($event) => { updateBackOrientation($event); reverse('back') }"
+        @error="onBackError"
+        data-fallback-chain
         v-bind="attrs"
       />
-      <button @click.prevent="flipped = !flipped"><ArrowPathIcon aria-hidden="true" /></button>
+      <button @click.prevent.stop="wantsFlip = !wantsFlip"><ArrowPathIcon aria-hidden="true" /></button>
     </div>
   </div>
 </template>

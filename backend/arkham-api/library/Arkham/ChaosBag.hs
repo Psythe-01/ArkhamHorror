@@ -2,6 +2,7 @@
 
 module Arkham.ChaosBag (ChaosBag, emptyChaosBag, chaosTokensL) where
 
+import Arkham.Calculation (GameCalculation (EnemyTargetFieldCalculation))
 import Arkham.ChaosBag.Base
 import Arkham.ChaosBag.RevealStrategy
 import Arkham.ChaosBagStepState
@@ -10,17 +11,32 @@ import Arkham.ChaosToken.Types
 import Arkham.Classes
 import Arkham.Classes.HasGame
 import Arkham.Game.Settings (activeUltimatumsAndBoons)
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.ChaosToken (matchChaosToken)
 import Arkham.Helpers.Message
 import Arkham.Helpers.Modifiers (ModifierType (..), getModifiers, hasModifier)
 import Arkham.Helpers.Query (getActiveInvestigatorId, getInvestigators, getLead)
 import Arkham.Helpers.Window (checkWhen, checkWindows)
+import Arkham.Homebrew.Tokens (chaosTokenFacePool, pooledChaosTokenFaces)
 import Arkham.Id
 import Arkham.Investigator.Types (Investigator)
-import Arkham.Matcher (ChaosTokenMatcher (AnyChaosToken, ChaosTokenFaceIsNot, IncludeSealed))
+import Arkham.Log (
+  LogPart (..),
+  ikeyPart,
+  investigatorRef,
+  mechanic,
+  notice,
+  sendLog,
+  toLogPart,
+  (~>),
+ )
+import Arkham.Log.Refs (sendLogInOpenBlock)
+import Arkham.Matcher (
+  ChaosTokenMatcher (AnyChaosToken, ChaosTokenFaceIs, ChaosTokenFaceIsNot, IncludeSealed),
+ )
 import Arkham.Message.Lifted.Queue
 import Arkham.Modifier (_CancelAnyChaosToken, _CancelAnyChaosTokenAndDrawAnother)
+import Arkham.Name (toName)
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.RequestedChaosTokenStrategy
@@ -30,8 +46,11 @@ import Arkham.Timing qualified as Timing
 import Arkham.UltimatumsAndBoons.Types
 import Arkham.Window (Window (..), mkAfter, mkCancel, mkWhen)
 import Arkham.Window qualified as Window
+import Control.Lens (universeOf)
 import Control.Monad.State.Strict (StateT, execStateT, gets, modify', put, runStateT)
+import Data.Data.Lens (uniplate)
 import Data.Map.Strict qualified as Map
+import UnliftIO.Exception qualified as UnliftIO
 
 {- | Match a chaos token that has already been drawn/revealed into a step.
 
@@ -155,6 +174,79 @@ replaceFirstChooseChoice source iid strategy replacement = \case
   (Decided step : rest) ->
     replaceFirstChoice source iid strategy replacement (Decided step) : rest
 
+{- | The first queued face is used up whether or not the bag still holds it; a
+face no longer in the bag falls back to a random draw.
+-}
+drawOneChaosToken
+  :: MonadRandom m
+  => [ChaosTokenFace]
+  -> [ChaosToken]
+  -> m ([ChaosToken], [ChaosToken], [ChaosTokenFace])
+drawOneChaosToken forceDraw bagChaosTokens = case forceDraw of
+  face : rest -> case find ((== face) . chaosTokenFace) bagChaosTokens of
+    Just drawn -> pure ([drawn], delete drawn bagChaosTokens, rest)
+    Nothing -> randomDraw rest
+  [] -> randomDraw []
+ where
+  randomDraw rest = do
+    (drawn, remaining) <- splitAt 1 <$> shuffleM bagChaosTokens
+    pure (drawn, remaining, rest)
+
+drawDebugChaosTokens :: MonadRandom m => Int -> ChaosBag -> m ([ChaosToken], ChaosBag)
+drawDebugChaosTokens = go []
+ where
+  go acc k bag
+    | k <= 0 = pure (acc, bag)
+    | null (chaosBagChaosTokens bag) = pure (acc, bag)
+    | otherwise = do
+        (drawn, remaining, rest) <- drawOneChaosToken (chaosBagForceDraw bag) (chaosBagChaosTokens bag)
+        go (acc <> drawn) (k - 1) (bag & (chaosTokensL .~ remaining) & (forceDrawL .~ rest))
+
+{- | The debug calculator's suggestion for a sandbox token. A value the engine
+cannot work out without a test -- one reading the test's target, or a scenario
+lookup that throws -- is left 'Nothing' rather than failing the draw.
+-}
+debugRevealedChaosToken
+  :: (HasGame m, MonadUnliftIO m) => InvestigatorId -> ChaosToken -> m DebugRevealedChaosToken
+debugRevealedChaosToken iid token = do
+  result <- UnliftIO.tryAny do
+    ChaosTokenValue _ modifier <- getChaosTokenValue iid token.face ()
+    case modifier of
+      AutoFailModifier -> pure (Nothing, True, False)
+      AutoSuccessModifier -> pure (Nothing, False, True)
+      CalculatedModifier calc | readsSkillTest calc -> pure (Nothing, False, False)
+      other -> do
+        value <- traverse UnliftIO.evaluate =<< chaosTokenModifierToInt other
+        pure (value, False, False)
+  let (value, autoFail, autoSuccess) = either (const (Nothing, False, False)) id result
+  pure
+    DebugRevealedChaosToken
+      { debugRevealedToken = token
+      , debugRevealedValue = value
+      , debugRevealedAutoFail = autoFail
+      , debugRevealedAutoSuccess = autoSuccess
+      }
+ where
+  readsSkillTest calc = notNull [() | EnemyTargetFieldCalculation {} <- universeOf uniplate calc]
+
+returnDebugRevealedChaosTokens :: HasGameLogger m => ChaosBag -> m ChaosBag
+returnDebugRevealedChaosTokens c = case map debugRevealedToken (chaosBagDebugRevealedChaosTokens c) of
+  [] -> pure c
+  tokens -> do
+    sendLog
+      $ mechanic
+        [ ikeyPart
+            "log.debug.returnsChaosTokens"
+            ["tokens" ~> LogList (map (toLogPart . (.face)) tokens), "count" ~> length tokens]
+        ]
+    pure
+      $ c
+      & ( chaosTokensL
+            %~ sort
+            . (<> map (\token -> token {chaosTokenRevealedBy = Nothing, chaosTokenCancelled = False}) tokens)
+        )
+      & (debugRevealedChaosTokensL .~ [])
+
 resolveFirstUnresolved
   :: (HasCallStack, HasGame m, MonadRandom m)
   => Source
@@ -171,13 +263,13 @@ resolveFirstUnresolved source iid strategy = \case
       bagChaosTokens <- gets chaosBagChaosTokens
       forceDraw <- gets chaosBagForceDraw
       case forceDraw of
-        Just face -> do
+        face : rest -> do
           -- force draw acts like a regular draw
           case find ((== face) . chaosTokenFace) bagChaosTokens of
             Nothing -> do
               (drawn, remaining) <- splitAt 1 <$> shuffleM bagChaosTokens
               modify'
-                ( (forceDrawL .~ Nothing)
+                ( (forceDrawL .~ rest)
                     . (chaosTokensL .~ remaining)
                     . (setAsideChaosTokensL %~ (<> filter (not . (.sealed)) drawn))
                 )
@@ -185,12 +277,12 @@ resolveFirstUnresolved source iid strategy = \case
             Just drawn -> do
               let remaining = delete drawn bagChaosTokens
               modify'
-                ( (forceDrawL .~ Nothing)
+                ( (forceDrawL .~ rest)
                     . (chaosTokensL .~ remaining)
                     . (setAsideChaosTokensL %~ (<> filter (not . (.sealed)) [drawn]))
                 )
               pure (Resolved [drawn], [])
-        Nothing -> do
+        [] -> do
           (ignored, drawnAndRemaining) <- breakM (`matches` inner) =<< shuffleM bagChaosTokens
           case drawnAndRemaining of
             [] -> do
@@ -204,30 +296,13 @@ resolveFirstUnresolved source iid strategy = \case
     Draw -> do
       bagChaosTokens <- gets chaosBagChaosTokens
       forceDraw <- gets chaosBagForceDraw
-      case forceDraw of
-        Just face -> do
-          case find ((== face) . chaosTokenFace) bagChaosTokens of
-            Nothing -> do
-              (drawn, remaining) <- splitAt 1 <$> shuffleM bagChaosTokens
-              modify'
-                ( (forceDrawL .~ Nothing)
-                    . (chaosTokensL .~ remaining)
-                    . (setAsideChaosTokensL %~ (<> filter (not . (.sealed)) drawn))
-                )
-              pure (Resolved drawn, [])
-            Just drawn -> do
-              let remaining = delete drawn bagChaosTokens
-              modify'
-                ( (forceDrawL .~ Nothing)
-                    . (chaosTokensL .~ remaining)
-                    . (setAsideChaosTokensL %~ (<> filter (not . (.sealed)) [drawn]))
-                )
-              pure (Resolved [drawn], [])
-        Nothing -> do
-          (drawn, remaining) <- splitAt 1 <$> shuffleM bagChaosTokens
-          modify'
-            ((chaosTokensL .~ remaining) . (setAsideChaosTokensL %~ (<> filter (not . (.sealed)) drawn)))
-          pure (Resolved drawn, [])
+      (drawn, remaining, rest) <- drawOneChaosToken forceDraw bagChaosTokens
+      modify'
+        ( (forceDrawL .~ rest)
+            . (chaosTokensL .~ remaining)
+            . (setAsideChaosTokensL %~ (<> filter (not . (.sealed)) drawn))
+        )
+      pure (Resolved drawn, [])
     Choose chooseSource n tokenStrategy steps tokens' nested ->
       pure (Decided $ ChooseMatch chooseSource n tokenStrategy steps tokens' AnyChaosToken nested, [])
     ChooseMatch chooseSource 0 CancelChoice steps tokenGroups _ nested ->
@@ -631,12 +706,49 @@ replaceChooseMatchChoiceList steps replacement = case steps of
 
 instance RunMessage ChaosBag where
   runMessage msg c@ChaosBag {..} = case msg of
+    -- Sandbox tokens go back before any real test or draw, so the commit
+    -- window's odds and the draw itself see the whole bag.
+    BeginSkillTestWithPreMessages' _ _ | notNull chaosBagDebugRevealedChaosTokens -> do
+      returnDebugRevealedChaosTokens c
+    RequestChaosTokens _ _ _ _ | notNull chaosBagDebugRevealedChaosTokens -> do
+      c' <- returnDebugRevealedChaosTokens c
+      runMessage msg c'
+    DebugRevealChaosTokens iid n -> do
+      iids <- getInvestigators
+      let
+        drawInProgress = case chaosBagChoice of
+          Nothing -> False
+          Just (Resolved _) -> False
+          Just _ -> True
+        refuse key = c <$ sendLog (notice [ikeyPart key []])
+      if
+        | n < 1 || iid `notElem` iids -> refuse "log.debug.invalidRequest"
+        | drawInProgress -> refuse "log.debug.revealDuringDraw"
+        | null chaosBagChaosTokens -> refuse "log.debug.revealEmptyBag"
+        | otherwise -> do
+            (drawn, c') <- drawDebugChaosTokens n c
+            let drawn' = map (\token -> token {chaosTokenRevealedBy = Just iid, chaosTokenCancelled = False}) drawn
+            entries <- traverse (debugRevealedChaosToken iid) drawn'
+            investigator <- getAttrs @Investigator iid
+            sendLog
+              $ mechanic
+                [ ikeyPart
+                    "log.debug.revealsChaosTokens"
+                    [ "investigator" ~> investigatorRef investigator.id (toName investigator)
+                    , "tokens" ~> LogList (map (toLogPart . (.face)) drawn')
+                    , "count" ~> length drawn'
+                    ]
+                ]
+            pure $ c' & debugRevealedChaosTokensL <>~ entries
+    DebugReturnChaosTokens -> returnDebugRevealedChaosTokens c
     ForceChaosTokenDraw face -> do
       activeInvestigatorId <- getActiveInvestigatorId
       push $ StartSkillTest activeInvestigatorId
-      pure $ c & forceDrawL ?~ face
+      pure $ c & forceDrawL <>~ [face]
     ForceChaosTokenDrawToken token -> do
-      pure $ c & forceDrawL ?~ token.face
+      pure $ c & forceDrawL <>~ [token.face]
+    DebugSetForcedChaosTokenDraws faces -> do
+      pure $ c & forceDrawL .~ faces
     SetChaosTokens rawTokens -> do
       -- Ultimatums that alter chaos bag construction. Applied whenever the bag
       -- is (re)built from a face list, which in practice is setup.
@@ -649,20 +761,25 @@ instance RunMessage ChaosBag where
             $ rawTokens
             <> [AutoFail | failure]
       tokens'' <- traverse createChaosToken tokens'
-      blessTokens <- replicateM 10 $ createChaosToken #bless
-      curseTokens <- replicateM 10 $ createChaosToken #curse
-      frostTokens <- replicateM (8 - count (== #frost) tokens') $ createChaosToken #frost
+      pool <- fmap concat $ for pooledChaosTokenFaces \(face, n) ->
+        replicateM (n - count (== face) tokens') $ createChaosToken face
       pure
         $ c
         & (chaosTokensL .~ sort tokens'')
         & (setAsideChaosTokensL .~ mempty)
-        & (tokenPoolL .~ blessTokens <> curseTokens <> frostTokens)
+        & (debugRevealedChaosTokensL .~ [])
+        & (tokenPoolL .~ pool)
     ReturnChaosTokensToPool tokensToPool -> do
-      let toPool = and . sequence [(`elem` [#bless, #curse, #frost]) . (.face), not . (.cancelled)]
+      let toPool = and . sequence [isJust . chaosTokenFacePool . (.face), not . (.cancelled)]
+      -- only tokens leaving the bag itself count as "removed from the chaos bag"
+      let fromBag = filter (`elem` chaosBagChaosTokens) tokensToPool
+      unless (null fromBag) do
+        push =<< checkWindows [mkWhen $ Window.TokensWouldBeRemovedFromChaosBag fromBag]
       pure
         $ c
         & (chaosTokensL %~ filter (`notElem` tokensToPool))
         & (setAsideChaosTokensL %~ filter (`notElem` tokensToPool))
+        & (debugRevealedChaosTokensL %~ filter ((`notElem` tokensToPool) . debugRevealedToken))
         & (tokenPoolL <>~ filter toPool tokensToPool)
     PassSkillTest -> do
       removeAllMessagesMatching \case
@@ -801,10 +918,10 @@ instance RunMessage ChaosBag where
         -- token message as it will still be on the stack even though that
         -- token draw is gone
         removeAllMessagesMatching $ \case
-          CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _] -> True
-          Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _]) -> True
-          CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _] -> True
-          Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _]) -> True
+          CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _ _] -> True
+          Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _ _]) -> True
+          CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _ _] -> True
+          Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _ _]) -> True
           _ -> False
 
         let choice'' = replaceChooseMatchChoice choice' (Decided step)
@@ -817,10 +934,10 @@ instance RunMessage ChaosBag where
         & (chaosTokensL %~ filter (/= token))
     ReplaceEntireDraw source iid step -> do
       removeAllMessagesMatching $ \case
-        CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _] -> True
-        Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _]) -> True
-        CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _] -> True
-        Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _]) -> True
+        CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _ _] -> True
+        Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _ _]) -> True
+        CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _ _] -> True
+        Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosTokens {}) _ _]) -> True
         _ -> False
 
       iids <- getInvestigators
@@ -839,8 +956,8 @@ instance RunMessage ChaosBag where
         -- still open and other reactors (Jacqueline Fine + Eyes of the
         -- Dreamer, etc.) must still be able to fire on it.
         removeAllMessagesMatching $ \case
-          CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _] -> True
-          Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _]) -> True
+          CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _ _] -> True
+          Do (CheckWindows [Window Timing.When (Window.WouldRevealChaosToken {}) _ _]) -> True
           _ -> False
 
         iids <- getInvestigators
@@ -892,14 +1009,23 @@ instance RunMessage ChaosBag where
                       [token | token <- tokens', not token.cancelled]
               pure $ cancelMsgs <> whenMsgs <> afterMsgs
             Nothing -> pure []
+          {- Structured, and still batched: a two-token draw is one line, not
+          two, which a per-token narration could not preserve.
+
+          'sendLogInOpenBlock', so a test's own draw lands inside the test's
+          block instead of beside it. A draw with no test open -- Dark Prophecy,
+          an ability that reveals -- is an ordinary top-level line. -}
           for_ miid \iid -> do
             investigator <- getAttrs @Investigator iid
-            send
-              $ format investigator
-              <> " draws "
-              <> formatAsSentence tokens'
-              <> " chaos "
-              <> (if length tokens' == 1 then "token" else "tokens")
+            sendLogInOpenBlock
+              $ mechanic
+                [ ikeyPart
+                    "log.drawsChaosTokens"
+                    [ "investigator" ~> investigatorRef investigator.id (toName investigator)
+                    , "tokens" ~> LogList (map (toLogPart . (.face)) tokens')
+                    , "count" ~> length tokens'
+                    ]
+                ]
 
           -- the skill test handles revealing its own tokens so we only reveal
           -- here if the source was something else and we have an investigator
@@ -997,12 +1123,13 @@ instance RunMessage ChaosBag where
         & (choiceL .~ Nothing)
         & (tokenPoolL %~ (\\ tokens'))
     AddChaosToken chaosTokenFace -> do
-      token <- case chaosTokenFace of
-        BlessToken -> pure $ fromMaybe (error "no more bless tokens") $ find ((== #bless) . (.face)) chaosBagTokenPool
-        CurseToken -> pure $ fromMaybe (error "no more curse tokens") $ find ((== #curse) . (.face)) chaosBagTokenPool
-        FrostToken -> pure $ fromMaybe (error "no more frost tokens") $ find ((== #frost) . (.face)) chaosBagTokenPool
-        _ -> createChaosToken chaosTokenFace
-      pure $ c & chaosTokensL %~ sort . (token :) & tokenPoolL %~ delete token
+      -- a face with a supply only ever comes out of the pool, so a dry pool adds nothing
+      mtoken <- case chaosTokenFacePool chaosTokenFace of
+        Just _ -> pure $ find ((== chaosTokenFace) . (.face)) chaosBagTokenPool
+        Nothing -> Just <$> createChaosToken chaosTokenFace
+      pure $ case mtoken of
+        Nothing -> c
+        Just token -> c & chaosTokensL %~ sort . (token :) & tokenPoolL %~ delete token
     SwapChaosToken originalFace newFace -> do
       let
         replaceToken _needle _new [] = []
@@ -1020,6 +1147,7 @@ instance RunMessage ChaosBag where
         & (chaosTokensL %~ filter (/= token))
         & (setAsideChaosTokensL %~ filter (/= token))
         & (revealedChaosTokensL %~ filter (/= token))
+        & (debugRevealedChaosTokensL %~ filter ((/= token) . debugRevealedToken))
         & (tokenPoolL %~ filter (/= token))
     PlaceChaosToken token ->
       pure
@@ -1027,6 +1155,7 @@ instance RunMessage ChaosBag where
         & (chaosTokensL %~ filter (/= token))
         & (setAsideChaosTokensL %~ filter (/= token))
         & (revealedChaosTokensL %~ filter (/= token))
+        & (debugRevealedChaosTokensL %~ filter ((/= token) . debugRevealedToken))
         & (tokenPoolL %~ filter (/= token))
     SetChaosTokenAside token -> do
       pure $ c & setAsideChaosTokensL %~ (<> [token {chaosTokenSealed = False}])
@@ -1051,19 +1180,15 @@ instance RunMessage ChaosBag where
         & (setAsideChaosTokensL %~ filter (/= token))
         & (revealedChaosTokensL %~ filter (/= token))
     ResetTokenPool -> do
-      bless <- selectCount $ IncludeSealed #bless
-      curse <- selectCount $ IncludeSealed #curse
-      frost <- selectCount $ IncludeSealed #frost
-
-      blessTokens <- replicateM (10 - bless) $ createChaosToken #bless
-      curseTokens <- replicateM (10 - curse) $ createChaosToken #curse
-      frostTokens <- replicateM (8 - frost) $ createChaosToken #frost
-      pure $ c & tokenPoolL .~ blessTokens <> curseTokens <> frostTokens
+      pool <- fmap concat $ for pooledChaosTokenFaces \(face, n) -> do
+        inPlay <- selectCount $ IncludeSealed (ChaosTokenFaceIs face)
+        replicateM (n - inPlay) $ createChaosToken face
+      pure $ c & tokenPoolL .~ pool
     RemoveChaosToken face ->
       case find ((== face) . chaosTokenFace) chaosBagChaosTokens of
         Nothing -> pure c
         Just token -> do
-          let shouldReturnToPool = face `elem` [#bless, #curse, #frost]
+          let shouldReturnToPool = face `elem` [#bless, #curse, #frost, #blood]
           if shouldReturnToPool
             then do
               push $ ReturnChaosTokensToPool [token]
@@ -1078,7 +1203,7 @@ instance RunMessage ChaosBag where
       case filter ((== face) . chaosTokenFace) chaosBagChaosTokens of
         [] -> pure c
         xs -> do
-          let shouldReturnToPool = face `elem` [#bless, #curse, #frost]
+          let shouldReturnToPool = face `elem` [#bless, #curse, #frost, #blood]
           if shouldReturnToPool
             then do
               push $ ReturnChaosTokensToPool xs

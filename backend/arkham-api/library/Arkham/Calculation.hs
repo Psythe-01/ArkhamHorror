@@ -39,6 +39,7 @@ data GameCalculation
   | SubtractCalculation GameCalculation GameCalculation
   | MultiplyCalculation GameCalculation GameCalculation
   | RecordedCount CampaignLogKey
+  | HasRecordCalculation CampaignLogKey
   | ScenarioCount ScenarioCountKey
   | CountActs ActMatcher
   | CountAgendas AgendaMatcher
@@ -73,11 +74,14 @@ data GameCalculation
   | CardCostCalculation InvestigatorId CardId
   | ScenarioInDiscardCountCalculation CardMatcher
   | DoomCountCalculation
+  | CurrentAgendaDoomCountCalculation
   | DistanceFromCalculation InvestigatorId LocationMatcher
   | InvestigatorTokenCountCalculation InvestigatorId Token
   | AssetTokenCountCalculation AssetId Token
   | MaxAlarmLevelCalculation -- getMaxAlarmLevel
   | VengeanceCalculation -- getVengeanceInVictoryDisplay
+  | -- | The difficulty of the skill test under way, or 0 outside one.
+    SkillTestDifficultyCalculation
   | DifferentClassAmong InvestigatorMatcher ExtendedCardMatcher
   | EnemyTargetFieldCalculation (Field Enemy Int)
   | CountChaosTokens ChaosTokenMatcher

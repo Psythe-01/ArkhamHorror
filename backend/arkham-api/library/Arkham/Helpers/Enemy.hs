@@ -13,7 +13,7 @@ import Arkham.Enemy.Creation (EnemyCreation (..))
 import Arkham.Enemy.Helpers
 import Arkham.Enemy.Types
 import Arkham.ForMovement
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.GameValue
 import Arkham.Helpers.Calculation
 import Arkham.Helpers.Damage (damageEffectMatches)
@@ -95,6 +95,14 @@ spawnAt eid miid (SpawnAtFirst (x : xs)) = case x of
     if willMatch
       then spawnAt eid miid (SpawnAt matcher)
       else spawnAt eid miid (SpawnAtFirst xs)
+  -- "Spawn - Engaged with Prey, if possible": the "if possible" is the rest of the
+  -- list, so a SpawnEngagedWith head has to be probed too. Committing to it blind
+  -- leaves the enemy Unplaced forever when nothing matches.
+  SpawnEngagedWith imatcher -> do
+    willMatch <- selectAny imatcher
+    if willMatch
+      then spawnAt eid miid (SpawnEngagedWith imatcher)
+      else spawnAt eid miid (SpawnAtFirst xs)
   other -> spawnAt eid miid other
 spawnAt eid miid SpawnAtRandomLocation = do
   locations <- shuffle =<< select Anywhere
@@ -129,6 +137,17 @@ noSpawn attrs miid = do
   pushAll $ noSpawnMsg
     : [ Surge iid (toSource attrs) | enemySurgeIfUnableToSpawn attrs, iid <- toList miid
       ]
+
+{- | The damage and horror an enemy's attack deals, the way 'PerformEnemyAttack'
+computes it: the modified 'EnemyHealthDamage'\/'EnemySanityDamage', except that
+an attack in flight can have its damage switched off ('attackDealDamage').
+-}
+getEnemyAttackDamageAndHorror :: HasGame m => EnemyId -> m (Int, Int)
+getEnemyAttackDamageAndHorror eid = do
+  mdetails <- field EnemyAttacking eid
+  damage <- if all attackDealDamage mdetails then field EnemyHealthDamage eid else pure 0
+  horror <- field EnemySanityDamage eid
+  pure (damage, horror)
 
 getModifiedDamageAmount :: (HasGame m, Targetable target) => target -> DamageAssignment -> m Int
 getModifiedDamageAmount target damageAssignment = do
@@ -232,6 +251,49 @@ canSpawnInLocation eid lid = do
     Modifier.CannotSpawnIn matcher -> lid <=~> matcher
     _ -> pure False
 
+{- | The members a composite enemy stands for, if it is one. See
+'Modifier.InteractAsOneOf'.
+-}
+getInteractAsOneOf :: HasGame m => EnemyId -> m (Maybe EnemyMatcher)
+getInteractAsOneOf eid = do
+  mods <- getModifiers eid
+  pure $ listToMaybe [m | Modifier.InteractAsOneOf m <- mods]
+
+{- | Rewrite a fight/evade matcher so that a composite enemy it picks out is replaced
+by the enemy cards it is made of — "when interacting with Cthulhu, choose one of the
+cards on the Cthulhu Board". The composite is subtracted rather than left to its own
+@CannotBe*@ modifiers because the fight override path ('withFightOverride') matches on
+'EnemyCanBeAttackedBy', which does not read them.
+
+The identity function unless some enemy the matcher already picks out is composite.
+-}
+expandCompositeEnemies :: HasGame m => EnemyMatcher -> m EnemyMatcher
+expandCompositeEnemies matcher = do
+  composites <-
+    select matcher >>= \eids -> forMaybeM eids \eid -> fmap (eid,) <$> getInteractAsOneOf eid
+  pure $ case composites of
+    [] -> matcher
+    _ ->
+      oneOf (matcher : map snd composites)
+        <> not_ (mapOneOf EnemyWithId (map fst composites))
+
+{- | Partition enemies into interaction groups: a composite enemy and the cards it
+stands for are one enemy to anything that counts enemies, so Cthulhu and the three
+facets on the Cthulhu Board engage you as a single enemy rather than four.
+
+Every input id ends up in exactly one group.
+-}
+compositeEnemyGroups :: HasGame m => [EnemyId] -> m [[EnemyId]]
+compositeEnemyGroups eids = do
+  clusters <- forMaybeM eids \eid -> do
+    getInteractAsOneOf eid >>= traverse \members ->
+      (eid :) . filter (`elem` eids) <$> select members
+  pure $ foldl' absorb (map pure eids) clusters
+ where
+  absorb groups cluster =
+    let (overlapping, rest) = partition (any (`elem` cluster)) groups
+     in nub (cluster <> concat overlapping) : rest
+
 getFightableEnemyIds
   :: (HasGame m, Sourceable source) => InvestigatorId -> source -> m [EnemyId]
 getFightableEnemyIds iid (toSource -> source) = do
@@ -296,12 +358,16 @@ enemyEngagedInvestigators eid = do
   mPlacement <- fieldMay EnemyPlacement eid
   others <- case mPlacement of
     Just (InThreatArea iid) -> pure [iid]
-    Just (AtLocation lid) -> do
-      isEngagedMassive <- eid <=~> (MassiveEnemy <> ReadyEnemy)
-      if isEngagedMassive then select (investigatorAt lid) else pure []
+    Just (AtLocation lid) -> massiveEngaged [lid]
+    -- At each of its locations, so Massive engages everyone standing on any of them.
+    Just (AtLocations lids) -> massiveEngaged (toList lids)
     Just (AsSwarm eid' _) -> enemyEngagedInvestigators eid'
     _ -> pure []
   pure . nub $ asIfEngaged <> others
+ where
+  massiveEngaged lids = do
+    isEngagedMassive <- eid <=~> (MassiveEnemy <> ReadyEnemy)
+    if isEngagedMassive then select (investigatorAt $ mapOneOf LocationWithId lids) else pure []
 
 enemyMatches :: HasGame m => EnemyId -> Matcher.EnemyMatcher -> m Bool
 enemyMatches !enemyId !mtchr = elem enemyId <$> select mtchr
@@ -424,6 +490,15 @@ insteadOfDiscarding e body = do
       [] -> Nothing
 
   defeatWindows <- lift $ cancelEnemyDefeatCapture e
+  {- The defeat still happened here -- only the trip to the discard pile is replaced --
+  so an attack of this enemy's that has not reached `PerformEnemyAttack` yet never
+  resolves. Survival Knife (2) prints "(before resolving that attack)" for exactly that.
+  `enemyDefeated` is what carries it to the guard, but the `Do (Defeated ...)` that sets
+  the flag is precisely what `cancelEnemyDefeatCapture` just removed, so record it on the
+  attack instead (#6050). Plain `cancelEnemyDefeat` is the opposite case -- the enemy was
+  never defeated and keeps attacking -- which is why this lives here and not there. -}
+  whenJustM (fieldMayJoin EnemyAttacking (asId e)) \details ->
+    push $ ChangeEnemyAttackDetails (asId e) details {attackCancelled = True}
   body
   if null defeatWindows
     then case go ws of
@@ -501,13 +576,14 @@ insteadOfDamage (asId -> eid) body = do
     notAfterDamage = \case
       (windowType -> Window.TakeDamage _ _ (EnemyTarget eid') _) | eid == eid' -> False
       _ -> True
-  lift do
-    overMessagesM \case
-      CheckWindows ws -> case filter notAfterDamage ws of
-        [] -> pure []
-        ws' -> pure [CheckWindows ws']
-      Damaged (EnemyTarget eid') dmg | eid == eid' -> evalQueueT (body dmg)
-      other -> pure [other]
+  -- 'rewriteQueuedM' because the pending 'Damaged' is wrapped in 'MoveWithSkillTest' by
+  -- the time any When-damage-window responder runs; a flat scan never finds it.
+  lift $ overMessagesM $ rewriteQueuedM \case
+    CheckWindows ws -> case filter notAfterDamage ws of
+      [] -> pure []
+      ws' -> pure [CheckWindows ws']
+    Damaged (EnemyTarget eid') dmg | eid == eid' -> evalQueueT (body dmg)
+    other -> pure [other]
 
 {- | Reduce the amount of the pending 'Damaged' message on this enemy to at most
 @n@ (leaving it unchanged if it is already lower). Pair with a forced ability
@@ -518,12 +594,10 @@ reduceDamageTakenTo
   :: (HasQueue Message m, MonadTrans t, ToId enemy EnemyId)
   => enemy -> Int -> t m ()
 reduceDamageTakenTo (asId -> eid) n =
-  lift
-    $ replaceMessageMatching
-      (\case Damaged (EnemyTarget eid') _ -> eid == eid'; _ -> False)
-      \case
-        Damaged target dmg -> [Damaged target dmg {damageAssignmentAmount = min n dmg.amount}]
-        other -> [other]
+  lift $ overMessagesM $ rewriteQueuedM \case
+    Damaged target@(EnemyTarget eid') dmg
+      | eid == eid' -> pure [Damaged target dmg {damageAssignmentAmount = min n dmg.amount}]
+    other -> pure [other]
 
 patrol :: (ReverseQueue m, ToId enemy EnemyId) => enemy -> m ()
 patrol (asId -> eid) = whenJustM (getPatrolMatcher eid) $ push . PatrolMove eid

@@ -6,6 +6,7 @@ import Arkham.Classes.HasQueue as X hiding (push, pushAll)
 import Arkham.Helpers.Message.Discard as X
 import Arkham.Message as X
 
+import Arkham.Ability.Types (Ability, abilitySource)
 import Arkham.Capability
 import Arkham.Card
 import Arkham.Classes.HasGame
@@ -262,17 +263,26 @@ createEnemyEngagedWithPrey_ = fmap snd . createEnemyEngagedWithPrey
 placeLocation :: MonadRandom m => Card -> m (LocationId, Message)
 placeLocation c = do
   locationId <- getRandom
-  pure (locationId, PlaceLocation locationId c)
+  pure (locationId, PlaceLocation locationId c Nothing)
+
+{- | 'placeLocation', crediting one investigator with the placement. Only an
+'Arkham.Campaigns.TheForgottenAge.Helpers.explore' has one: every other
+placement is an act, agenda or scenario card the players advance as a group.
+-}
+placeLocationBy :: MonadRandom m => InvestigatorId -> Card -> m (LocationId, Message)
+placeLocationBy iid c = do
+  locationId <- getRandom
+  pure (locationId, PlaceLocation locationId c (Just iid))
 
 placeLocationWith :: MonadRandom m => Card -> Update Location -> m (LocationId, Message)
 placeLocationWith c update = do
   locationId <- getRandom
-  pure (locationId, PlaceLocationWith locationId c update)
+  pure (locationId, PlaceLocationWith locationId c update Nothing)
 
 placeLocationInGrid :: MonadRandom m => Pos -> Card -> m (LocationId, Message)
 placeLocationInGrid pos c = do
   locationId <- getRandom
-  pure (locationId, Run [PlaceLocation locationId c, PlaceGrid (GridLocation pos locationId)])
+  pure (locationId, Run [PlaceLocation locationId c Nothing, PlaceGrid (GridLocation pos locationId)])
 
 placeLocation_ :: MonadRandom m => Card -> m Message
 placeLocation_ = fmap snd . placeLocation
@@ -648,8 +658,8 @@ cancelDoom target n = do
       Window.PlacedDoom source' target' _ -> Window.PlacedDoom source' target' m
       _ -> error "mismatched"
 
-    replaceWindowDoomAmount m Window {..} =
-      Window {windowTiming, windowBatchId, windowType = replaceWindowTypeDoomAmount m windowType}
+    replaceWindowDoomAmount m w =
+      w {windowType = replaceWindowTypeDoomAmount m (windowType w)}
 
     replaceDoomAmount m = \case
       CheckWindows ws -> CheckWindows (map (replaceWindowDoomAmount m) ws)
@@ -677,15 +687,35 @@ cancelDoom target n = do
 checkDefeated :: (Sourceable source, Targetable target) => source -> target -> Message
 checkDefeated source target = CheckDefeated (toSource source) (toTarget target)
 
-placeDoomOnAgenda :: Message
-placeDoomOnAgenda = PlaceDoomOnAgenda 1 CanNotAdvance
-
-placeDoomOnAgendaAndCheckAdvance :: Message
-placeDoomOnAgendaAndCheckAdvance = PlaceDoomOnAgenda 1 CanAdvance
+placeDoomOnAgenda :: Sourceable source => source -> Message
+placeDoomOnAgenda source = PlaceDoomOnAgenda (toSource source) 1 CanNotAdvance
 
 handleTargetChoice
   :: (Sourceable source, Targetable target) => InvestigatorId -> source -> target -> Message
 handleTargetChoice iid (toSource -> source) (toTarget -> target) = HandleTargetChoice iid source target
+
+{- | Playing a card by paying its cost, as a plain @[Message]@.
+
+A bare 'PayCardCost' opens no 'Window.PlayCard' window at all -- it routes
+@Do (PayCardCost)@ -> @createActiveCostForCard .. NotPlayAction@ -> the @ForCard@
+branch's plain @InitiatePlayCard@ -> @PlayCard .. False@, and only
+'InitiatePlayCardWithWindows' ever opens those windows. So a card played that way
+is invisible to every "when/after you play a card" reaction (Shrewd Dealings,
+issues #5635 and #5998).
+
+This is the 'Arkham.Message.Lifted.Card.playCardPayingCostWithWindows' pairing for
+the sites that still build a pure list of messages for a @targetLabel@/@Label@,
+rather than being restructured into @chooseOneM@. It goes through 'checkWindows'
+for the same reason that helper does: the pure 'frame' would drop the current
+batch id.
+-}
+playCardPayingCostMessages :: HasGame m => InvestigatorId -> Card -> [Window] -> m [Message]
+playCardPayingCostMessages iid card ws = do
+  let (whenWindow, atIfWindow, afterWindow) = timings (Window.PlayCard iid $ Window.CardPlay card False)
+  before <- checkWindows [whenWindow]
+  atIf <- checkWindows [atIfWindow]
+  after <- checkWindows [afterWindow]
+  pure [before, atIf, PayCardCost iid card ws, after]
 
 handleSkillTestNesting
   :: (MonadTrans t, HasQueue Message m, HasQueue Message (t m))
@@ -700,7 +730,10 @@ handleSkillTestNesting sid msg a action = do
   if inSkillTestWindow
     then do
       lift do
-        msgs <- popMessagesMatching \case
+        -- nested-aware: a suspended window effect ('pendingWindowEffect') can sit inside
+        -- a Simultaneously batch, out of a flat scan's reach. Already-glued messages are
+        -- inside MovedWithSkillTest, which is not a group, so they stay with their test.
+        msgs <- popMessagesMatchingNested \case
           MoveWithSkillTest _ -> True
           _ -> False
         insertAfterMatching (msg : map (MovedWithSkillTest sid) msgs) (== EndSkillTestWindow)
@@ -719,6 +752,151 @@ handleSkillTestNesting_
   -> t m ()
 handleSkillTestNesting_ sid msg action = handleSkillTestNesting sid msg () action
 
+{- | Sources of every ability a queued 'ResolveWindowInitiations' still has to resolve.
+The ResolvedAbility sweep keeps their parked entities alive: a materialised
+initiation is an in-flight ability, and its source must still be able to claim
+'UseAbility' after leaving play (Caught in the Crossfire discards itself on its
+first resolution). #5743
+-}
+queuedInitiationSources :: HasQueue Message m => m [Source]
+queuedInitiationSources = fromQueue (concatMap go)
+ where
+  go = \case
+    Priority inner -> go inner
+    Retain inner -> go inner
+    MoveWithSkillTest inner -> go inner
+    MovedWithSkillTest _ inner -> go inner
+    Simultaneously inner -> concatMap go inner
+    Run inner -> concatMap go inner
+    ResolveWindowInitiations _ _ pending -> [abilitySource ability | (ability, _, _) <- pending]
+    _ -> []
+
+{- | The initiations a question's 'ResolveWindowInitiations' marker still owes.
+
+Walks exactly where 'initiationsAsk' parks the marker (an 'AbilityLabel' follow-up under a
+window choose) rather than generically: 'WindowAsk' is hot, and a window ask with hundreds
+of choices is a shape this engine has produced before.
+-}
+pendingInitiations :: Question Message -> [(Ability, [Window], [Message])]
+pendingInitiations = goQuestion
+ where
+  goQuestion = \case
+    QuestionLabel _ _ q -> goQuestion q
+    PayCostQuestion _ q -> goQuestion q
+    QuestionWithSource _ _ q -> goQuestion q
+    WindowChooseOne cs -> fromChoices cs
+    ChooseOne cs -> fromChoices cs
+    PlayerWindowChooseOne cs -> fromChoices cs
+    _ -> []
+  fromChoices = concatMap \case
+    AbilityLabel _ _ _ before msgs -> concatMap go (before <> msgs)
+    _ -> []
+  go = \case
+    Priority inner -> go inner
+    Retain inner -> go inner
+    MoveWithSkillTest inner -> go inner
+    MovedWithSkillTest _ inner -> go inner
+    Simultaneously inner -> concatMap go inner
+    Run inner -> concatMap go inner
+    ResolveWindowInitiations _ _ pending -> pending
+    _ -> []
+
+{- | Whether this question is the ONLY place some in-flight effect still exists.
+
+'ResolveWindowInitiations' pops the effect a When damage window stands in front of (the
+@Damaged@/@CheckDefeated@ behind it, see 'pendingWindowEffect') OUT of the queue and parks
+it in the marker it hands to 'initiationsAsk'. 'ClearUI' wipes @gameQuestion@ ahead of every
+answer, so from then until the initiation is used that ask is the last copy: discarding it
+destroys the effect, and re-deriving the set cannot bring it back because its own pop now
+finds nothing. Such a window therefore re-checks ITSELF -- nobody else may queue a
+@Do (CheckWindows ws)@ for it, and no other seat answering may drop it. #5798
+
+Deliberately NOT true of every initiation ask. Only damage windows hold anything, and a
+Forced ability in any other window (Rex's Curse on a would-be success, Dream Gate at the end
+of the phase) still wants the ordinary trailing re-check -- suppressing it there changes the
+flow of every Forced window ability in the game.
+-}
+holdsPendingWindowEffects :: Question Message -> Bool
+holdsPendingWindowEffects = any (\(_, _, effects) -> notNull effects) . pendingInitiations
+
+{- | Windows the queue still owes a check. A window's 'EndCheckWindow' can fire while one
+of its initiations is still in flight -- 'handleSkillTestNesting' glues the continuation
+behind 'EndSkillTestWindow', but not the window's close -- and that close depth-filters
+the recorded use away, so the trailing @Do (CheckWindows ws)@ re-derives a Forced ability
+that already initiated (Evil Past asked for its 2 horror twice, #5772).
+-}
+queuedWindowChecks :: HasQueue Message m => m [Window]
+queuedWindowChecks = fromQueue (concatMap go)
+ where
+  go = \case
+    Priority inner -> go inner
+    Retain inner -> go inner
+    MoveWithSkillTest inner -> go inner
+    MovedWithSkillTest _ inner -> go inner
+    Simultaneously inner -> concatMap go inner
+    Run inner -> concatMap go inner
+    CheckWindows ws -> ws
+    Do (CheckWindows ws) -> ws
+    ResolveWindowInitiations _ ws _ -> ws
+    _ -> []
+
+{- | Consume this initiation out of the queued 'ResolveWindowInitiations' marker and
+give the pending effects it was holding back to the queue.
+
+Removing the entry is what marks the initiation as done -- the recorded ability use
+cannot be relied on for that, because the continuation fires after the window has
+closed, where the use is depth-filtered away. The marker may already be glued to a test
+('MoveWithSkillTest'/'MovedWithSkillTest') or travelling in an ordinary transport
+wrapper; the rewrite preserves whatever carries it. Does nothing when no marker holds
+this initiation -- initiations outside a materialised queue keep their effects in the
+queue itself. #5743
+
+Where they go back depends on whether the marker still owes initiations. While others
+remain they resolve right behind this use, so each initiation resolves IN FULL before the
+next is offered (Caught in the Crossfire reduces each enemy's damage behind its own
+test). On the last one they go behind the marker instead: a window holding a Forced
+ability is worked through in two rounds, and the marker's @Do (CheckWindows ws)@ still
+owes the OPTIONAL reactions a look. Releasing there landed the damage first, so a
+reaction that changes the amount was ignored whenever the damaged entity also had a
+Forced trigger on the same window -- Nathaniel Cho's extra damage went missing against a
+Guardian Elder Thing (#5751).
+
+Either way they ride 'MoveWithSkillTest' so 'handleSkillTestNesting' keeps gluing them
+behind a nested test.
+-}
+releaseInitiationEffects
+  :: HasQueue Message m => InvestigatorId -> Ability -> [Window] -> m ()
+releaseInitiationEffects iid ability ws = pushAll . map MoveWithSkillTest =<< withQueue go
+ where
+  go [] = ([], [])
+  go (msg : rest) = case rewrite msg of
+    Just (msg', effects)
+      | exhausted msg' -> (msg' : map MoveWithSkillTest effects <> rest, [])
+      | otherwise -> (msg' : rest, effects)
+    Nothing -> let (rest', effects) = go rest in (msg : rest', effects)
+  exhausted = \case
+    Priority inner -> exhausted inner
+    Retain inner -> exhausted inner
+    MoveWithSkillTest inner -> exhausted inner
+    MovedWithSkillTest _ inner -> exhausted inner
+    ResolveWindowInitiations _ _ pending -> null pending
+    _ -> False
+  chosen (ability', ws', _) = ability' == ability && ws' == ws
+  rewrite = \case
+    Priority inner -> rewrap Priority inner
+    Retain inner -> rewrap Retain inner
+    MoveWithSkillTest inner -> rewrap MoveWithSkillTest inner
+    MovedWithSkillTest sid inner -> rewrap (MovedWithSkillTest sid) inner
+    ResolveWindowInitiations iid' initiationWindows pending
+      | iid == iid'
+      , any chosen pending ->
+          Just
+            ( ResolveWindowInitiations iid' initiationWindows (filter (not . chosen) pending)
+            , concat [effs | entry@(_, _, effs) <- pending, chosen entry]
+            )
+    _ -> Nothing
+  rewrap f inner = (\(inner', effects) -> (f inner', effects)) <$> rewrite inner
+
 createAssetAt :: MonadRandom m => Card -> Placement -> m (AssetId, Message)
 createAssetAt c placement = do
   assetId <- getRandom
@@ -734,3 +912,31 @@ createTreacheryAt c placement = do
 
 createTreacheryAt_ :: MonadRandom m => Card -> Placement -> m Message
 createTreacheryAt_ c placement = snd <$> createTreacheryAt c placement
+
+{- | The investigator an already-queued elimination is going to take out, if this
+message is one. X. qualified throughout, because "Arkham.Matcher" has window
+matchers by the same names.
+-}
+pendingElimination :: Message -> Maybe InvestigatorId
+pendingElimination = \case
+  X.InvestigatorDefeated _ iid -> Just iid
+  X.InvestigatorWhenDefeated _ iid -> Just iid
+  X.InvestigatorIsDefeated _ iid -> Just iid
+  X.InvestigatorKilled _ iid -> Just iid
+  X.InvestigatorWhenEliminated _ iid _ -> Just iid
+  X.InvestigatorEliminated iid -> Just iid
+  X.Resign iid -> Just iid
+  X.InvestigatorResigned iid -> Just iid
+  _ -> Nothing
+
+isPendingElimination :: Message -> Bool
+isPendingElimination = isJust . pendingElimination
+
+{- | Every investigator with an elimination still waiting in the queue.
+
+"Each investigator is defeated" queues one defeat per investigator, so the first
+one to resolve still sees the others as candidates for anything that asks who is
+left standing.
+-}
+getPendingEliminations :: HasQueue Message m => m [InvestigatorId]
+getPendingEliminations = mapMaybe (pendingElimination . stripQueueWrappers) <$> peekQueue

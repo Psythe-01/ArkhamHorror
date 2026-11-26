@@ -2,9 +2,10 @@ module Arkham.Helpers.Discover where
 
 import Arkham.Action qualified as Action
 import Arkham.Campaigns.TheScarletKeys.Concealed.Helpers (
+  ExposeRoute (..),
   ForExpose (..),
-  chooseExposeConcealedAt,
-  exposeConcealed,
+  chooseExposeConcealedAtVia,
+  exposeConcealedVia,
   getConcealedAt,
  )
 import Arkham.Classes.HasGame
@@ -42,7 +43,8 @@ getDiscoveredTotal iid d =
     Nothing -> pure 0
     Just lid -> do
       mods <- getModifiers iid
-      let additionalDiscovered = getSum $ fold [Sum x | d.isInvestigate == IsInvestigate, DiscoveredClues x <- mods]
+      let additionalDiscovered =
+            getSum $ fold [Sum x | takesInvestigateClueBonus d.isInvestigate, DiscoveredClues x <- mods]
       base <- total lid (d.count + additionalDiscovered)
       min base <$> field LocationClues lid
  where
@@ -55,26 +57,23 @@ getDiscoveredTotal iid d =
     mMax :: Maybe Int <- foldr getMaybeMax Nothing <$> getModifiers lid'
     pure $ maybe n (min n) mMax
 
-{- | Wrap the consequence of a successful investigation so the investigator may expose a concealed
-mini-card at the investigated location instead.
-
-Exposing replaces the standard effects of the action or ability that exposed it, so the choice has
-to be offered before those effects resolve. @Do (DiscoverClues …)@ keeps its own prompt for the
-other trigger --- /automatically/ discovering a clue --- but an investigation that discovers
-nothing never reaches it: an empty Divination, Burglary (2), Unearth the Ancients, or a treachery
-whose investigate ability just discards it. (#5387)
--}
 withExposeInsteadOfInvestigating
-  :: ReverseQueue m => InvestigatorId -> LocationId -> [Message] -> m [Message]
-withExposeInsteadOfInvestigating iid lid msgs = do
-  concealed <-
-    getCanExposeAt iid lid >>= \case
+  :: (ReverseQueue m, Sourceable source)
+  => InvestigatorId -> source -> LocationId -> [Message] -> m [Message]
+withExposeInsteadOfInvestigating iid (toSource -> source) lid msgs = do
+  mods <- getModifiers iid
+  -- riders are locations where we can discover additional clues, since the replacement
+  -- effect should cover the entire effect we can only expose one card
+  let riders = nub [olid | DiscoveredCluesAt olid _ <- mods, olid /= lid]
+  concealed <- concatForM (lid : riders) \lid' ->
+    getCanExposeAt iid source lid' >>= \case
       False -> pure []
-      True -> getConcealedAt (ForExpose $ toSource iid) lid
+      True -> getConcealedAt (ForExpose source) lid'
   if null concealed
     then pure msgs
     else evalQueueT $ chooseOneM iid do
-      labeledI "exposeConcealedCard" $ chooseTargetM iid concealed (exposeConcealed iid iid . (.id))
+      labeledI "exposeConcealedCard"
+        $ chooseTargetM iid concealed (exposeConcealedVia ExposedByDiscover iid source . (.id))
       labeledI "doNotExposeConcealed" $ pushAll msgs
 
 {- | Resolve a successful @Investigate@ at a location (regular or enemy-location).
@@ -112,8 +111,12 @@ resolveDiscoverCluesAt :: ReverseQueue m => LocationId -> InvestigatorId -> Disc
 resolveDiscoverCluesAt lid iid d = do
   mods <- getModifiers iid
 
-  let additionalDiscoveredAt = Map.fromListWith (<>) [(olid, Sum x) | DiscoveredCluesAt olid x <- mods, olid /= lid]
-  let additionalDiscovered = getSum $ fold [Sum x | d.isInvestigate == IsInvestigate, DiscoveredClues x <- mods]
+  -- See the note in "Arkham.Investigator.Runner": the bonuses belong to the
+  -- investigate action's own discovery alone (#6043).
+  let takesBonus = takesInvestigateClueBonus d.isInvestigate
+  let additionalDiscoveredAt =
+        Map.fromListWith (<>) [(olid, Sum x) | takesBonus, DiscoveredCluesAt olid x <- mods, olid /= lid]
+  let additionalDiscovered = getSum $ fold [Sum x | takesBonus, DiscoveredClues x <- mods]
 
   let
     total lid' n = do
@@ -145,4 +148,4 @@ resolveDiscoverCluesAt lid iid d = do
     else do
       concealed <- getConcealedAt (ForExpose $ toSource iid) lid
       when (notNull concealed) do
-        chooseExposeConcealedAt iid iid (LocationWithId lid)
+        chooseExposeConcealedAtVia ExposedByDiscover iid iid (LocationWithId lid)

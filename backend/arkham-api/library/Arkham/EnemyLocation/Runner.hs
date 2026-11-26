@@ -32,7 +32,6 @@ import Arkham.Damage (DamageType (..))
 import Arkham.DamageEffect (DamageAssignment (..))
 import Arkham.Direction
 import Arkham.Discover (DiscoverLocation (DiscoverAtLocation))
-import Arkham.ForMovement (ForMovement (..))
 import Arkham.Helpers.Calculation (calculate)
 import Arkham.Helpers.Discover (
   resolveDiscoverCluesAt,
@@ -51,7 +50,6 @@ import Arkham.Location.Grid
 import Arkham.Matcher (
   InvestigatorMatcher (UneliminatedInvestigator, You),
   LocationMatcher (..),
-  accessibleTo,
   noModifier,
  )
 import Arkham.Message
@@ -69,9 +67,14 @@ import Data.Map.Strict qualified as Map
 asEnemyId :: EnemyLocationAttrs -> EnemyId
 asEnemyId = enemyLocationAsEnemyId . EnemyLocationId . toId
 
+{- | A fight/evade rider sets a target, which the behaviors wrap as
+@ProxyTarget (EnemyTarget eid) (AssetTarget ...)@. Look past it like
+'Arkham.Helpers.Enemy.isActionTarget' does, or nothing below fires (#5789).
+-}
 isEnemyTarget :: EnemyLocationAttrs -> Target -> Bool
-isEnemyTarget a target =
-  isTarget (EnemyId $ coerce $ unLocationId a.id) target || isTarget a target
+isEnemyTarget a target = isTarget (EnemyId $ coerce $ unLocationId a.id) t || isTarget a t
+ where
+  t = toProxyTarget target
 
 instance HasModifiersFor EnemyLocationAttrs where
   getModifiersFor a = do
@@ -99,7 +102,7 @@ instance HasAbilities EnemyLocationAttrs where
           a
           AbilityMove
           ( CanMoveTo (LocationWithId a.id)
-              <> OnLocation (IncludeEmptySpace $ accessibleTo ForMovement a)
+              <> AccessibleToYou (LocationWithId a.id)
               <> exists (You <> can.move <> noModifier (CannotEnter a.id))
           )
         $ ActionAbility #move Nothing (ActionCost 1)
@@ -138,18 +141,20 @@ instance RunMessage EnemyLocationAttrs where
       let clues = a.clues
       let (before, _, after) = frame $ Window.SuccessfullyInvestigateWithNoClues iid $ toId a
       option <-
-        withExposeInsteadOfInvestigating iid a.id
+        withExposeInsteadOfInvestigating iid source a.id
           $ [before | clues == 0]
           <> [ UpdateHistory iid (HistoryItem HistorySuccessfulInvestigations 1)
              , Successful (Action.Investigate, toTarget a) iid source (toTarget a) n
              ]
           <> [after | clues == 0]
+      lbl <- getInvestigateResultLabel source a
       push
         $ SkillTestResultOption
         $ SkillTestOption
-          { option = Label ("Discover Clue at " <> display (toName a)) option
+          { option = Label lbl option
           , kind = OriginalOptionKind
           , criteria = Nothing
+          , whenUnmet = Nothing
           }
       pure a
     -- Enemy-locations aren't regular Location entities, so the Location runner's
@@ -162,10 +167,48 @@ instance RunMessage EnemyLocationAttrs where
     Msg.DiscoverClues iid d | d.location == DiscoverAtLocation a.id -> do
       resolveDiscoverCluesAt a.id iid d
       pure a
+    -- Register as the ST.7 original option rather than pushing straight away, the
+    -- same as Arkham.Enemy.Runner. Pushing resolves the damage before
+    -- CollectSkillTestOptions, and leaves a PreOriginalOptionKind rider (Ice Pick
+    -- (3), Machete, Lie in Wait) with no original option to sit in front of, so
+    -- the collector drops it (#5820).
     PassedSkillTest iid (Just Action.Fight) source (Initiator target) _ n | isEnemyTarget a target -> do
-      Fight.pushSuccessfulAttack iid source (asEnemyId a) n
+      push
+        $ SkillTestResultOption
+        $ SkillTestOption
+          { option =
+              Label
+                ("Damage " <> display (toName a))
+                [ UpdateHistory iid (HistoryItem HistorySuccessfulAttacks 1)
+                , Successful (Action.Fight, toProxyTarget target) iid source (toActionTarget target) n
+                ]
+          , kind = OriginalOptionKind
+          , criteria = Nothing
+          , whenUnmet = Nothing
+          }
+      pure a
+    -- Only deal standard damage when the attack resolves against the enemy-location
+    -- itself. A rider is the action target and deals the damage its own way, which is
+    -- how Arkham.Enemy.Runner suppresses the standard damage for real enemies.
+    Successful (Action.Fight, _) iid source target _ | isEnemyTarget a target -> do
+      push $ InvestigatorDamageEnemy iid (asEnemyId a) source
       pure a
     PassedSkillTest iid (Just Action.Evade) source (Initiator target) _ n | isEnemyTarget a target -> do
+      push
+        $ SkillTestResultOption
+        $ SkillTestOption
+          { option =
+              Label
+                ("Evade " <> display (toName a))
+                [ UpdateHistory iid (HistoryItem HistorySuccessfulEvasions 1)
+                , Successful (Action.Evade, toProxyTarget target) iid source (toActionTarget target) n
+                ]
+          , kind = OriginalOptionKind
+          , criteria = Nothing
+          , whenUnmet = Nothing
+          }
+      pure a
+    Successful (Action.Evade, _) iid source target n | isEnemyTarget a target -> do
       Evade.pushSuccessfulEvade iid source (asEnemyId a) n
       pure a
     FailedSkillTest iid (Just Action.Fight) _ (Initiator target) _ _ | isEnemyTarget a target -> do
@@ -182,7 +225,13 @@ instance RunMessage EnemyLocationAttrs where
         $ EnemyAttack
         $ (enemyAttack (asEnemyId a) a iid) {attackType = RetaliateAttack}
       pure a
-    EnemyEvaded _ eid | eid == asEnemyId a -> pure $ a & exhaustedL .~ True
+    -- Mirror the enemy runner: without the would-batch and the when/after
+    -- EnemyEvaded windows, "after you evade an enemy" reactions (Rita Young,
+    -- Dirty Fighting) never see an enemy-location.
+    EnemyEvaded iid eid | eid == asEnemyId a -> do
+      Evade.pushEvadedWindows iid eid msg
+      pure a
+    Do (EnemyEvaded _ eid) | eid == asEnemyId a -> pure $ a & exhaustedL .~ True
     Exhaust ea | isEnemyTarget a ea.target -> pure $ a & exhaustedL .~ True
     ReadyExhausted | not a.defeated -> do
       when a.exhausted $ push $ Ready (toTarget a)
@@ -239,7 +288,9 @@ instance RunMessage EnemyLocationAttrs where
             SingleAttackTarget (InvestigatorTarget iid') -> [iid']
             MassiveAttackTargets ts -> [iid' | InvestigatorTarget iid' <- ts]
             _ -> []
-      pushAll [dmgMsg iid' | not details.cancelled, iid' <- targets]
+      pushAll
+        $ [m | not details.cancelled, m <- details.damageReplacement]
+        <> [dmgMsg iid' | not details.cancelled, iid' <- targets]
       pure a
     ForTarget target (CancelEachNext mCardId source [AttackMessage]) | isEnemyTarget a target -> do
       Lifted.checkWhen $ Window.CancelledOrIgnoredCardOrGameEffect source mCardId
@@ -266,7 +317,9 @@ instance RunMessage EnemyLocationAttrs where
       when (modifiedAmount > 0) do
         Damage.fireDamageWindows source (toTarget (asEnemyId a)) damageEffect modifiedAmount do
           push $ Msg.Damaged (EnemyTarget eid) da {damageAssignmentAmount = modifiedAmount}
-        push $ CheckDefeated source (toTarget a)
+          -- inside the body so the defeat resolves before the after-windows, like the
+          -- enemy runner's Damaged handler does, #5682
+          push $ CheckDefeated source (toTarget a)
       pure $ a & baseL . tokensL %~ addTokens Damage modifiedAmount
     HealDamage (EnemyTarget eid) source n | eid == asEnemyId a -> do
       let healAmount = min n (enemyLocationDamage a)
@@ -297,18 +350,21 @@ instance RunMessage EnemyLocationAttrs where
     Do (Msg.Defeated (EnemyTarget eid) _ source _) | eid == asEnemyId a -> do
       defeatedBy <- Defeat.classifyDefeat source (enemyLocationDamage a) <$> getModifiedHealth a
       miid <- getSourceController source
-      -- No disposal: an enemy-location doesn't discard itself. Removing it also removes
-      -- the location and relocates everyone standing on it, which is a consequence of
-      -- the defeat rather than part of it, so that waits for `After` below — otherwise
-      -- IfEnemyDefeated would resolve against a location that no longer exists and
-      -- matchers like Bounty's `EnemyWasAt YourLocation` could never match.
-      pushAll =<< Defeat.closeDefeat (asEnemyId a) defeatedBy miid []
+      -- The scenario hand-off IS this entity's disposal, so it goes in the same slot an
+      -- enemy's discard/victory does. Deferred to `After` it left the investigator on the
+      -- room they had just brought down for every `#after` reaction, so Grete Wagner read
+      -- "your location" as the doomed room, not the one she is relocated to (#5980).
+      -- `EnemyWasAt YourLocation` still matches the room, via `displacedYourLocation`.
+      pushAll
+        =<< Defeat.closeDefeat
+          (asEnemyId a)
+          defeatedBy
+          miid
+          [Msg.EnemyLocationDefeated a.id (toCardId a) source (setToList $ toTraits (toCardDef a))]
       -- Defeated as of here, matching Arkham.Enemy.Runner: a `CheckDefeated` that arrives
       -- while the defeat is still resolving must not restart it (issue #5242).
       pure $ a & defeatedL .~ True
-    After (Msg.Defeated (EnemyTarget eid) _ source _) | eid == asEnemyId a -> do
-      push $ Msg.EnemyLocationDefeated a.id (toCardId a) source (setToList $ toTraits (toCardDef a))
-      pure $ a & defeatedL .~ True
+    After (Msg.Defeated (EnemyTarget eid) _ _ _) | eid == asEnemyId a -> pure $ a & defeatedL .~ True
     -- Hand off to the scenario, which relocates what was here and removes the location
     -- per the enemy-location defeat rules.
     Msg.EnemyLocationDefeated lid _ _ _ | lid == a.id -> do

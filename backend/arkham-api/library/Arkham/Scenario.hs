@@ -13,7 +13,7 @@ import Arkham.Deck qualified as Deck
 import Arkham.Difficulty
 import Arkham.EncounterSet (EncounterSet)
 import Arkham.EncounterSet qualified as EncounterSet
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.ChaosBag
 import Arkham.Helpers.ChaosToken
 import Arkham.Helpers.Cost
@@ -42,7 +42,7 @@ import Arkham.Scenario.Runner
 import Arkham.Scenario.Scenarios
 import Arkham.Slot
 import Arkham.Tarot
-import Arkham.Treachery.Cards qualified as Treacheries
+import Arkham.Treachery.CardDefs.ReturnTo qualified as Treacheries
 import Arkham.UltimatumsAndBoons (runUltimatumsAndBoonsMessage)
 import Arkham.Window (duringTurnWindow, mkWhen)
 import Arkham.Window qualified as Window
@@ -294,7 +294,11 @@ instance RunMessage Scenario where
             player <- getPlayer investigator
             choices <- for cards \c -> do
               enabled <- costModifier source investigator (ReduceCostOf (Matcher.CardWithId $ toCardId c) 2)
-              pure $ targetLabel c [enabled, PayCardCost investigator c [duringTurnWindow investigator]]
+              -- playCardPayingCostMessages, not a bare PayCardCost: the bare message opens
+              -- no PlayCard window, so "when/after you play a card" reactions never see
+              -- this play (#5998)
+              playMsgs <- playCardPayingCostMessages investigator c [duringTurnWindow investigator]
+              pure $ targetLabel c (enabled : playMsgs)
 
             pure $ Just $ chooseOne player $ Label "$label.doNotPlayAsset" [] : choices
           pushAll msgs
@@ -515,9 +519,9 @@ instance RunMessage Scenario where
           if not $ attr scenarioInResolution x
             then do
               addToVictoryMsgs <- Lifted.capture do
-                -- also clean up victory enemies
-                select (Matcher.OutOfPlayEnemy RemovedZone Matcher.EnemyWithVictory)
-                  >>= traverse_ Lifted.addToVictoryIfNeeded
+                Lifted.doNow \case
+                  Do (AddToVictory _ (EnemyTarget _)) -> True
+                  _ -> False
 
               -- We want to empty the queue for triggering a resolution
               clearQueue
@@ -548,6 +552,10 @@ instance HasChaosTokenValue Scenario where
             pure
               $ ChaosTokenValue chaosTokenFace
               $ if count (== #frost) revealed == 2 then AutoFailModifier else NegativeModifier 1
+          -- Children of Blood, additional rules: every {blood} is "-1. Reveal
+          -- another token."; what happens to the token afterwards is up to
+          -- whatever card or campaign is defining it.
+          BloodToken -> pure $ ChaosTokenValue chaosTokenFace (NegativeModifier 1)
           -- Circus Ex Mortis guide p1: the moon token's printed value is 0; its
           -- seal-and-reveal-another effect is handled at ResolveChaosToken.
           CustomToken _ -> pure $ ChaosTokenValue chaosTokenFace NoModifier
@@ -558,8 +566,6 @@ lookupScenario scenarioId =
   case lookup (unScenarioId scenarioId) allScenarios of
     Nothing -> error $ "Unknown scenario: " <> show scenarioId
     Just (SomeScenario f) -> Scenario . f
-
-data SomeScenario = forall a. IsScenario a => SomeScenario (Difficulty -> a)
 
 scenarioCard :: CardCode -> Name -> EncounterSet -> CardDef
 scenarioCard cCode name ecSet =
@@ -588,169 +594,22 @@ homebrewScenarios :: Map CardCode SomeScenario
 homebrewScenarios = mapFromList [(c, SomeScenario f) | (c, HomebrewScenario _ f) <- Registry.scenarios]
 
 allScenarios :: Map CardCode SomeScenario
-allScenarios =
-  (homebrewScenarios <>)
-    $ mapFromList
-      [ ("01104", SomeScenario theGathering)
-      , ("01120", SomeScenario theMidnightMasks)
-      , ("01142", SomeScenario theDevourerBelow)
-      , ("02041", SomeScenario extracurricularActivity)
-      , ("02062", SomeScenario theHouseAlwaysWins)
-      , ("02118", SomeScenario theMiskatonicMuseum)
-      , ("02159", SomeScenario theEssexCountyExpress)
-      , ("02195", SomeScenario bloodOnTheAltar)
-      , ("02236", SomeScenario undimensionedAndUnseen)
-      , ("02274", SomeScenario whereDoomAwaits)
-      , ("02311", SomeScenario lostInTimeAndSpace)
-      , ("03043", SomeScenario curtainCall)
-      , ("03061", SomeScenario theLastKing)
-      , ("03120", SomeScenario echoesOfThePast)
-      , ("03159", SomeScenario theUnspeakableOath)
-      , ("03200", SomeScenario aPhantomOfTruth)
-      , ("03240", SomeScenario thePallidMask)
-      , ("03274", SomeScenario blackStarsRise)
-      , ("03316", SomeScenario dimCarcosa)
-      , ("04043", SomeScenario theUntamedWilds)
-      , ("04054", SomeScenario theDoomOfEztli)
-      , ("04113", SomeScenario threadsOfFate)
-      , ("04161", SomeScenario theBoundaryBeyond)
-      , ("04205", SomeScenario heartOfTheElders)
-      , ("04205a", SomeScenario heartOfTheEldersPart1)
-      , ("04205b", SomeScenario heartOfTheEldersPart2)
-      , ("04237", SomeScenario theCityOfArchives)
-      , ("04277", SomeScenario theDepthsOfYoth)
-      , ("04314", SomeScenario shatteredAeons)
-      , ("04344", SomeScenario turnBackTime)
-      , ("05043", SomeScenario disappearanceAtTheTwilightEstate)
-      , ("05050", SomeScenario theWitchingHour)
-      , ("05065", SomeScenario atDeathsDoorstep)
-      , ("05120", SomeScenario theSecretName)
-      , ("05161", SomeScenario theWagesOfSin)
-      , ("05197", SomeScenario forTheGreaterGood)
-      , ("05238", SomeScenario unionAndDisillusion)
-      , ("05284", SomeScenario inTheClutchesOfChaos)
-      , ("05325", SomeScenario beforeTheBlackThrone)
-      , ("06039", SomeScenario beyondTheGatesOfSleep)
-      , ("06063", SomeScenario wakingNightmare)
-      , ("06119", SomeScenario theSearchForKadath)
-      , ("06168", SomeScenario aThousandShapesOfHorror)
-      , ("06206", SomeScenario darkSideOfTheMoon)
-      , ("06247", SomeScenario pointOfNoReturn)
-      , ("06286", SomeScenario whereTheGodsDwell)
-      , ("06333", SomeScenario weaverOfTheCosmos)
-      , ("07041", SomeScenario thePitOfDespair)
-      , ("07056", SomeScenario theVanishingOfElinaHarper)
-      , ("07123", SomeScenario inTooDeep)
-      , ("07163", SomeScenario devilReef)
-      , ("07198", SomeScenario horrorInHighGear)
-      , ("07231", SomeScenario aLightInTheFog)
-      , ("07274", SomeScenario theLairOfDagon)
-      , ("07311", SomeScenario intoTheMaelstrom)
-      , ("08501a", SomeScenario iceAndDeathPart1)
-      , ("08501b", SomeScenario iceAndDeathPart2)
-      , ("08501c", SomeScenario iceAndDeathPart3)
-      , ("08549", SomeScenario fatalMirage)
-      , ("08596", SomeScenario toTheForbiddenPeaks)
-      , ("08621", SomeScenario cityOfTheElderThings)
-      , ("08648", SomeScenario theHeartOfMadnessPart1)
-      , ("08648a", SomeScenario theHeartOfMadnessPart1)
-      , ("08648b", SomeScenario theHeartOfMadnessPart2)
-      , ("09501", SomeScenario riddlesAndRain)
-      , ("09520", SomeScenario deadHeat)
-      , ("09545", SomeScenario sanguineShadows)
-      , ("09566", SomeScenario dealingsInTheDark)
-      , ("09591", SomeScenario dancingMad)
-      , ("09609", SomeScenario onThinIce)
-      , ("09635", SomeScenario dogsOfWar)
-      , ("09660", SomeScenario shadesOfSuffering)
-      , ("09681", SomeScenario withoutATrace)
-      , ("09694", SomeScenario congressOfTheKeys)
-      , ("10501", SomeScenario writtenInRock)
-      , ("10502", SomeScenario writtenInRock) -- duplicated for card view
-      , ("10523", SomeScenario hemlockHouse)
-      , ("10549", SomeScenario theSilentHeath)
-      , ("10569", SomeScenario theLostSister)
-      , ("10588", SomeScenario theThingInTheDepths)
-      , ("10605", SomeScenario theTwistedHollow)
-      , ("10626", SomeScenario theLongestNight)
-      , ("10651", SomeScenario fateOfTheVale)
-      , ("10677a", SomeScenario preludeDawnOfTheSecondDay)
-      , ("10679a", SomeScenario preludeDawnOfTheFinalDay)
-      , ("10679b", SomeScenario preludeTheFinalEvening)
-      , ("10704", SomeScenario preludeWelcomeToHemlockVale)
-      , ("50011", SomeScenario returnToTheGathering)
-      , ("50025", SomeScenario returnToTheMidnightMasks)
-      , ("50032", SomeScenario returnToTheDevourerBelow)
-      , ("51012", SomeScenario returnToExtracurricularActivities)
-      , ("51015", SomeScenario returnToTheHouseAlwaysWins)
-      , ("51020", SomeScenario returnToTheMiskatonicMuseum)
-      , ("51025", SomeScenario returnToTheEssexCountyExpress)
-      , ("51032", SomeScenario returnToBloodOnTheAltar)
-      , ("51041", SomeScenario returnToUndimensionedAndUnseen)
-      , ("51047", SomeScenario returnToWhereDoomAwaits)
-      , ("51053", SomeScenario returnToLostInTimeAndSpace)
-      , ("52014", SomeScenario returnToCurtainCall)
-      , ("52021", SomeScenario returnToTheLastKing)
-      , ("52028", SomeScenario returnToEchoesOfThePast)
-      , ("52034", SomeScenario returnToTheUnspeakableOath)
-      , ("52040", SomeScenario returnToAPhantomOfTruth)
-      , ("52048", SomeScenario returnToThePallidMask)
-      , ("52054", SomeScenario returnToBlackStarsRise)
-      , ("52059", SomeScenario returnToDimCarcosa)
-      , ("53016", SomeScenario returnToTheUntamedWilds)
-      , ("53017", SomeScenario returnToTheDoomOfEztli)
-      , ("53028", SomeScenario returnToThreadsOfFate)
-      , ("53038", SomeScenario returnToTheBoundaryBeyond)
-      , ("53045", SomeScenario returnToHeartOfTheEldersPart1)
-      , ("53048", SomeScenario returnToHeartOfTheEldersPart2)
-      , ("53053", SomeScenario returnToTheCityOfArchives)
-      , ("53059", SomeScenario returnToTheDepthsOfYoth)
-      , ("53061", SomeScenario returnToShatteredAeons)
-      , ("53066", SomeScenario returnToTurnBackTime)
-      , ("54016", SomeScenario returnToDisappearanceAtTheTwilightEstate)
-      , ("54017", SomeScenario returnToTheWitchingHour)
-      , ("54024", SomeScenario returnToAtDeathsDoorstep)
-      , ("54029", SomeScenario returnToTheSecretName)
-      , ("54034", SomeScenario returnToTheWagesOfSin)
-      , ("54042", SomeScenario returnToForTheGreaterGood)
-      , ("54046", SomeScenario returnToUnionAndDisillusion)
-      , ("54049", SomeScenario returnToInTheClutchesOfChaos)
-      , ("54056", SomeScenario returnToBeforeTheBlackThrone)
-      , ("71001", SomeScenario theMidwinterGala)
-      , ("72001", SomeScenario filmFatale)
-      , ("81001", SomeScenario curseOfTheRougarou)
-      , ("82001", SomeScenario carnevaleOfHorrors)
-      , ("83001", SomeScenario theEternalSlumber)
-      , ("83016", SomeScenario theNightsUsurper)
-      , ("85001", SomeScenario theBlobThatAteEverything)
-      , ("86001", SomeScenario warOfTheOuterGods)
-      , ("87001", SomeScenario machinationsThroughTime)
-      , ("70001", SomeScenario theLabyrinthsOfLunacy)
-      , ("84001", SomeScenario murderAtTheExcelsiorHotel)
-      , ("88001", SomeScenario fortuneAndFolly)
-      , ("88001b", SomeScenario fortuneAndFollyPart2)
-      , ("12105", SomeScenario spreadingFlames)
-      , ("12133", SomeScenario smokeAndMirrors)
-      , ("12168", SomeScenario queenOfAsh)
-      , ("11501", SomeScenario oneLastJob)
-      , ("11517", SomeScenario theWesternWall)
-      , ("11536", SomeScenario theDrownedQuarter)
-      , ("11553", SomeScenario theApiary)
-      , ("11587", SomeScenario theGrandVault)
-      , ("11612", SomeScenario courtOfTheAncients)
-      , ("11639", SomeScenario obsidianCanyons)
-      , ("11673", SomeScenario sepulchreOfTheSleeper)
-      , ("11682", SomeScenario theDoomOfArkhamPartI)
-      , ("11688a", SomeScenario theDoomOfArkhamPartII)
-      , ("90032", SomeScenario byTheBook)
-      , ("90011", SomeScenario allOrNothing)
-      , ("90020", SomeScenario badBlood)
-      , ("90054", SomeScenario laidToRest)
-      , ("90094", SomeScenario enthrallingEncore)
-      , ("90004", SomeScenario readOrDie)
-      , ("90041", SomeScenario redTideRising)
-      , ("90065", SomeScenario relicsOfThePast)
+allScenarios = (homebrewScenarios <>) $ derived <> aliased
+ where
+  derived :: Map CardCode SomeScenario
+  derived = mapFrom someScenarioCardCode allScenarioBuilders
+  aliased =
+    mapFromList
+      [ (alias, scenario')
+      | (alias, canonical) <- scenarioCardCodeAliases
+      , Just scenario' <- [lookup canonical derived]
       ]
+
+{- | A couple of scenarios answer to a second card code as well as the one their
+attrs carry, so those extra keys cannot be derived from the builder.
+-}
+scenarioCardCodeAliases :: [(CardCode, CardCode)]
+scenarioCardCodeAliases = [("08648", "08648a"), ("10502", "10501")]
 
 scenarioEncounterSets :: Map CardCode EncounterSet
 scenarioEncounterSets =
@@ -883,6 +742,7 @@ scenarioEncounterSets =
       , ("54056", EncounterSet.ReturnToBeforeTheBlackThrone)
       , ("71001", EncounterSet.TheMidwinterGala)
       , ("72001", EncounterSet.FilmFatale)
+      , ("73001", EncounterSet.TracesToNowhere)
       , ("81001", EncounterSet.CurseOfTheRougarou)
       , ("82001", EncounterSet.CarnevaleOfHorrors)
       , ("83001", EncounterSet.TheEternalSlumber)
@@ -897,6 +757,9 @@ scenarioEncounterSets =
       , ("12105", EncounterSet.SpreadingFlames)
       , ("12133", EncounterSet.SmokeAndMirrors)
       , ("12168", EncounterSet.QueenOfAsh)
+      , ("13001", EncounterSet.RiverOfBlood)
+      , ("13031", EncounterSet.NewHorizons)
+      , ("13068", EncounterSet.BloodMoney)
       , ("11501", EncounterSet.OneLastJob)
       , ("11517", EncounterSet.TheWesternWall)
       , ("11536", EncounterSet.TheDrownedQuarter)

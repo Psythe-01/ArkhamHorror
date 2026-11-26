@@ -9,6 +9,8 @@ import Arkham.Id as X
 import Arkham.Location.Helpers as X (adjacentLocations, connectsToAdjacent)
 import Arkham.Message as X (
   pattern AbilityIsSkillTest,
+  pattern AddChaosToken,
+  pattern AddChaosTokenForGame,
   pattern AfterEnemyAttack,
   pattern AfterEvadeEnemy,
   pattern AfterRevealChaosTokens,
@@ -247,6 +249,7 @@ import Arkham.Location.Runner as X (
   getLeadPlayer,
   getLocationMetaDefault,
   getSetAsideCard,
+  getSetAsideCardMaybe,
   globalMetaL,
   investigateSkillL,
   is,
@@ -268,6 +271,7 @@ import Arkham.Location.Runner as X (
   veiled1,
   withDrawCardUnderneathAction,
   withResignAction,
+  withSetAsideCard,
   withXShroud,
   pattern FailedThisSkillTest,
   pattern FailedThisSkillTestBy,
@@ -306,7 +310,7 @@ blockedWhen
   => LocationAttrs -> m Bool -> m ()
 blockedWhen attrs body = do
   cond <- body
-  when cond $ modifySelf attrs [Blocked]
+  modifySelfWhen attrs cond [Blocked]
 
 blockedUnless
   :: (HasGame m, MonadWriter (MonoidalMap Target [Modifier]) m)

@@ -1,9 +1,8 @@
-{-# OPTIONS_GHC -Wno-unused-record-wildcards -Wno-unused-imports -Wno-unused-matches -Wno-missing-signatures -Wno-orphans #-}
 {-# LANGUAGE TypeAbstractions #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
+{-# OPTIONS_GHC -Wno-unused-record-wildcards -Wno-unused-imports -Wno-unused-matches -Wno-missing-signatures -Wno-orphans #-}
 
 module Arkham.Investigator.Runner.Movement where
-
 
 import Arkham.Ability as X hiding (PaidCost)
 import Arkham.ChaosToken as X
@@ -31,7 +30,6 @@ import Arkham.Action (Action)
 import Arkham.Action qualified as Action
 import Arkham.Action.Additional
 import Arkham.Actions (actionsToList)
-import Arkham.Asset.Cards qualified as Assets
 import Arkham.Asset.Types (Field (..))
 import Arkham.Campaign.Option
 import Arkham.CampaignLog
@@ -56,7 +54,7 @@ import Arkham.Event.Types (Field (..))
 import Arkham.Fight.Types
 import {-# SOURCE #-} Arkham.Game (asIfTurn, withoutCanModifiers)
 import Arkham.Game.Settings (settingsStrictAsIfAt)
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers
 import Arkham.Helpers.Ability (
   getAbilityLimit,
@@ -86,8 +84,10 @@ import Arkham.Helpers.Discover
 import Arkham.Helpers.Enemy (canEnterLocation, getModifiedKeywords)
 import Arkham.Helpers.Game (withAlteredGame)
 import Arkham.Helpers.Location (
+  getCanForcedStepTo,
   getCanMoveTo,
   getCanMoveToMatchingLocations,
+  getCanStepTo,
   isDiscoveringLastClue,
   withLocationOf,
  )
@@ -120,12 +120,12 @@ import Arkham.History
 import Arkham.I18n (countVar, ikey', withI18n)
 import Arkham.Investigate.Types
 import {-# SOURCE #-} Arkham.Investigator
+import Arkham.Investigator.Runner.Damage
 import Arkham.Investigator.Types qualified as Attrs
 import Arkham.Key
 import Arkham.Keyword (Keyword (Starting))
 import Arkham.Location.Types (Field (..))
 import Arkham.Matcher (
-  basic,
   AssetMatcher (..),
   CardMatcher (..),
   EnemyMatcher (..),
@@ -140,6 +140,7 @@ import Arkham.Matcher (
   assetControlledBy,
   assetIs,
   at_,
+  basic,
   cardIs,
   colocatedWith,
   enemyEngagedWith,
@@ -154,13 +155,12 @@ import Arkham.Message qualified as Msg
 import Arkham.Message.Lifted (obtainCard, takeControlOfAsset)
 import Arkham.Message.Lifted qualified as Lifted
 import Arkham.Message.Lifted.Choose qualified as Choose
-import Arkham.Message.Lifted.Move (moveTo, moveToEdit)
+import Arkham.Message.Lifted.Move (mandatoryMoveTo, moveTo, moveToEdit)
 import Arkham.Modifier
 import Arkham.Modifier qualified as Modifier
 import Arkham.Movement
 import Arkham.Phase
 import Arkham.Placement
-import Arkham.Plural
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.ScenarioLogKey
@@ -172,7 +172,6 @@ import Arkham.Slot
 import Arkham.Timing qualified as Timing
 import Arkham.Token
 import Arkham.Token qualified as Token
-import Arkham.Treachery.Cards qualified as Treacheries
 import Arkham.Window (Window (..), defaultWindows, mkAfter, mkWhen, mkWindow, primaryWindowTarget)
 import Arkham.Window qualified as Window
 import Arkham.Zone qualified as Zone
@@ -184,9 +183,8 @@ import Data.Map.Strict qualified as Map
 import Data.Monoid
 import Data.Set qualified as Set
 import Data.UUID (nil)
-import Arkham.Investigator.Runner.Damage
 
-handleMoveAction a@InvestigatorAttrs{..} iid lid cost = do
+handleMoveAction a@InvestigatorAttrs {..} iid lid cost = do
   beforeWindowMsg <- checkWindows [mkWhen (Window.PerformAction iid #move)]
   afterWindowMsg <- checkWindows [mkAfter (Window.PerformAction iid #move)]
   pushAll
@@ -201,7 +199,7 @@ handleMoveAction a@InvestigatorAttrs{..} iid lid cost = do
   movement <- move iid iid lid
   pure $ a & movementL ?~ movement
 
-handleMoveActionV2 a@InvestigatorAttrs{..} iid lid = do
+handleMoveActionV2 a@InvestigatorAttrs {..} iid lid = do
   from <- fromMaybe (LocationId nil) <$> field InvestigatorLocation iid
   afterWindowMsg <- Helpers.checkWindows [mkAfter $ Window.MoveAction iid from lid]
   mods <- getModifiers iid
@@ -215,7 +213,7 @@ handleMoveActionV2 a@InvestigatorAttrs{..} iid lid = do
   push afterWindowMsg
   pure a
 
-handleMove a@InvestigatorAttrs{..} movement = do
+handleMove a@InvestigatorAttrs {..} movement = do
   scenarioEffect <- sourceMatches movement.source SourceIsScenarioCardEffect
   canMove <-
     withoutModifiers a $ CannotMove
@@ -225,10 +223,14 @@ handleMove a@InvestigatorAttrs{..} movement = do
     case moveDestination movement of
       ToLocationMatching matcher -> do
         lids <- getCanMoveToMatchingLocations investigatorId (moveSource movement) matcher
-        player <- getPlayer investigatorId
-        push
-          $ chooseOrRunOne player
-          $ [targetLabel lid [Move $ movement {moveDestination = ToLocation lid}] | lid <- lids]
+        -- The only match can be the location you are already at (Salem Gaol's
+        -- haunted ability while you stand in Keziah's Room), which this query
+        -- excludes. A move with nowhere to go is a no-op, not a crash. See #5483.
+        unless (null lids) do
+          player <- getPlayer investigatorId
+          push
+            $ chooseOrRunOne player
+            $ [targetLabel lid [Move $ movement {moveDestination = ToLocation lid}] | lid <- lids]
       ToLocation destinationLocationId -> do
         batchId <- getRandom
 
@@ -292,6 +294,11 @@ handleMove a@InvestigatorAttrs{..} movement = do
                     mods' <- getModifiers lid
                     pure $ mconcat [c | AdditionalCostToLeave c <- mods']
                   else pure mempty
+
+            let moveCosts =
+                  if movePayAdditionalCosts movement
+                    then mconcat [c | AdditionalCostToMove c <- imods]
+                    else mempty
 
             enterCosts <- do
               if movePayAdditionalCosts movement
@@ -361,18 +368,39 @@ handleMove a@InvestigatorAttrs{..} movement = do
                   <> maybeToList mRunAfterLeaving
               innerMsgs =
                 [MoveFrom source iid fromLocationId | fromLocationId <- maybeToList mFromLocation]
-                  <> [runWhenEntering, runAtIfEntering, PayAdditionalCost iid batchId enterCosts]
+                  -- Enter costs are paid before the entering windows fire, so a cost
+                  -- that redirects the move (Lost the Trail) has already retargeted the
+                  -- movement by the time "when you would enter" is offered.
+                  <> [PayAdditionalCost iid batchId enterCosts, runWhenEntering, runAtIfEntering]
                   <> if hasSkillTestCost enterCosts
                     then [MoveWithSkillTest (WhenCanMove iid postEnterMsgs)]
                     else postEnterMsgs
               whenCanMoveMsg = WhenCanMove iid innerMsgs
               wrapLeave = if hasSkillTestCost leaveCosts then MoveWithSkillTest else id
-            pushBatched batchId
-              $ maybeToList mRunWouldMove
-              <> maybeToList mRunWhenLeaving
-              <> maybeToList mRunAtIfLeaving
-              <> [PayAdditionalCost iid batchId leaveCosts]
-            push (wrapLeave whenCanMoveMsg)
+              wrapMove = if hasSkillTestCost moveCosts then MoveWithSkillTest else id
+              moveBatch =
+                Would batchId
+                  $ maybeToList mRunWouldMove
+                  <> maybeToList mRunWhenLeaving
+                  <> maybeToList mRunAtIfLeaving
+                  <> [PayAdditionalCost iid batchId leaveCosts]
+            -- An enter cost that cannot be paid is not a move. The enter cost and
+            -- everything after it are plain messages inside whenCanMoveMsg, not part
+            -- of the batch, so the `IgnoreBatch` that ActiveCost falls back to when
+            -- the cost is unaffordable cancels nothing and the investigator used to
+            -- enter for free. See #5894.
+            canPayToEnter <- getCanAffordCost iid source [#move] [] enterCosts
+
+            when canPayToEnter do
+              -- An additional cost to move is a cost of the move itself, so it is paid
+              -- before the would-move and leaving windows; cancelling the move while
+              -- paying it keeps those windows from firing at all.
+              if moveCosts == Cost.Free
+                then push moveBatch
+                else do
+                  push $ PayAdditionalCost iid batchId moveCosts
+                  push $ wrapMove $ WhenCanMove iid [moveBatch]
+              push $ wrapMove (wrapLeave whenCanMoveMsg)
           Place -> do
             -- like Direct, but no moves windows and no costs
 
@@ -410,10 +438,29 @@ handleWhenCanMove a@InvestigatorAttrs {..} iid msgs = do
   mods <- getModifiers iid
   for_ investigatorMovement \movement -> do
     let canMove = none (`elem` mods) [CannotMove, CancelMovement movement.id]
-    when (canMove || not movement.cancelable) $ pushAll msgs
+    -- A 'ConnectsToSelfWhenIsolated' move onto the location you already occupy only
+    -- exists so a reaction can retarget it, and the destination is read live here,
+    -- after the would-move window. Still pointing at the origin means nothing
+    -- retargeted it, and a move with nowhere to go is a no-op -- resolving it would
+    -- fire the leaving and entering windows for a location never left (Night of
+    -- Fire's Cramped Passage places a clue on every entry).
+    unredirected <- isUnredirectedSelfMove iid movement
+    when ((canMove || not movement.cancelable) && not unredirected) $ pushAll msgs
   pure a
 
-handleMoveAllTo a@InvestigatorAttrs{..} source lid = do
+{- | Whether @movement@ is a self-destination move that only
+'ConnectsToSelfWhenIsolated' made legal and that nothing has retargeted. False for
+every move on a board without that modifier.
+-}
+isUnredirectedSelfMove :: HasGame m => InvestigatorId -> Movement -> m Bool
+isUnredirectedSelfMove iid movement = case movement.destination of
+  ToLocation lid ->
+    field InvestigatorLocation iid >>= \case
+      Just current | current == lid -> elem ConnectsToSelfWhenIsolated <$> getModifiers lid
+      _ -> pure False
+  ToLocationMatching _ -> pure False
+
+handleMoveAllTo a@InvestigatorAttrs {..} source lid = do
   moveToEdit source investigatorId lid \m ->
     m
       { moveMeans = Place
@@ -422,55 +469,80 @@ handleMoveAllTo a@InvestigatorAttrs{..} source lid = do
       }
   pure a
 
-handleMoveToward a@InvestigatorAttrs{..} target locationMatcher = do
+handleMoveToward a target locationMatcher = handleMoveTowardWith True a target locationMatcher
+
+{- | 'handleMoveToward' for a mandatory instruction. The additional costs to move, leave and
+enter are neither checked nor charged (Rules Reference, "Additional Costs"), so e.g. The
+Devil of the Depths' 2-action surcharge on entering an Ocean location cannot stop Call of
+the Sea's @Forced@ end-of-turn move. See #5968.
+-}
+handleForcedMoveToward a target locationMatcher = handleMoveTowardWith False a target locationMatcher
+
+handleMoveTowardWith payAdditionalCosts a@InvestigatorAttrs {..} target locationMatcher = do
   mods <- getModifiers investigatorId
   unless (CannotMove `elem` mods) do
     withLocationOf investigatorId \loc -> do
-      mlid <- selectOne locationMatcher
-      for_ mlid \lid -> when (lid /= loc) do
-        closestLocationIds <- select $ ClosestPathLocation loc lid
-        when (notNull closestLocationIds) do
-          Choose.chooseTargetM investigatorId closestLocationIds $ moveTo GameSource investigatorId
+      -- ClosestPathLocation is barrier-blind, so the path has to route around
+      -- a barrier rather than stall on it (#5955).
+      let closest =
+            if CanIgnoreBarriers `elem` mods then ClosestPathLocation else ClosestUnbarricadedPathLocation
+      let canStepTo = if payAdditionalCosts then getCanStepTo else getCanForcedStepTo
+      let takeStep = if payAdditionalCosts then moveTo else mandatoryMoveTo
+      destinations <- filter (/= loc) <$> select locationMatcher
+      steps <-
+        filterM (canStepTo investigatorId GameSource)
+          . nub
+          =<< concatMapM (select . closest loc) destinations
+      when (notNull steps) do
+        Choose.chooseTargetM investigatorId steps $ takeStep GameSource investigatorId
   pure a
 
-handleMoveUntil a@InvestigatorAttrs{..} lid target = do
+handleMoveUntil a@InvestigatorAttrs {..} lid target = do
   mods <- getModifiers investigatorId
   unless (CannotMove `elem` mods) do
     withLocationOf investigatorId \loc ->
       when (lid /= loc) do
-        closestLocationIds <- select $ ClosestPathLocation loc lid
-        when (notNull closestLocationIds) do
-          Choose.chooseTargetM investigatorId closestLocationIds \nextLid -> do
+        let closest =
+              if CanIgnoreBarriers `elem` mods then ClosestPathLocation else ClosestUnbarricadedPathLocation
+        closestLocationIds <- select $ closest loc lid
+        -- Each step along the path is a real move, so a location this
+        -- investigator cannot pay to enter is not a step we can offer (#5894).
+        steps <- filterM (getCanStepTo investigatorId GameSource) closestLocationIds
+        when (notNull steps) do
+          Choose.chooseTargetM investigatorId steps \nextLid -> do
             moveTo GameSource investigatorId nextLid
             push $ MoveUntil lid target
   pure a
 
-handleMoveTo a@InvestigatorAttrs{..} movement = do
+handleMoveTo a@InvestigatorAttrs {..} movement = do
   pushAll [ResolveMovement investigatorId, ResolvedMovement investigatorId movement.id]
   pure $ a & movementL ?~ movement
 
-handleSetMovement a@InvestigatorAttrs{..} iid movement = do
+handleSetMovement a@InvestigatorAttrs {..} iid movement = do
   pure $ a & movementL ?~ movement
 
-handleResolvedMovement a@InvestigatorAttrs{..} iid movementId = do
+handleResolvedMovement a@InvestigatorAttrs {..} iid movementId = do
   pure
     $ a
     & ( usedAbilitiesL
           %~ filter (\ab -> ab.limitType /= Just PerMove && ab.limitType /= Just (PerMovement movementId))
       )
 
-handleResolveMovement a@InvestigatorAttrs{..} iid msg = do
+-- An uncancelable move is the same exemption `handleMove` and
+-- `handleWhenCanMove` already honor; checking only `forced` here let a move
+-- that passed both of those silently drop its placement (Winchmore House).
+handleResolveMovement a@InvestigatorAttrs {..} iid msg = do
   mods <- getModifiers iid
   let
-    isForcedMove = maybe False (.forced) investigatorMovement
+    isExemptMove = maybe False (\movement -> movement.forced || not movement.cancelable) investigatorMovement
     canMove =
       none
         (`elem` mods)
         (CannotMove : [CancelMovement movement.id | movement <- maybeToList investigatorMovement])
-  when (canMove || isForcedMove) $ push $ Do msg
+  when (canMove || isExemptMove) $ push $ Do msg
   pure a
 
-handleDoResolveMovement a@InvestigatorAttrs{..} iid = do
+handleDoResolveMovement a@InvestigatorAttrs {..} iid = do
   case investigatorMovement of
     Nothing -> pure a
     Just movement -> case moveDestination movement of
@@ -529,8 +601,8 @@ handleDoResolveMovement a@InvestigatorAttrs{..} iid = do
           $ [DisengageEnemy iid eid | eid <- disengagers]
           <> [WhenWillEnterLocation iid lid]
           <> [ Simultaneously
-                $ Run [Do (WhenWillEnterLocation iid lid), EnterLocation iid lid]
-                : [EnemyEnteredFollowing iid eid lid | eid <- followers]
+                 $ Run [Do (WhenWillEnterLocation iid lid), EnterLocation iid lid (Just movement)]
+                 : [EnemyEnteredFollowing iid eid lid | eid <- followers]
              ]
           <> [After (MoveTo movement)]
 
@@ -559,31 +631,38 @@ handleDoResolveMovement a@InvestigatorAttrs{..} iid = do
           Helpers.checkWindows
             $ mkAfter (Window.Entering iid lid)
             : [mkAfter (Window.EnteringLocationWithEnemy iid lid) | enteredWithEnemy]
+        -- An enemy left standing where we were -- disengaged just above because it
+        -- could not follow, or disengaged by the effect that moved us (Gate Box,
+        -- Cat Burglar, On Wings of Darkness) -- is unengaged at a location that
+        -- still holds investigators, and nothing rechecked until `After (EndTurn _)`
+        -- (#5500). `iid` has not been re-placed yet, so this is the origin.
+        stayingBehind <- select $ colocatedWith iid <> NotInvestigator (InvestigatorWithId iid)
         pushAll $ moveAfter movement
           <> [afterMoveButBeforeEnemyEngagement | movement.means /= Place]
           <> [CheckEnemyEngagement iid | not movement.skipEngagement]
           <> [afterEntering]
+          <> map CheckEnemyEngagement stayingBehind
         pure $ a & movementL .~ Nothing
 
-handleDoWhenWillEnterLocation a@InvestigatorAttrs{..} iid lid = do
+handleDoWhenWillEnterLocation a@InvestigatorAttrs {..} iid lid = do
   let prevLoc = case investigatorPlacement of
         AtLocation l -> Just l
         _ -> Nothing
   pure $ a & placementL .~ AtLocation lid & previousLocationL .~ prevLoc
 
-handleSwapPlaces a@InvestigatorAttrs{..} aTarget newLocation = do
+handleSwapPlaces a@InvestigatorAttrs {..} aTarget newLocation = do
   push $ CheckEnemyEngagement a.id
   pure $ a & placementL .~ AtLocation newLocation
 
-handleSwapPlacesV2 a@InvestigatorAttrs{..} newLocation bTarget = do
+handleSwapPlacesV2 a@InvestigatorAttrs {..} newLocation bTarget = do
   push $ CheckEnemyEngagement a.id
   pure $ a & placementL .~ AtLocation newLocation
 
-handleRemovedLocation a@InvestigatorAttrs{..} lid = do
+handleRemovedLocation a@InvestigatorAttrs {..} lid = do
   -- needs to look at the "real" location not as if
   pure $ a & placementL .~ Unplaced
 
-handleDoPlaceInvestigator a@InvestigatorAttrs{..} iid placement = do
+handleDoPlaceInvestigator a@InvestigatorAttrs {..} iid placement = do
   when (placement == Unplaced) do
     enemies <- select $ enemyEngagedWith iid
     pushAll $ case investigatorLocation a of
@@ -594,4 +673,3 @@ handleDoPlaceInvestigator a@InvestigatorAttrs{..} iid placement = do
 
 investigatorLocation :: InvestigatorAttrs -> Maybe LocationId
 investigatorLocation a = preview _AtLocation a.placement
-

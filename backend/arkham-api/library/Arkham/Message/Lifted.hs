@@ -32,18 +32,31 @@ import Arkham.Discover as X (IsInvestigate (..))
 import Arkham.Discover qualified as Msg
 import Arkham.Draw.Types
 import Arkham.Effect.Builder
-import Arkham.Effect.Types (EffectBuilder (effectBuilderEffectId), Field (..))
+import Arkham.Effect.Types (
+  EffectBuilder (effectBuilderEffectId, effectBuilderSkillTest, effectBuilderWindow),
+  Field (..),
+ )
 import Arkham.Effect.Window
 import Arkham.EffectMetadata (EffectMetadata)
 import Arkham.Enemy.Creation
 import Arkham.Enemy.Helpers qualified as Msg
-import Arkham.Enemy.Types (Field (..))
+import Arkham.Enemy.Types (Enemy, Field (..))
 import Arkham.Evade
 import Arkham.Evade qualified as Evade
 import Arkham.Exhaust qualified as Exhaust
 import Arkham.Fight
 import Arkham.Fight qualified as Fight
-import {-# SOURCE #-} Arkham.GameEnv
+
+{- The vocabulary an ending needs to state its verdict, re-exported so every
+scenario and campaign that can end a game has it alongside 'gameOverWith' and
+friends.
+
+Only the types and 'plainly'. The note constants stay out: they read like
+ordinary prose, and three Circle Undone scenarios already bind
+@neverSeenOrHeardFromAgain@ as a local, which @-Werror=name-shadowing@ makes
+fatal. A scenario that needs one imports "Arkham.Game.Outcome" for it. -}
+import Arkham.Game.Outcome as X (Certainty (..), GameResult (..), Verdict (..), plainly)
+import Arkham.GameEnv
 import Arkham.Helpers.Act
 import Arkham.Helpers.Agenda
 import Arkham.Helpers.Campaign qualified as Msg
@@ -63,7 +76,7 @@ import Arkham.Helpers.Message.Discard qualified as HandDiscard
 import Arkham.Helpers.Modifiers qualified as Msg
 import Arkham.Helpers.Query
 import Arkham.Helpers.Ref (sourceToTarget)
-import Arkham.Helpers.Scenario (getEncounterDeckKey, getInResolution)
+import Arkham.Helpers.Scenario (getEncounterDeckKey, getInResolutionMaybe)
 import Arkham.Helpers.Shuffle qualified as Shuffle
 import Arkham.Helpers.SkillTest qualified as Msg
 import Arkham.Helpers.UI qualified as Msg
@@ -146,6 +159,35 @@ gainXp iid (toSource -> source) from xp = do
     let report = XpBreakdown [InvestigatorGainXp iid $ XpDetail XpFromCardEffect ("$" <> from) xp]
     push $ ReportXp report
     push $ GainXP iid source xp
+
+{- | Report a non-XP campaign counter (Yig's Fury, ...) into the current step's
+breakdown so the campaign log can show where it came from. @tally@ is the
+i18n key naming the counter, @from@ the i18n key or title naming the source.
+The plain forms are scenario-wide; the @...For@ forms attribute the counter to
+a single investigator.
+-}
+reportTally :: ReverseQueue m => Text -> Text -> Int -> m ()
+reportTally = tallyReport TallyGained Nothing
+
+reportTallyFor :: ReverseQueue m => InvestigatorId -> Text -> Text -> Int -> m ()
+reportTallyFor iid = tallyReport TallyGained (Just iid)
+
+reportTallyLost :: ReverseQueue m => Text -> Text -> Int -> m ()
+reportTallyLost = tallyReport TallyLost Nothing
+
+reportTallyLostFor :: ReverseQueue m => InvestigatorId -> Text -> Text -> Int -> m ()
+reportTallyLostFor iid = tallyReport TallyLost (Just iid)
+
+tallyReport
+  :: ReverseQueue m
+  => (Text -> Maybe InvestigatorId -> XpDetail -> XpEntry)
+  -> Maybe InvestigatorId
+  -> Text
+  -> Text
+  -> Int
+  -> m ()
+tallyReport entry mOwner tally from n =
+  push $ ReportXp $ XpBreakdown [entry tally mOwner $ XpDetail XpFromCardEffect from n]
 
 allGainXpEdit'
   :: (ReverseQueue m, Sourceable source)
@@ -316,7 +358,7 @@ killRemaining (toSource -> source) = do
   remaining <- select UneliminatedInvestigator
   resigned <- select ResignedInvestigator
   for_ remaining $ kill source
-  gameOverIf (null resigned)
+  when (null resigned) gameOverLost
   pure remaining
 
 addCampaignCardToDeck
@@ -325,8 +367,18 @@ addCampaignCardToDeck
   -> ShuffleIn
   -> card
   -> m ()
-addCampaignCardToDeck investigator shouldShuffleIn card = do
-  push . Msg.AddCampaignCardToDeck (asId investigator) shouldShuffleIn =<< fetchCard card
+addCampaignCardToDeck investigator shouldShuffleIn card = void $ addCampaignCardToDeckCapture investigator shouldShuffleIn card
+
+addCampaignCardToDeckCapture
+  :: (AsId investigator, IdOf investigator ~ InvestigatorId, ReverseQueue m, FetchCard card)
+  => investigator
+  -> ShuffleIn
+  -> card
+  -> m Card
+addCampaignCardToDeckCapture investigator shouldShuffleIn card = do
+  x <- fetchCard card
+  push $ Msg.AddCampaignCardToDeck (asId investigator) shouldShuffleIn x
+  pure x
 
 addCampaignCardToDeckChoice
   :: (FetchCard card, ReverseQueue m) => [InvestigatorId] -> ShuffleIn -> card -> m ()
@@ -346,6 +398,23 @@ addCampaignCardToDeckChoiceWith choices shouldShuffleIn card f = do
   lead <- getLeadPlayer
   card' <- fetchCard card
   push $ Msg.addCampaignCardToDeckChoiceWith lead choices shouldShuffleIn card' f
+
+{- | Like 'addCampaignCardToDeckChoiceWith', but the prompt shows @alsoShow@
+beside the offered card.
+-}
+addCampaignCardToDeckChoiceAlsoShowing
+  :: (FetchCard card, FetchCard shown, ReverseQueue m)
+  => [InvestigatorId]
+  -> ShuffleIn
+  -> card
+  -> [shown]
+  -> (InvestigatorId -> [Message])
+  -> m ()
+addCampaignCardToDeckChoiceAlsoShowing choices shouldShuffleIn card alsoShow f = do
+  lead <- getLeadPlayer
+  card' <- fetchCard card
+  alsoShow' <- fetchCards alsoShow
+  push $ Msg.addCampaignCardToDeckChoiceAlsoShowing lead choices shouldShuffleIn card' alsoShow' f
 
 {- | Like 'addCampaignCardToDeckChoice', with a continuation for the players
 DECLINING the card (e.g. the "I Don't Trust Her" achievement).
@@ -605,6 +674,9 @@ spawnEnemyAt_ card location = do
 addChaosToken :: ReverseQueue m => ChaosTokenFace -> m ()
 addChaosToken = push . AddChaosToken
 
+addChaosTokenForGame :: ReverseQueue m => ChaosTokenFace -> m ()
+addChaosTokenForGame = push . AddChaosTokenForGame
+
 removeChaosToken :: ReverseQueue m => ChaosTokenFace -> m ()
 removeChaosToken = push . RemoveChaosToken
 
@@ -639,6 +711,7 @@ spendClues
   => investigator
   -> Int
   -> m ()
+spendClues _investigator 0 = pure ()
 spendClues investigator n = push $ InvestigatorSpendClues (asId investigator) n
 
 spendCluesAsAGroup
@@ -646,7 +719,16 @@ spendCluesAsAGroup
   => [InvestigatorId]
   -> Int
   -> m ()
+spendCluesAsAGroup _investigators 0 = pure ()
 spendCluesAsAGroup investigators n = push $ SpendClues n investigators
+
+spendCluesAsAGroupMatch
+  :: ReverseQueue m
+  => Int
+  -> InvestigatorMatcher
+  -> m ()
+spendCluesAsAGroupMatch 0 = const (pure ())
+spendCluesAsAGroupMatch n = select >=> (`spendCluesAsAGroup` n)
 
 gainClues
   :: (ReverseQueue m, Sourceable source, AsId investigator, IdOf investigator ~ InvestigatorId)
@@ -681,6 +763,7 @@ removeAllClues source target = push $ RemoveAllClues (toSource source) (toTarget
 
 placeTokens
   :: (ReverseQueue m, Sourceable source, Targetable target) => source -> target -> Token -> Int -> m ()
+placeTokens _source _lid _token 0 = pure ()
 placeTokens source lid token n = push $ PlaceTokens (toSource source) (toTarget lid) token n
 
 placeTokensOn
@@ -781,8 +864,15 @@ drawAnotherChaosToken iid = do
 
 eachInvestigator :: HasGame m => (InvestigatorId -> m ()) -> m ()
 eachInvestigator f = do
-  inResolution <- getInResolution
-  investigators <- if inResolution then allInvestigators else getInvestigators
+  investigators <-
+    getInResolutionMaybe >>= \case
+      -- Outside a scenario -- campaign steps, interludes, preludes -- the
+      -- elimination flags belong to the scenario that just ended, so reading them
+      -- here skips whoever was defeated or resigned when it did. That cost an
+      -- investigator all four XP from Innsmouth's Interlude I (#5917).
+      Nothing -> campaignInvestigators
+      Just True -> allInvestigators
+      Just False -> getInvestigators
   for_ investigators f
 
 forInvestigator :: ReverseQueue m => InvestigatorId -> Message -> m ()
@@ -848,31 +938,19 @@ shuffleDiscardBackIn
   :: (ReverseQueue m, AsId investigator, IdOf investigator ~ InvestigatorId) => investigator -> m ()
 shuffleDiscardBackIn investigator = push $ ShuffleDiscardBackIn (asId investigator)
 
-placeDoomOnAgenda :: ReverseQueue m => Int -> m ()
-placeDoomOnAgenda 0 = pure ()
-placeDoomOnAgenda n = push $ PlaceDoomOnAgenda n CanNotAdvance
-
-placeDoomOnAgendaAndCheckAdvance :: ReverseQueue m => Int -> m ()
-placeDoomOnAgendaAndCheckAdvance n = push $ PlaceDoomOnAgenda n CanAdvance
-
-{- | Place doom on the current agenda as a /card effect/, attributing it to
-@source@. Unlike 'placeDoomOnAgenda' (which routes through the scenario and so
-is sourced from the scenario itself), this preserves the placing card's source
-so @SourceIsCardEffect@ \"would place doom\" windows fire (e.g. The Onslaught
-redirecting doom onto The Captives).
+{- | Place doom on the current agenda, attributing it to @source@. The source
+must be named so @SourceIsCardEffect@ \"would place doom\" windows can tell a
+card effect apart from the mythos phase's step 1.2 placement (e.g. The Onslaught
+redirects a card effect's doom onto The Captives, but not the phase's).
 -}
-placeDoomOnAgendaBy :: (ReverseQueue m, Sourceable source) => source -> Int -> m ()
-placeDoomOnAgendaBy _ 0 = pure ()
-placeDoomOnAgendaBy source n = do
-  agendas <- select AnyAgenda
-  for_ agendas \agenda -> placeDoom source agenda n
+placeDoomOnAgenda :: (ReverseQueue m, Sourceable source) => source -> Int -> m ()
+placeDoomOnAgenda _ 0 = pure ()
+placeDoomOnAgenda source n = push $ PlaceDoomOnAgenda (toSource source) n CanNotAdvance
 
-placeDoomOnAgendaAndCheckAdvanceBy :: (ReverseQueue m, Sourceable source) => source -> Int -> m ()
-placeDoomOnAgendaAndCheckAdvanceBy _ 0 = pure ()
-placeDoomOnAgendaAndCheckAdvanceBy source n = do
-  agendas <- select AnyAgenda
-  for_ agendas \agenda -> placeDoom source agenda n
-  push AdvanceAgendaIfThresholdSatisfied
+placeDoomOnAgendaAndCheckAdvance
+  :: (ReverseQueue m, Sourceable source) => source -> Int -> m ()
+placeDoomOnAgendaAndCheckAdvance source n =
+  push $ PlaceDoomOnAgenda (toSource source) n CanAdvance
 
 revertAgenda :: (ReverseQueue m, AsId a, IdOf a ~ AgendaId) => a -> m ()
 revertAgenda a = push $ RevertAgenda (asId a)
@@ -888,9 +966,13 @@ aspect iid source a action = Msg.aspect iid source a action >>= pushAll . Msg.le
 
 questionLabelWithCard
   :: ReverseQueue m => Text -> CardCode -> InvestigatorId -> Question Message -> m ()
-questionLabelWithCard lbl cCode iid q = do
+questionLabelWithCard lbl cCode iid q = Arkham.Message.Lifted.questionLabelWithCards lbl [cCode] iid q
+
+questionLabelWithCards
+  :: ReverseQueue m => Text -> [CardCode] -> InvestigatorId -> Question Message -> m ()
+questionLabelWithCards lbl cCodes iid q = do
   pid <- getPlayer iid
-  push $ Ask pid (QuestionLabel lbl (Just cCode) q)
+  push $ Ask pid (QuestionLabel lbl cCodes q)
 
 selectOneToHandle
   :: (HasCallStack, ReverseQueue m, Targetable (QueryElement matcher), Query matcher, Sourceable source)
@@ -1024,44 +1106,18 @@ chooseAmountsLabeled iid title label total choiceMap target = do
   player <- getPlayer iid
   Msg.pushM $ Msg.chooseAmountsLabeled player title label total choiceMap target
 
+chooseAmountI18n
+  :: (Targetable target, ReverseQueue m)
+  => InvestigatorId
+  -> Text
+  -> Text
+  -> Int
+  -> Int
+  -> target
+  -> m ()
+chooseAmountI18n iid label choiceLabel minVal maxVal target = withI18n $ chooseAmount iid label choiceLabel minVal maxVal target
+
 chooseAmount
-  :: (Targetable target, ReverseQueue m)
-  => InvestigatorId
-  -> Text
-  -> Text
-  -> Int
-  -> Int
-  -> target
-  -> m ()
-chooseAmount iid label choiceLabel minVal maxVal target = do
-  unless (maxVal == 0) do
-    player <- getPlayer iid
-    Msg.pushM
-      $ Msg.chooseAmounts player label (MaxAmountTarget maxVal) [(choiceLabel, (minVal, maxVal))] target
-
--- Don't use this yet
-chooseAmountLabeled
-  :: (Targetable target, ReverseQueue m)
-  => InvestigatorId
-  -> Text
-  -> Text
-  -> Text
-  -> Int
-  -> Int
-  -> target
-  -> m ()
-chooseAmountLabeled iid title label choiceLabel minVal maxVal target = do
-  player <- getPlayer iid
-  Msg.pushM
-    $ Msg.chooseAmountsLabeled
-      player
-      title
-      label
-      (MaxAmountTarget maxVal)
-      [(choiceLabel, (minVal, maxVal))]
-      target
-
-chooseAmount'
   :: (Targetable target, ReverseQueue m, HasI18n)
   => InvestigatorId
   -> Text
@@ -1070,7 +1126,7 @@ chooseAmount'
   -> Int
   -> target
   -> m ()
-chooseAmount' iid label choiceLabel minVal maxVal target = do
+chooseAmount iid label choiceLabel minVal maxVal target = do
   player <- getPlayer iid
   Msg.pushM
     $ Msg.chooseAmounts
@@ -1081,7 +1137,7 @@ chooseAmount' iid label choiceLabel minVal maxVal target = do
       target
 
 -- Don't use this yet
-chooseAmountLabeled'
+chooseAmountLabeled
   :: (Targetable target, ReverseQueue m, HasI18n)
   => InvestigatorId
   -> Text
@@ -1091,7 +1147,7 @@ chooseAmountLabeled'
   -> Int
   -> target
   -> m ()
-chooseAmountLabeled' iid title label choiceLabel minVal maxVal target = do
+chooseAmountLabeled iid title label choiceLabel minVal maxVal target = do
   player <- getPlayer iid
   Msg.pushM
     $ Msg.chooseAmountsLabeled
@@ -1113,6 +1169,33 @@ chooseInvestigatorAmounts iid label maxAmount iids target = do
     (TotalAmountTarget maxAmount)
     (map (\x -> (toTitle x, (0, maxAmount))) xs)
     target
+
+{- | Like 'chooseAmounts', but keys each choice by the asset's own id so the
+answer maps back to a specific asset even when two copies share a name.
+-}
+chooseAssetAmounts
+  :: (ReverseQueue m, Targetable target)
+  => InvestigatorId -> Text -> Int -> [AssetId] -> target -> m ()
+chooseAssetAmounts iid label maxAmount assets target = do
+  player <- getPlayer iid
+  choices <- for assets \aid -> do
+    name <- field Field.AssetName aid
+    pure $ AmountChoice (unAssetId aid) (toTitle name) 0 maxAmount
+  push $ Ask player $ ChooseAmounts label (TotalAmountTarget maxAmount) choices (toTarget target)
+
+{- | Like 'chooseAssetAmounts', but for enemies, distributing *up to* @maxAmount@.
+Keyed by enemy id so the answer maps back to a specific enemy even when two
+copies share a name.
+-}
+chooseEnemyAmounts
+  :: (ReverseQueue m, Targetable target)
+  => InvestigatorId -> Text -> Int -> [EnemyId] -> target -> m ()
+chooseEnemyAmounts iid label maxAmount enemies target = do
+  player <- getPlayer iid
+  choices <- for enemies \eid -> do
+    name <- field EnemyName eid
+    pure $ AmountChoice (unEnemyId eid) (toTitle name) 0 maxAmount
+  push $ Ask player $ ChooseAmounts label (MaxAmountTarget maxAmount) choices (toTarget target)
 
 withInvestigatorAmounts
   :: ReverseQueue m => [(NamedUUID, Int)] -> (InvestigatorId -> Int -> m ()) -> m ()
@@ -1167,6 +1250,26 @@ createCardEffect
   -> target
   -> m ()
 createCardEffect def mMeta source target = push =<< Msg.createCardEffect def mMeta source target
+
+-- A card effect that lives exactly as long as one skill test. The skill test
+-- window lets Effect.Runner disable it at ST.8 (SkillTestEnded, *after* the
+-- "skill test ended" window) rather than at SkillTestEnds, which fires before
+-- that window and so before a repeat can be declared, and re-point it when the
+-- test is repeated. The re-point is gated on the effect's source matching the
+-- test's source, so only what is inherent to the test carries over.
+createSkillTestCardEffect
+  :: (ReverseQueue m, Sourceable source, Targetable target)
+  => SkillTestId
+  -> CardDef
+  -> Maybe (EffectMetadata Message)
+  -> source
+  -> target
+  -> m ()
+createSkillTestCardEffect sid def mMeta source target = do
+  builder <- Msg.makeEffectBuilder def.cardCode mMeta source target
+  push
+    $ Msg.CreateEffect
+      builder {effectBuilderSkillTest = Just sid, effectBuilderWindow = Just (EffectSkillTestWindow sid)}
 
 createCardEffectCapture
   :: (ReverseQueue m, Sourceable source, Targetable target)
@@ -1804,6 +1907,24 @@ drawCardsEdit
   -> m ()
 drawCardsEdit = drawCardsIfCanWith
 
+{- | "Draw the bottom card of your deck": an ordinary draw taken off the bottom
+of the deck. It does not search and does not shuffle.
+-}
+drawCardsFromBottom
+  :: (ReverseQueue m, Sourceable source, AsId investigator, IdOf investigator ~ InvestigatorId)
+  => investigator
+  -> source
+  -> Int
+  -> m ()
+drawCardsFromBottom iid source n = drawCardsEdit iid source n drawFromBottom
+
+drawCardFromBottom
+  :: (ReverseQueue m, Sourceable source, AsId investigator, IdOf investigator ~ InvestigatorId)
+  => investigator
+  -> source
+  -> m ()
+drawCardFromBottom iid source = drawCardsFromBottom iid source 1
+
 forcedDrawCards
   :: (ReverseQueue m, Sourceable source, AsId investigator, IdOf investigator ~ InvestigatorId)
   => investigator
@@ -1858,7 +1979,7 @@ skillTestResultOption kind label body = do
   msgs <- capture body
   push
     $ SkillTestResultOption
-    $ SkillTestOption {option = Label label msgs, kind, criteria = Nothing}
+    $ SkillTestOption {option = Label label msgs, kind, criteria = Nothing, whenUnmet = Nothing}
 
 skillTestResultOptionEdit
   :: ReverseQueue m
@@ -1868,7 +1989,7 @@ skillTestResultOptionEdit kind f label body = do
   push
     $ SkillTestResultOption
     $ f
-    $ SkillTestOption {option = Label label msgs, kind, criteria = Nothing}
+    $ SkillTestOption {option = Label label msgs, kind, criteria = Nothing, whenUnmet = Nothing}
 
 additionalSkillTestOption :: ReverseQueue m => Text -> QueueT Message m () -> m ()
 additionalSkillTestOption = skillTestResultOptionEdit AdditionalOptionKind id
@@ -1908,6 +2029,29 @@ tokenSkillTestOptionEdit
   :: ReverseQueue m
   => (SkillTestOption -> SkillTestOption) -> ChaosTokenFace -> QueueT Message m () -> m ()
 tokenSkillTestOptionEdit f ctf = skillTestResultOptionEdit AdditionalOptionKind f (toDisplay ctf)
+
+{- | A token option the player is only /offered/ when @c@ holds; when it does
+not, the body resolves anyway, with no prompt.
+
+For an effect that reports its own refusal -- a resource gain, a card draw --
+that is the difference between an option silently missing from the prompt and
+the log saying what stopped it, without making anyone click a choice that cannot
+do anything. Prefer this to 'tokenSkillTestOptionWithCriteria' whenever @c@ is
+the effect's own guard restated; see 'whenUnmet' for why it is still judged per
+offer rather than once at the end of the test.
+-}
+tokenSkillTestOptionOfferedWhen
+  :: ReverseQueue m => Criterion -> ChaosTokenFace -> QueueT Message m () -> m ()
+tokenSkillTestOptionOfferedWhen c ctf body = do
+  msgs <- capture body
+  push
+    $ SkillTestResultOption
+      SkillTestOption
+        { option = Label (toDisplay ctf) msgs
+        , kind = AdditionalOptionKind
+        , criteria = Just c
+        , whenUnmet = Just msgs
+        }
 
 additionalSkillTestOptionEdit
   :: ReverseQueue m => (SkillTestOption -> SkillTestOption) -> Text -> QueueT Message m () -> m ()
@@ -1994,9 +2138,15 @@ shuffleCardsIntoBottomOfDeck
   -> Int
   -> cards
   -> m ()
-shuffleCardsIntoBottomOfDeck deck n cards = Shuffle.whenCanShuffleIn deck cards do
-  for_ cards $ push . ObtainCard . toCardId
-  push $ Msg.shuffleCardsIntoBottomOfDeck deck n cards
+shuffleCardsIntoBottomOfDeck deck n cards =
+  Shuffle.getCanShuffleIn deck cards >>= \case
+    True -> do
+      for_ cards $ push . ObtainCard . toCardId
+      push $ Msg.shuffleCardsIntoBottomOfDeck deck n cards
+    -- See 'Arkham.Message.Lifted.Base.shuffleCardsIntoDeck': no card, no
+    -- refusal to narrate (#6046).
+    False -> when (notNull cards) do
+      push $ CannotShuffleIntoDeck (Deck.toDeck deck) (map toCard (toList cards))
 
 reduceCostOf :: (Sourceable source, IsCard card, ReverseQueue m) => source -> card -> Int -> m ()
 reduceCostOf source card n = Msg.pushM $ Msg.reduceCostOf source card n
@@ -2328,14 +2478,17 @@ resolveAbilityAndThen mref body = do
         Nothing -> pushAll msgs
         Just msg -> insertAfterMatching msgs (== msg)
 
+-- | As 'afterSkillTest', but also handles there being no skill test in progress.
 afterMaybeSkillTest
   :: ( MonadTrans t
      , HasQueue Message m
      , HasQueue Message (t m)
      , HasGame (t m)
+     , HasCardCode card
+     , Named card
      )
-  => InvestigatorId -> Text -> QueueT Message (t m) a -> t m ()
-afterMaybeSkillTest iid lbl body = do
+  => InvestigatorId -> card -> QueueT Message (t m) a -> t m ()
+afterMaybeSkillTest iid card body = do
   mst <- getSkillTest
   case mst of
     Nothing -> do
@@ -2353,7 +2506,7 @@ afterMaybeSkillTest iid lbl body = do
         Just (EventSource e) ->
           insertAfterMatchingOrNow msgs (== FinishedEvent e)
         _ -> insertAfterMatchingOrNow msgs (== EndSkillTestWindow)
-    Just _ -> afterSkillTest iid lbl body
+    Just _ -> afterSkillTest iid card body
 
 afterMaybeSkillTestQuiet
   :: ( MonadTrans t
@@ -2382,15 +2535,25 @@ afterMaybeSkillTestQuiet body = do
         _ -> insertAfterMatchingOrNow msgs (== EndSkillTestWindow)
     Just _ -> afterSkillTestQuiet body
 
+{- | Queue @body@ to run after the current skill test, offered to the investigator
+as a named option.
+
+The name is taken from the card offering it rather than written out, so the
+option is localized like every other label; a hand-typed English card name here
+would be the one untranslated string in the prompt.
+-}
 afterSkillTest
   :: ( MonadTrans t
      , HasQueue Message m
      , HasQueue Message (t m)
      , HasGame (t m)
      , ToId investigator InvestigatorId
+     , HasCardCode card
+     , Named card
      )
-  => investigator -> Text -> QueueT Message (t m) a -> t m ()
-afterSkillTest investigator lbl body = do
+  => investigator -> card -> QueueT Message (t m) a -> t m ()
+afterSkillTest investigator card body = do
+  let lbl = withI18n $ cardNameVar card $ ikey' "label.afterSkillTestOption"
   msgs <- capture body
   let
     option = [AfterSkillTestOption (asId investigator) lbl msgs]
@@ -2479,14 +2642,33 @@ placeUnderneath
   -> m ()
 placeUnderneath (toTarget -> target) cards = push $ Msg.PlaceUnderneath target $ map toCard (toList cards)
 
+removeFromUnderneath
+  :: ( ReverseQueue m
+     , Targetable target
+     , Element cards ~ card
+     , MonoFoldable cards
+     , IsCard card
+     )
+  => target
+  -> cards
+  -> m ()
+removeFromUnderneath (toTarget -> target) cards =
+  push $ Msg.RemoveFromUnderneath target $ map toCard (toList cards)
+
 gainActions
   :: (ReverseQueue m, Sourceable source, AsId investigator, IdOf investigator ~ InvestigatorId)
   => investigator -> source -> Int -> m ()
 gainActions (asId -> iid) (toSource -> source) n = push $ Msg.GainActions iid source n
 
 takeActionAsIfTurn :: (ReverseQueue m, Sourceable source) => InvestigatorId -> source -> m ()
-takeActionAsIfTurn iid (toSource -> source) = do
+takeActionAsIfTurn iid source = do
   gainActions iid source 1
+  takeActionAsIfTurnFromCurrentPool iid source
+
+-- Use an action already in the investigator's pool instead of granting an extra one.
+takeActionAsIfTurnFromCurrentPool
+  :: (ReverseQueue m, Sourceable source) => InvestigatorId -> source -> m ()
+takeActionAsIfTurnFromCurrentPool iid (toSource -> source) = do
   mactive <- selectOne ActiveInvestigator
   temporaryModifier iid source (AsIfTurn iid) do
     push $ SetActiveInvestigator iid
@@ -2547,6 +2729,7 @@ uiEffect s t m = Msg.pushM $ Msg.uiEffect s t m
 
 healDamage
   :: (ReverseQueue m, Sourceable source, Targetable target) => target -> source -> Int -> m ()
+healDamage _target _source 0 = pure ()
 healDamage target source n = push $ Msg.HealDamage (toTarget target) (toSource source) n
 
 healDamageDelayed
@@ -2564,6 +2747,7 @@ healDamageIfCan target source n = whenM (canHaveDamageHealed source (asId target
 
 healHorror
   :: (ReverseQueue m, Sourceable source, Targetable target) => target -> source -> Int -> m ()
+healHorror _target _source 0 = pure ()
 healHorror target source n = push $ Msg.HealHorror (toTarget target) (toSource source) n
 
 healHorrorDelayed
@@ -2598,9 +2782,7 @@ discoverAtYourLocation isInvestigate iid s n = do
   discovery <- Msg.discoverAtYourLocation s n
   push
     $ Msg.DiscoverClues iid
-    $ discovery
-      { Msg.discoverAction = if isInvestigate == IsInvestigate then Just #investigate else Nothing
-      }
+    $ discovery {Msg.discoverVia = isInvestigate}
 
 discoverAtYourLocationAndThen
   :: (ReverseQueue m, Sourceable source)
@@ -2617,10 +2799,7 @@ discoverAtYourLocationAndThen isInvestigate iid s n andThenMsgs = do
       discovery <- Msg.discoverAtYourLocation s n
       push
         $ Msg.DiscoverClues iid
-        $ discovery
-          { Msg.discoverThen = msgs
-          , Msg.discoverAction = if isInvestigate == IsInvestigate then Just #investigate else Nothing
-          }
+        $ discovery {Msg.discoverThen = msgs, Msg.discoverVia = isInvestigate}
 
 discoverAtMatchingLocation
   :: (ReverseQueue m, Sourceable source)
@@ -2639,9 +2818,7 @@ discoverAtMatchingLocation isInvestigate iid s mtchr n = do
       [ targetLabel
           location
           [ Msg.DiscoverClues iid
-              $ (Msg.discoverPure did location s n)
-                { Msg.discoverAction = guard (isInvestigate == IsInvestigate) $> #investigate
-                }
+              $ (Msg.discoverPure did location s n) {Msg.discoverVia = isInvestigate}
           ]
       | location <- locations
       ]
@@ -2669,9 +2846,7 @@ discoverAt isInvestigate iid s n lid = do
 
   Msg.pushWhen canDiscover
     $ Msg.DiscoverClues iid
-    $ (Msg.discoverPure did lid s n)
-      { Msg.discoverAction = guard (isInvestigate == IsInvestigate) $> #investigate
-      }
+    $ (Msg.discoverPure did lid s n) {Msg.discoverVia = isInvestigate}
 
 doStep :: ReverseQueue m => Int -> Message -> m ()
 doStep n msg = push $ Msg.DoStep n msg
@@ -2754,8 +2929,8 @@ quietCancelCardDraw card = do
     Do (InvestigatorDrewEncounterCard _ c) -> c.id == card.id
     Do (InvestigatorDrewEncounterCardFrom _ c _) -> c.id == card.id
     InvestigatorDrewEncounterCard _ c -> c.id == card.id
-    Do (InvestigatorDrewPlayerCardFrom _ c _) -> c.id == card.id
-    InvestigatorDrewPlayerCardFrom _ c _ -> c.id == card.id
+    Do (InvestigatorDrewPlayerCardFrom _ c _ _) -> c.id == card.id
+    InvestigatorDrewPlayerCardFrom _ c _ _ -> c.id == card.id
     DrewTreachery _ _ c -> c.id == card.id
     DrewPlayerEnemy _ c -> c.id == card.id
     Revelation _ (CardIdSource cid) -> cid == card.id
@@ -2774,6 +2949,18 @@ cancelAttack source details = when details.canBeCanceled do
 
 changeAttackDetails :: (ReverseQueue m, AsId a, IdOf a ~ EnemyId) => a -> EnemyAttackDetails -> m ()
 changeAttackDetails eid details = push $ ChangeEnemyAttackDetails (asId eid) details
+
+{- | Patch the attack in flight. Callers hold the copy of 'EnemyAttackDetails'
+frozen into the window they triggered from, which predates anything @Do
+(EnemyAttack)@ or another card in the same window has since written; this reads
+the live record off the enemy so those edits survive. Falls back to the frozen
+copy for a coerced enemy id with no entity behind it ('EnemyLocation').
+-}
+updateAttackDetails
+  :: ReverseQueue m => EnemyAttackDetails -> (EnemyAttackDetails -> EnemyAttackDetails) -> m ()
+updateAttackDetails details f = do
+  live <- fromMaybe details <$> fieldMayJoin EnemyAttacking details.enemy
+  push $ ChangeEnemyAttackDetails details.enemy (f live)
 
 cancelAssetLeavePlay
   :: (MonadTrans t, HasQueue Message m, AsId asset, IdOf asset ~ AssetId)
@@ -3011,6 +3198,9 @@ withCardEntity (toCard -> card) body = do
     AssetType | Just Refl <- eqT @a @AssetId -> body (coerce uuid)
     _ -> pure ()
   push $ RemoveCardEntity uuid card
+
+forChoice :: ReverseQueue m => Int -> Message -> m ()
+forChoice n msg = push $ Msg.ForChoice n msg
 
 handleTarget
   :: (ReverseQueue m, Sourceable source, Targetable target) => InvestigatorId -> source -> target -> m ()
@@ -3325,10 +3515,19 @@ loseActions iid source n = push $ LoseActions iid (toSource source) n
 spendActions :: (ReverseQueue m, Sourceable source) => InvestigatorId -> source -> Int -> m ()
 spendActions = loseActions
 
+loseUnrestrictedActions
+  :: (ReverseQueue m, Sourceable source) => InvestigatorId -> source -> Int -> m ()
+loseUnrestrictedActions iid source n = push $ LoseUnrestrictedActions iid (toSource source) n
+
 requestChaosTokens :: (ReverseQueue m, Sourceable source) => InvestigatorId -> source -> Int -> m ()
 requestChaosTokens iid source n = do
-  push $ RequestChaosTokens (toSource source) (Just iid) (Reveal n) SetAside
+  requestChaosTokens_ iid source n
   resetChaosTokens source
+
+requestChaosTokens_
+  :: (ReverseQueue m, Sourceable source) => InvestigatorId -> source -> Int -> m ()
+requestChaosTokens_ iid source n = do
+  push $ RequestChaosTokens (toSource source) (Just iid) (Reveal n) SetAside
 
 resetChaosTokens :: (ReverseQueue m, Sourceable source) => source -> m ()
 resetChaosTokens source = push $ ResetChaosTokens (toSource source)
@@ -3365,6 +3564,12 @@ cancelMovement source investigator = do
 
 sendMessage :: (ReverseQueue m, Targetable target) => target -> Message -> m ()
 sendMessage target msg = push $ SendMessage (toTarget target) msg
+
+-- | An enemy resolves the enemy phase again: its hunter keyword, then its attack.
+resolveEnemyPhaseOf :: (ReverseQueue m, Targetable target) => target -> m ()
+resolveEnemyPhaseOf enemy = do
+  sendMessage enemy HuntersMove
+  sendMessage enemy (Do EnemiesAttack)
 
 sendMessage' :: (ReverseQueue m, Targetable target) => target -> QueueT Message m () -> m ()
 sendMessage' target body = do
@@ -3421,6 +3626,11 @@ advanceCurrentAgenda _source = do
   agendaId <- getCurrentAgenda
   push $ AdvanceAgendaBy agendaId AgendaAdvancedWithOther
 
+advanceCurrentAgendaByDoom :: ReverseQueue m => source -> m ()
+advanceCurrentAgendaByDoom _source = do
+  agendaId <- getCurrentAgenda
+  push $ AdvanceAgendaBy agendaId AgendaAdvancedWithDoom
+
 advanceCurrentAct :: (ReverseQueue m, Sourceable source) => source -> m ()
 advanceCurrentAct source = do
   actId <- getCurrentAct
@@ -3438,6 +3648,14 @@ updateLocation
   -> a
   -> m ()
 updateLocation lid fld a = push $ UpdateLocation lid $ Update fld a
+
+updateEnemy
+  :: (ReverseQueue m, Ord a, Show a, Typeable a, ToJSON a, FromJSON a)
+  => EnemyId
+  -> Field Enemy a
+  -> a
+  -> m ()
+updateEnemy lid fld a = push $ UpdateEnemy lid $ Update fld a
 
 setActions
   :: (ToId investigator InvestigatorId, Sourceable source, ReverseQueue m)
@@ -3481,7 +3699,7 @@ priority body = do
 simultaneously :: ReverseQueue m => QueueT Message m () -> m ()
 simultaneously body = do
   msgs <- capture body
-  push $ Simultaneously msgs
+  push $ Run [Simultaneously msgs]
 
 flipCluesToDoom :: (ReverseQueue m, Targetable target) => target -> Int -> m ()
 flipCluesToDoom target n = push $ FlipClues (toTarget target) n

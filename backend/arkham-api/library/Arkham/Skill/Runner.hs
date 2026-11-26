@@ -20,7 +20,7 @@ import Arkham.ChaosToken
 import Arkham.Classes.Entity
 import Arkham.Classes.RunMessage
 import Arkham.Helpers.Customization
-import Arkham.Helpers.Window (checkAfter, checkWindows)
+import Arkham.Helpers.Window (checkAfter, checkWhen, checkWindows, wouldWindows)
 import Arkham.Placement
 import Arkham.Prelude
 import Arkham.Window (mkWindow)
@@ -39,10 +39,14 @@ instance RunMessage SkillAttrs where
                   IntMap.alter (Just . maybe (1, choices) (bimap (+ 1) (const choices))) i a.customizations
               }
     SealedChaosToken token _ (isTarget a -> True) -> do
-      pure $ a & sealedChaosTokensL %~ (token :)
+      pure $ a & sealedChaosTokensL %~ addSealedChaosToken token
     SealedChaosToken token _ _ -> do
       pure $ a & sealedChaosTokensL %~ filter (/= token)
-    UnsealChaosToken token -> pure $ a & sealedChaosTokensL %~ filter (/= token)
+    UnsealChaosToken token -> do
+      when (token `elem` skillSealedChaosTokens a) do
+        let released = Window.ChaosTokenReleased (toTarget a) token
+        pushAllM $ sequence [checkWhen released, checkAfter released]
+      pure $ a & sealedChaosTokensL %~ filter (/= token)
     RemoveAllChaosTokens face -> do
       pure $ a & sealedChaosTokensL %~ filter ((/= face) . chaosTokenFace)
     UseCardAbility _ (isSource a -> True) (-1) _ payment -> do
@@ -57,6 +61,21 @@ instance RunMessage SkillAttrs where
       case placementToAttached a.placement of
         Just attached | target == attached -> push $ toDiscard source a
         _ -> pure ()
+      pure a
+    {- Nothing discarded a skill ENTITY. A committed skill is swept up when the
+    test ends, and until a card attached one to a location there was nowhere
+    else for one to be -- so `Discard` on a `SkillTarget` reached no handler at
+    all and the card stayed where it was. Modelled on the event's: the
+    would-window, then the card to its owner's discard pile, with `Discarded`
+    taking it out of play. -}
+    Discard _ source (isTarget a -> True) -> do
+      (batchId, windowMessages) <- wouldWindows $ Window.WouldBeDiscarded (toTarget a)
+      let card = toCard a
+      let owner = fromMaybe a.owner (toCardOwner card)
+      let toPile = case card of
+            PlayerCard pc -> [AddToDiscard owner pc]
+            _ -> []
+      push $ Would batchId $ windowMessages <> [Discarded (toTarget a) source card] <> toPile
       pure a
     Discarded (isTarget a -> True) _ _ -> do
       runMessage (RemoveFromPlay (toSource a)) a
@@ -77,10 +96,14 @@ instance RunMessage SkillAttrs where
     InSearch msg'@(UseAbility _ ab _) | isSource a ab.source || isProxySource a ab.source -> do
       push $ Do msg'
       pure a
-    InDiscard iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
+    -- NOTE: No InDiscard UseAbility handler here. In-discard entities also receive the raw
+    -- message (see RunMessage Game in Game/Runner.hs), so the bare handler above already
+    -- fires for them; a second one pushes `Do (UseAbility)` twice and resolves the ability
+    -- (and pays its cost) twice -- see #4764 and Monastic Training's doubled reaction.
+    InHand iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
       push $ Do msg'
       pure a
-    InHand iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
+    Committed iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
       push $ Do msg'
       pure a
     SetLocationOutOfGame lid -> do

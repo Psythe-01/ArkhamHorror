@@ -3,6 +3,7 @@ import { computed, watch, ref } from 'vue';
 import { Dropdown } from 'floating-vue';
 import useHighlighter from '@/composable/useHighlighter';
 import { useDebug } from '@/arkham/debug';
+import { CARD_FLIGHT_ATTR, useCardFlight } from '@/arkham/cardFlight'
 import { TokenType } from '@/arkham/types/Token';
 import { imgsrc } from '@/arkham/helpers';
 import { cardArt, cardImage } from '@/arkham/cardImages';
@@ -23,26 +24,44 @@ import Treachery from '@/arkham/components/Treachery.vue';
 import TokenPool, { type TokenPoolItem } from '@/arkham/components/TokenPool.vue';
 import CardsUnderIndicator from '@/arkham/components/CardsUnderIndicator.vue';
 import AbilitiesMenu from '@/arkham/components/AbilitiesMenu.vue'
+import ModifierPip from '@/arkham/components/ModifierPip.vue'
+import { assetStatReadings, presentableModifiers, toWireModifiers, wireModifierRows } from '@/arkham/modifierDisplay'
+import CardConfig from '@/arkham/components/CardConfig.vue'
+import MissingCardBadge from '@/arkham/components/MissingCardBadge.vue';
 import Story from '@/arkham/components/Story.vue';
 import { useCardFlip } from '@/arkham/composables/useCardFlip';
-import Token from '@/arkham/components/Token.vue';
+import SealedChaosTokens from '@/arkham/components/SealedChaosTokens.vue';
+import { assetTarget, cardDropHandlers } from '@/arkham/debugCardDrop';
+import * as DebugInPlay from '@/arkham/debugInPlay';
 import * as Arkham from '@/arkham/types/Asset';
+import { useSettings } from '@/stores/settings';
 import { isManifestedSpiritAsset } from '@/arkham/spiritVisuals';
 import { useDbCardStore } from '@/stores/dbCards'
+import { useI18n } from 'vue-i18n'
+import { useCardStore } from '@/stores/cards'
 
 const props = withDefaults(defineProps<{
   game: Game
   asset: Arkham.Asset
   playerId: string
   atLocation?: boolean
-}>(), { atLocation: false })
+  // Played, but held out of play until a slot frees up
+  pending?: boolean
+  // A target label on this asset means discarding it to free that slot
+  discardToMakeRoom?: boolean
+}>(), { atLocation: false, pending: false, discardToMakeRoom: false })
+
+// Where a revealed asset lands when the revelation overlay hands it over.
+const cardFlightStyle = useCardFlight(() => props.asset.cardId)
 
 const debugging = ref(false)
 const frame = ref(null)
 const dbCardStore = useDbCardStore()
+const { t } = useI18n()
 
 const emits = defineEmits<{
   choose: [value: number]
+  'abilities-hover': [value: boolean]
 }>()
 
 const id = computed(() => props.asset.id)
@@ -66,6 +85,13 @@ const uiRotation = computed<number>(() => {
 })
 
 const cardCode = computed(() => props.asset.cardCode)
+
+// The card-options gear also lives top-left, so the jammed wrench has to know
+// whether it is sharing the corner.
+const cardStore = useCardStore()
+const hasCardOptions = computed(
+  () => (cardStore.cards.find((def) => def.cardCode === cardCode.value)?.options?.length ?? 0) > 0
+)
 const isTheBeyond = computed(() => cardCode.value === 'c90052')
 const investigators = computed(() => Object.values(props.game.investigators).filter((i) => {
   if (i.placement.tag === 'InVehicle') return i.placement.contents === id.value
@@ -93,7 +119,7 @@ const marketDeckCardImageId = (card: ArkhamCard) => toCardContents(card).art ?? 
 const marketDeckCardName = (card: ArkhamCard) => {
   const contents = toCardContents(card)
   const dbCard = dbCardStore.getDbCard(contents.art ?? marketDeckCardCode(card))
-  if (!dbCard) return 'Unknown card'
+  if (!dbCard) return t('gameUi.unknownCard')
   return dbCard.subname ? `${dbCard.name}: ${dbCard.subname}` : dbCard.name
 }
 const marketDeckSize = computed(() => props.asset.marketDeck?.length ?? 0)
@@ -111,13 +137,14 @@ const marketDeckSlots = computed(() => {
   })
 })
 
-// A flipped asset shows its real back only when that back has published art —
-// which is exactly the cards the database carries a "<code>b" entry for. Assets
-// flipped to *hide* them (Sophie, the Hemlock allies) have no such entry, so they
-// keep the generic player back and cannot leak what they are.
-const hasBackArt = computed(() =>
-  dbCardStore.getDbCard(`${cardArt(cardCode.value)}b`) !== null
-)
+// The database aliases every front under its "b" code for overlay lookups.
+// Only an explicit back record or a double-sided card implies printed back art.
+// Facedown single-sided assets use the player back and retain their front hover.
+const hasBackArt = computed(() => {
+  const backCode = `${cardArt(cardCode.value)}b`
+  const back = dbCardStore.getDbCard(backCode)
+  return back !== null && (back.code === backCode || back.double_sided)
+})
 
 const image = computed(() => {
   if (props.asset.flipped) {
@@ -132,7 +159,7 @@ const image = computed(() => {
 const dataImage = computed(() => {
   const mutated = props.asset.mutated ? `_${props.asset.mutated}` : ''
   if (props.asset.flipped && hasBackArt.value) return `${cardArt(cardCode.value)}b`
-  return cardCode.value.replace('c', '') + mutated
+  return cardCode.value.replace(/^c/, '') + mutated
 })
 const choices = useGameChoices(() => props.game, () => props.playerId)
 
@@ -162,6 +189,7 @@ function canAdjustSanity(c: Message): boolean {
 
 const cardAction = computed(() => choices.value.findIndex(isCardAction))
 const canInteract = computed(() => abilities.value.length > 0 || cardAction.value !== -1)
+const showDiscardMark = computed(() => props.discardToMakeRoom && cardAction.value !== -1)
 const healthAction = computed(() => choices.value.findIndex(canAdjustHealth))
 const sanityAction = computed(() => choices.value.findIndex(canAdjustSanity))
 
@@ -217,6 +245,18 @@ const cardsUnderneath = computed(() => props.asset.cardsUnderneath)
 const keys = computed(() => props.asset.keys)
 
 const debug = useDebug()
+// Debug: a chaos token dragged from the bag seals here; a token from the debug
+// token panel is placed here.
+// A resource dropped here becomes this card's own use type when it prints one.
+const printedUseType = computed(
+  () => cardStore.cards.find((def) => def.cardCode === cardCode.value)?.uses?.type ?? null
+)
+const cardDrop = cardDropHandlers(
+  props.game.id,
+  () => assetTarget(props.asset.id),
+  () => printedUseType.value
+)
+const settings = useSettings()
 const dragging = ref(false)
 
 const assetTokens = computed(() => {
@@ -225,10 +265,35 @@ const assetTokens = computed(() => {
 })
 const damage = computed(() => (props.asset.tokens[TokenType.Damage] || 0) + props.asset.assignedHealthDamage - props.asset.assignedHealthHeal)
 const horror = computed(() => (props.asset.tokens[TokenType.Horror] || 0) + props.asset.assignedSanityDamage - props.asset.assignedSanityHeal)
+
+function modifierTotal(tag: 'HealthModifier' | 'SanityModifier'): number {
+  return (props.asset.modifiers ?? []).reduce((acc, m) => {
+    const t: any = m.type
+    return t?.tag === tag ? acc + t.contents : acc
+  }, 0)
+}
+
+const cannotBeDefeated = computed(() => (props.asset.modifiers ?? []).some((m) => {
+  const t: any = m.type
+  return t?.tag === 'OtherModifier' && t?.contents === 'CannotBeDefeated'
+}))
+
+// Damage and horror are assigned before they are applied, so a card can already
+// be dead while it is still sitting in play waiting for the rest of the
+// assignment. Say so, or the player soaks the remainder onto a corpse.
+const doomed = computed(() => {
+  if (isSpirit.value || cannotBeDefeated.value) return false
+  if (props.asset.assignedHealthDamage <= 0 && props.asset.assignedSanityDamage <= 0) return false
+  const { health, sanity } = props.asset
+  return (health !== null && damage.value >= health + modifierTotal('HealthModifier'))
+    || (sanity !== null && horror.value >= sanity + modifierTotal('SanityModifier'))
+})
+
 const forcedTokenItems = computed<TokenPoolItem[]>(() => [
   {
     key: 'health',
     type: 'health',
+    removeToken: 'Damage',
     amount: damage.value || 0,
     force: !isSpirit.value && (cardCode.value == 'c07189' || (props.asset.health !== null || (damage.value || 0) > 0)),
     class: { 'health--can-interact': healthAction.value !== -1 },
@@ -236,6 +301,7 @@ const forcedTokenItems = computed<TokenPoolItem[]>(() => [
   {
     key: 'sanity',
     type: 'sanity',
+    removeToken: 'Horror',
     amount: horror.value || 0,
     force: !isSpirit.value && (cardCode.value == 'c07189' || (props.asset.sanity !== null || (horror.value || 0) > 0)),
     class: { 'sanity--can-interact': sanityAction.value !== -1 },
@@ -314,19 +380,48 @@ const storyImage = computed(() => {
 const faceImage = computed(() => storyImage.value ?? image.value)
 const { displayedImage, flipping } = useCardFlip(faceImage)
 
+// Permanents can be dragged into (and back out of) the hidden stack whenever
+// that setting is on, not just in debug.
+const canTuck = computed(() => settings.hideInertCards && props.asset.permanent)
+
 function startDrag(event: DragEvent) {
   dragging.value = true
   if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.effectAllowed = 'copyMove'
     event.dataTransfer.setData('text/plain', JSON.stringify({ "tag": "AssetTarget", "contents": props.asset.id }))
+    // Publish it so the hand and discard can light up mid-drag. Debug only: the
+    // same drag tucks a permanent into the hidden stack outside of debug, and
+    // that must not advertise a drop that would return it to hand.
+    if (debug.active) DebugInPlay.beginInPlayDrag(DebugInPlay.assetTarget(props.asset.id))
   }
 }
+
+/* Every modifier on this asset, for the corner pip, and the same list in the
+ * compact form the global magnifier reads off `data-modifiers`. */
+const modifierWire = computed(() =>
+  toWireModifiers(presentableModifiers(props.asset.modifiers), props.game)
+)
+const modifierDisplayRows = computed(() => wireModifierRows(modifierWire.value))
+const wireModifiers = computed(() =>
+  modifierWire.value.length ? JSON.stringify(modifierWire.value) : undefined
+)
+
+/* Total health and sanity, printed beside what they have become. */
+const statRows = computed(() => assetStatReadings(props.asset))
+const wireStats = computed(() => (statRows.value.length ? JSON.stringify(statRows.value) : undefined))
+
 </script>
 
 <template>
-  <div class="asset--outer">
+  <div class="asset--outer" v-bind="cardDrop">
     <Story v-if="assetStory && !flipping" :story="assetStory" :game="game" :playerId="playerId" @choose="choose"/>
-    <div v-else class="asset" :data-index="asset.cardId">
+    <div
+      v-else
+      class="asset"
+      :data-index="asset.cardId"
+      :[CARD_FLIGHT_ATTR]="asset.cardId"
+      :style="cardFlightStyle"
+    >
       <div class="card-frame" ref="frame">
         <div v-if="asset.marketDeck" class="market-deck">
           <img
@@ -346,8 +441,8 @@ function startDrag(event: DragEvent) {
             <button
               type="button"
               class="market-helper-button"
-              aria-label="View Underworld Market known order"
-              v-tooltip="'View Underworld Market known order'"
+              :aria-label="$t('gameUi.viewUnderworldMarket')"
+              v-tooltip="$t('gameUi.viewUnderworldMarket')"
               @click.stop.prevent="marketPopoverShown = !marketPopoverShown"
             >
               <font-awesome-icon icon="store" />
@@ -355,7 +450,7 @@ function startDrag(event: DragEvent) {
 
             <template #popper>
               <div class="market-popover no-card-overlay">
-                <div class="market-popover__header">Underworld Market</div>
+                <div class="market-popover__header">{{ $t('gameUi.underworldMarket') }}</div>
                 <div class="market-popover__slots">
                   <div v-for="slot in marketDeckSlots" :key="slot.position" class="market-popover__slot">
                     <span class="market-popover__number">{{ slot.position }}</span>
@@ -383,26 +478,47 @@ function startDrag(event: DragEvent) {
           />
           <span class="deck-size">{{asset.spiritDeck.length}}</span>
         </div>
-        <div class="card-wrapper" :class="{ 'asset--can-interact': canInteract}">
+        <div class="card-wrapper" :class="{ 'asset--can-interact': canInteract, 'asset--pending': pending, 'asset--doomed': doomed }">
+          <MissingCardBadge :card-code="cardCode" />
+          <span v-if="doomed && !showDiscardMark" class="doomed-mark" v-tooltip="$t('gameUi.willBeDefeated')">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12 2C7 2 3.6 5.3 3.6 9.7c0 2.4 1 4.1 2.4 5.2.5.4.8.9.8 1.5v1.2c0 .8.7 1.5 1.5 1.5h.6v1.4c0 .3.2.5.5.5h1c.3 0 .5-.2.5-.5v-1.4h2v1.4c0 .3.2.5.5.5h1c.3 0 .5-.2.5-.5v-1.4h.6c.8 0 1.5-.7 1.5-1.5v-1.2c0-.6.3-1.1.8-1.5 1.4-1.1 2.4-2.8 2.4-5.2C20.4 5.3 17 2 12 2Zm-3.4 9.6a1.9 1.9 0 1 1 0-3.8 1.9 1.9 0 0 1 0 3.8Zm6.8 0a1.9 1.9 0 1 1 0-3.8 1.9 1.9 0 0 1 0 3.8ZM12 13.4l1.2 2.2h-2.4L12 13.4Z" />
+            </svg>
+          </span>
           <font-awesome-icon v-if="isSpirit" :icon="['fas', 'ghost']" class="spirit-icon" />
-          <span v-if="jammed" class="status-icon" v-tooltip="'Jammed'">
+          <span
+            v-if="jammed"
+            class="status-icon"
+            :class="{ 'status-icon--beside-gear': hasCardOptions }"
+            v-tooltip="'Jammed'"
+          >
             <font-awesome-icon :icon="['fas', 'wrench']" />
           </span>
+          <ModifierPip :rows="modifierDisplayRows" :stats="statRows" />
           <img
             :data-id="id"
             :data-image-id="dataImage"
+            :data-modifiers="wireModifiers"
+            :data-stats="wireStats"
             :data-is-spirit="isSpirit || undefined"
             :src="displayedImage"
             class="card"
-            :class="{ exhausted, 'ability-target': isHighlighted || isAttackTarget, 'card--flipping': flipping }"
+            :class="{ exhausted, 'ability-target': isHighlighted || isAttackTarget, 'source-highlight': highlighter.sourceHighlighted.value === asset.id, 'card--flipping': flipping }"
             :style="{ '--ui-rotation': `${uiRotation}deg` }"
             :data-rotation="uiRotation || undefined"
-            :draggable="debug.active"
+            :draggable="debug.active || canTuck"
             @dragstart="startDrag"
             @click="clicked"
             :data-customizations="JSON.stringify(asset.customizations)"
             :data-chained="asset.chained || undefined"
           />
+          <span v-if="showDiscardMark" class="discard-mark" aria-hidden="true" @click="clicked">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v10" />
+              <path d="M8 9.5 12 13.5 16 9.5" />
+              <path d="M3.5 15v3.5a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2V15" />
+            </svg>
+          </span>
           <div v-if="investigators.length > 0" class="in-vehicle">
             <div v-for="investigator in investigators" :key="investigator.id">
               <Investigator
@@ -420,8 +536,18 @@ function startDrag(event: DragEvent) {
           <div class="keys" v-if="keys.length > 0">
             <KeyToken v-for="k in keys" :key="keyToId(k)" :keyToken="k" :game="game" :playerId="playerId" @choose="choose" />
           </div>
-          <TokenPool :tokens="assetTokens" :extra-items="forcedTokenItems" @choose="chooseTokenPoolItem" />
-          <Token v-for="(sealedToken, index) in asset.sealedChaosTokens" :key="index" :token="sealedToken" :playerId="playerId" :game="game" @choose="choose" />
+          <TokenPool
+            :tokens="assetTokens"
+            :extra-items="forcedTokenItems"
+            :target="assetTarget(asset.id)"
+            @choose="chooseTokenPoolItem"
+          />
+          <SealedChaosTokens
+            :tokens="asset.sealedChaosTokens"
+            :game="game"
+            :playerId="playerId"
+            @choose="choose"
+          />
         </div>
         <AbilitiesMenu
           v-model="showAbilities"
@@ -429,15 +555,18 @@ function startDrag(event: DragEvent) {
           :abilities="abilities"
           :game="game"
           @choose="chooseAbility"
+          @hover="(value) => emits('abilities-hover', value)"
         />
+        <CardConfig :game="game" :playerId="playerId" :cardCode="cardCode" />
       </div>
+      <span v-if="pending" class="pending-label">{{ $t('needsSlots') }}</span>
       <CardsUnderIndicator
         v-if="cardsUnderneath.length > 0"
         class="asset-cards-under"
         :cards="cardsUnderneath"
         :game="game"
         :playerId="playerId"
-        label="Cards underneath"
+        :label="$t('gameUi.cardsUnderneath')"
         @choose="$emit('choose', $event)"
       />
       <Event
@@ -468,7 +597,7 @@ function startDrag(event: DragEvent) {
         :attached="true"
       />
       <template v-if="debug.active">
-        <button @click="debugging = true">{{ $t('enemy.debug') }}</button>
+        <button class="debug-open" @click="debugging = true">{{ $t('enemy.debug') }}</button>
       </template>
       <template v-if="isTheBeyond">
         <div v-if="(asset.assets?.length ?? 0) > 0 || (asset.enemies?.length ?? 0) > 0" class="spirit-manifest-row">
@@ -542,6 +671,109 @@ function startDrag(event: DragEvent) {
   }
 }
 
+.asset--pending {
+  img.card {
+    box-shadow: 0 0 0 2px var(--seeker), 0 0 10px rgba(239, 163, 69, 0.35);
+    filter: grayscale(0.55) brightness(0.72);
+  }
+
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 5px;
+    background: repeating-linear-gradient(135deg, rgba(239, 163, 69, 0.16) 0 6px, transparent 6px 12px);
+    pointer-events: none;
+  }
+}
+
+/* Assigned lethal damage/horror, not yet applied. Survivor red rather than the
+   selection magenta: the card's own counter may still be a live choice. */
+.asset--doomed {
+  img.card {
+    box-shadow: 0 0 0 2px var(--survivor-dark), 0 0 10px rgba(238, 74, 83, 0.35);
+    filter: grayscale(0.7) brightness(0.6);
+  }
+
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 5px;
+    background: repeating-linear-gradient(135deg, rgba(238, 74, 83, 0.2) 0 5px, transparent 5px 11px);
+    pointer-events: none;
+  }
+}
+
+.doomed-mark {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  z-index: var(--z-index-3);
+  display: grid;
+  place-items: center;
+  width: clamp(13px, calc(var(--card-width) * 0.3), 20px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid var(--survivor-dark);
+  background: var(--background-dark);
+  color: #ffd9db;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  pointer-events: auto;
+
+  svg {
+    width: 66%;
+    height: 66%;
+    display: block;
+  }
+}
+
+.pending-label {
+  margin-top: 3px;
+  padding: 2px 3px;
+  border-radius: 2px;
+  background: var(--seeker);
+  color: var(--seeker-text);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+/* Says what clicking does. Red and an X are already spoken for by damage, so
+   this is the selection magenta rather than a warning. */
+.discard-mark {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  z-index: var(--z-index-3);
+  display: grid;
+  place-items: center;
+  width: clamp(13px, calc(var(--card-width) * 0.3), 20px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid var(--select-dark);
+  background: var(--background-dark);
+  color: #f4dbf4;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  cursor: pointer;
+  transition: background 120ms ease, transform 120ms ease;
+
+  svg {
+    width: 62%;
+    height: 62%;
+    display: block;
+  }
+}
+
+.card-wrapper:hover .discard-mark {
+  background: var(--select-dark);
+  color: #fff;
+  transform: scale(1.08);
+}
+
 .pool {
   position: absolute;
   top: 50%;
@@ -597,6 +829,10 @@ img.card {
 
 img.card.ability-target {
   box-shadow: 0 0 0 2px var(--highlight), 0 0 6px 1px var(--highlight), var(--card-shadow);
+}
+
+img.card.source-highlight {
+  box-shadow: 0 0 0 2px var(--important), 0 0 6px 1px var(--important), var(--card-shadow);
 }
 
 .deck-size {
@@ -777,6 +1013,12 @@ img.card.ability-target {
   align-items: center;
   justify-content: center;
   pointer-events: auto;
+}
+
+/* Shares the top-left corner with the card-options gear (CardConfig.vue), so it
+   steps right when the card declares options. */
+.status-icon--beside-gear {
+  left: 21px;
 }
 
 .in-vehicle {

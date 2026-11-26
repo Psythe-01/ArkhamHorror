@@ -2,7 +2,7 @@ module Arkham.Investigator.Cards.WinifredHabbamock (winifredHabbamock, winifredH
 
 import Arkham.Ability
 import Arkham.Effect.Import
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Investigator.Cards qualified as Cards
 import Arkham.Investigator.Import.Lifted
 import Arkham.Investigator.Types (Field (InvestigatorCommittedCards))
@@ -64,7 +64,7 @@ instance RunMessage WinifredHabbamockEffect where
           InvestigatorSource iid -> do
             cards <- field InvestigatorCommittedCards iid
             when (notNull cards) do
-              afterSkillTest iid "Winifred Habbamock" do
+              afterSkillTest iid Cards.winifredHabbamock do
                 focusCards cards do
                   chooseNM iid (min (n `div` 2) (length cards)) do
                     targets cards (returnToHand iid)

@@ -53,11 +53,17 @@ data AssetMatcher
   | AssetWithKeyword Keyword
   | AssetAttachedToAsset AssetMatcher
   | AssetWithAttachedEvent EventMatcher
+  | AssetWithAttachedAsset AssetMatcher
   | AssetWithAttachedTreachery TreacheryMatcher
   | AssetAttachedTo TargetMatcher
   | AssetControlledBy InvestigatorMatcher
   | AssetInPlayAreaOf InvestigatorMatcher
   | AssetInThreatAreaOf InvestigatorMatcher
+  | {- | Face *down* in a threat area (Dark Matter, "Lost Quantum"), the asset
+    sibling of 'TreacheryFacedownInThreatAreaOf'. A face-down card is not in
+    play, so ordinary threat-area effects must not see it.
+    -}
+    AssetFacedownInThreatAreaOf InvestigatorMatcher
   | InPlayAsset AssetMatcher
   | AssetOwnedBy InvestigatorMatcher
   | AssetWithMetaKeyValue Key Value
@@ -86,6 +92,12 @@ data AssetMatcher
   | AssetWithSealedChaosTokens Int ChaosTokenMatcher
   | AssetWithoutSealedTokens
   | AssetInSlot SlotType
+  | {- | An asset that takes slots but is sitting in none of them -- what
+    "assets you control in excess of available slots" means once they are
+    allowed to stay. Normally nothing matches: playing an asset with no room
+    discards something to make room, or discards the asset.
+    -}
+    AssetInExcessOfSlots
   | AssetWithSlot SlotType
   | AssetInTwoHandSlots
   | AssetInSingleHand
@@ -106,6 +118,10 @@ data AssetMatcher
   | AssetWithAnyRemainingSanity
   | AssetWithFewestClues AssetMatcher
   | AssetWithMostClues AssetMatcher
+  | {- | The most counters of any kind, once the named kinds are set aside --
+    "the most non-damage non-horror tokens on it" and anything shaped like it.
+    -}
+    AssetWithMostTokensExcluding [Token] AssetMatcher
   | AssetCanBeAssignedDamageBy InvestigatorId
   | AssetCanBeDamagedBySource Source
   | AssetCanBeAssignedHorrorBy InvestigatorId

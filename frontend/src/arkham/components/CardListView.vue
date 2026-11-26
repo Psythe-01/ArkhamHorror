@@ -1,114 +1,54 @@
 <script lang="ts" setup>
 import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useDbCardStore } from '@/stores/dbCards'
 import type { ArkhamDBCard } from '@/stores/dbCards'
 import * as Arkham from '@/arkham/types/CardDef'
+import { cardImage } from '@/arkham/cardImages'
+import { isCustomCardCode } from '@/arkham/customCards'
 import { localizeArkhamDBBaseUrl } from '@/arkham/helpers'
-import sets from '@/arkham/data/sets.json'
+import { cardClassNames, cardCost, cardGroupKey as groupKey, cardIcons, cardName, cardSetText, cardTraits, cardType, groupCards, levelText } from '@/arkham/cardDetails'
 
-const props = withDefaults(defineProps<{ cards: Arkham.CardDef[], attachments?: Record<string, Arkham.CardDef[]>, showCounts?: boolean }>(), {
+const { t } = useI18n()
+
+const props = withDefaults(defineProps<{
+  cards: Arkham.CardDef[],
+  attachments?: Record<string, Arkham.CardDef[]>,
+  showCounts?: boolean,
+  selectable?: boolean,
+  /* Editing an overlay: each card gets take-one/put-one-back controls right
+   * where it is listed, rather than in a separate pane. */
+  overlayEditing?: boolean,
+  overlayRemoved?: (card: Arkham.CardDef) => number,
+  /* What the overlay leaves of a card, when that differs from the copies
+   * listed. Zero means it is out but still shown, so it can be put back. */
+  overlayCount?: (card: Arkham.CardDef) => number | null,
+}>(), {
   attachments: () => ({}),
   showCounts: true,
+  selectable: false,
+  overlayEditing: false,
+  overlayRemoved: () => () => 0,
+  overlayCount: () => () => null,
 })
+
+const shownCount = (card: Arkham.CardDef, count: number) => props.overlayCount(card) ?? count
+const isOut = (card: Arkham.CardDef) => props.overlayCount(card) === 0
+
+const emit = defineEmits<{ choose: [index: number]; 'overlay-take': [card: Arkham.CardDef]; 'overlay-restore': [card: Arkham.CardDef] }>()
 
 const store = useDbCardStore()
 
-const cardName = (card: Arkham.CardDef) => {
-  const subtitle = card.name.subtitle === null ? "" : `: ${card.name.subtitle}`
-  return `${card.name.title}${subtitle}`
-}
-
-const levelText = (card: Arkham.CardDef) => {
-  if (!card.level || card.level === 0) return ''
-  return ` (${card.level})`
-}
-
-const cardCost = (card: Arkham.CardDef) => {
-  if (card.cost?.tag === "StaticCost") return card.cost.contents
-  if (card.cost?.tag === "DynamicCost") return -2
-  if (card.cost?.tag === "DeferredCost") return -2
-  if (card.cost?.tag === "DiscardAmountCost") return -2
-  return null
-}
-
-const cardType = (card: Arkham.CardDef) => {
-  switch (card.cardType) {
-    case "PlayerTreacheryType": return "Treachery"
-    case "PlayerEnemyType": return "Enemy"
-    default: return card.cardType.replace(/Type$/, '')
-  }
-}
-
-const cardTraits = (card: Arkham.CardDef) => {
-  if (card.cardTraits.length === 0) return ''
-  return `${card.cardTraits.join('. ')}.`
-}
-
-const cardIcons = (card: Arkham.CardDef) => {
-  return card.skills.map((s) => {
-    if (s.tag === "SkillIcon") {
-      switch (s.contents) {
-        case "SkillWillpower": return "willpower"
-        case "SkillIntellect": return "intellect"
-        case "SkillCombat": return "combat"
-        case "SkillAgility": return "agility"
-        default: return "unknown"
-      }
-    }
-    if (s.tag == "WildIcon" || s.tag == "WildMinusIcon") return "wild"
-    return "unknown"
-  })
-}
-
-const cardSetCache = new Map<string, (typeof sets)[number] | undefined>()
-
-const cardSet = (card: Arkham.CardDef) => {
-  const cached = cardSetCache.get(card.art)
-  if (cached !== undefined || cardSetCache.has(card.art)) return cached
-
-  const cardCode = parseInt(card.art)
-  const set = sets.find((s) => cardCode >= s.min && cardCode <= s.max)
-  cardSetCache.set(card.art, set)
-  return set
-}
-
-const cardSetText = (card: Arkham.CardDef) => {
-  const setNumber = parseInt(card.art.slice(2))
+// The set name is localized from the ArkhamDB card data when we have it.
+const setText = (card: Arkham.CardDef) => {
   const language = localStorage.getItem('language') || 'en'
-  let setName = ''
+  if (language === 'en') return cardSetText(card)
 
-  if (language !== 'en') {
-    const match: ArkhamDBCard | null = store.getDbCard(card.art)
-    if (match) setName = match.pack_name
-  }
-
-  if (!setName) {
-    const set = cardSet(card)
-    if (set) setName = set.name
-  }
-
-  if (setName) return `${setName} ${setNumber % 500}`
-  return "Unknown"
+  const match: ArkhamDBCard | null = store.getDbCard(card.art)
+  return cardSetText(card, match?.pack_name)
 }
 
-const ungroupedWarOfTheOuterGodsCards = new Set(['c86038a', 'c86044a', 'c86049a'])
-
-const groupKey = (card: Arkham.CardDef) => ungroupedWarOfTheOuterGodsCards.has(card.cardCode) ? card.cardCode : card.art
-
-const groupCards = (cards: Arkham.CardDef[]) => {
-  const grouped = new Map<string, { card: Arkham.CardDef; count: number }>()
-
-  for (const card of cards) {
-    const key = groupKey(card)
-    const existing = grouped.get(key)
-    if (existing) existing.count += 1
-    else grouped.set(key, { card, count: 1 })
-  }
-
-  return Array.from(grouped.values())
-}
-
-const groupedCards = computed(() => groupCards(props.cards))
+const groupedCards = computed(() => props.selectable ? props.cards.map(card => ({ card, count: 1 })) : groupCards(props.cards))
 
 const attachedCards = (card: Arkham.CardDef) => props.attachments[card.art] ?? []
 
@@ -141,12 +81,12 @@ const ancestralKnowledgeCardCount = (card: Arkham.CardDef) => ancestralKnowledge
 const bewitchingCardCount = (card: Arkham.CardDef) => bewitchingCardCounts.value.get(card.art) ?? 0
 const eldritchBrandCardCount = (card: Arkham.CardDef) => eldritchBrandCardCounts.value.get(card.art) ?? 0
 
-const marketTooltip = (card: Arkham.CardDef) => `Attached to Market deck (x ${marketCardCount(card)})`
-const spiritTooltip = (card: Arkham.CardDef) => `In Spirit deck (x ${spiritCardCount(card)})`
-const stickToThePlanTooltip = (card: Arkham.CardDef) => `Attached to Stick to the Plan (x ${stickToThePlanCardCount(card)})`
-const ancestralKnowledgeTooltip = (card: Arkham.CardDef) => `Attached to Ancestral Knowledge (x ${ancestralKnowledgeCardCount(card)})`
-const bewitchingTooltip = (card: Arkham.CardDef) => `Attached to Bewitching (x ${bewitchingCardCount(card)})`
-const eldritchBrandTooltip = (card: Arkham.CardDef) => `Branded by Eldritch Brand (x ${eldritchBrandCardCount(card)})`
+const marketTooltip = (card: Arkham.CardDef) => t('deckUi.attachedToMarket', { n: marketCardCount(card) })
+const spiritTooltip = (card: Arkham.CardDef) => t('deckUi.inSpiritDeck', { n: spiritCardCount(card) })
+const stickToThePlanTooltip = (card: Arkham.CardDef) => t('deckUi.attachedToStickToThePlan', { n: stickToThePlanCardCount(card) })
+const ancestralKnowledgeTooltip = (card: Arkham.CardDef) => t('deckUi.attachedToAncestralKnowledge', { n: ancestralKnowledgeCardCount(card) })
+const bewitchingTooltip = (card: Arkham.CardDef) => t('deckUi.attachedToBewitching', { n: bewitchingCardCount(card) })
+const eldritchBrandTooltip = (card: Arkham.CardDef) => t('deckUi.brandedByEldritchBrand', { n: eldritchBrandCardCount(card) })
 
 const isUnderworldMarketCard = (card: Arkham.CardDef) => marketCardCount(card) > 0
 const isSpiritDeckCard = (card: Arkham.CardDef) => spiritCardCount(card) > 0
@@ -178,12 +118,23 @@ const attachmentHeading = (card: Arkham.CardDef) => {
         </tr>
       </thead>
       <tbody>
-        <template v-for="{ card, count } in groupedCards" :key="groupKey(card)">
-          <tr>
+        <template v-for="({ card, count }, index) in groupedCards" :key="selectable ? index : groupKey(card)">
+          <tr :class="{ 'card-row--out': isOut(card), 'card-row--selectable': selectable }" @click="selectable && emit('choose', index)">
             <td>
               <div class="card-name-cell">
-                <span v-if="showCounts" class="deck-card-count">x {{ count }}</span>
-                <a target="_blank" :href="`${localizeArkhamDBBaseUrl()}/card/${card.art}`">{{ cardName(card) }}{{ levelText(card) }}</a>
+                <span v-if="overlayEditing" class="overlay-controls">
+                  <button type="button" :title="$t('deckUi.takeOneOut')" @click="emit('overlay-take', card)">−</button>
+                  <button
+                    type="button"
+                    :title="$t('deckUi.putOneBack')"
+                    :disabled="overlayRemoved(card) === 0"
+                    @click="emit('overlay-restore', card)"
+                  >+</button>
+                </span>
+                <span v-if="showCounts" class="deck-card-count">x {{ shownCount(card, count) }}</span>
+                <button v-if="selectable" type="button" class="card-choice-name" :data-image="cardImage(card.cardCode)" @click.stop="emit('choose', index)">{{ cardName(card) }}{{ levelText(card) }}</button>
+                <span v-else-if="isCustomCardCode(card.art)" class="card-name">{{ cardName(card) }}{{ levelText(card) }}</span>
+                <a v-else target="_blank" :href="`${localizeArkhamDBBaseUrl()}/card/${card.art}`">{{ cardName(card) }}{{ levelText(card) }}</a>
                 <span v-if="isUnderworldMarketCard(card)" class="market-badge" v-tooltip="marketTooltip(card)" :aria-label="marketTooltip(card)">
                   <font-awesome-icon icon="store" />
                   <span>x {{ marketCardCount(card) }}</span>
@@ -212,7 +163,7 @@ const attachmentHeading = (card: Arkham.CardDef) => {
             </td>
             <td>
               <span class="class-text">
-                <span v-for="(sym, i) in card.classSymbols" :key="sym" :class="`class-sym ${sym.toLowerCase()}-sym`">{{ sym }}{{ i < card.classSymbols.length - 1 ? ', ' : '' }}</span>
+                <span v-for="(sym, i) in card.classSymbols" :key="sym" :class="`class-sym ${sym.toLowerCase()}-sym`">{{ cardClassNames(card)[i] }}{{ i < card.classSymbols.length - 1 ? ', ' : '' }}</span>
               </span>
               <span class="class-icons">
                 <span v-for="sym in card.classSymbols" :key="sym" :class="[`${sym.toLowerCase()}-icon`, `${sym.toLowerCase()}-sym`]"></span>
@@ -224,7 +175,7 @@ const attachmentHeading = (card: Arkham.CardDef) => {
               <i v-for="(icon, index) in cardIcons(card)" :key="index" :class="[icon, `${icon}-icon`]"></i>
             </td>
             <td class="traits-col">{{ cardTraits(card) }}</td>
-            <td class="set-col">{{ cardSetText(card) }}</td>
+            <td class="set-col">{{ setText(card) }}</td>
           </tr>
           <tr v-if="attachedCards(card).length > 0" class="attachments-row">
             <td colspan="7">
@@ -240,7 +191,7 @@ const attachmentHeading = (card: Arkham.CardDef) => {
                     target="_blank"
                     :href="`${localizeArkhamDBBaseUrl()}/card/${entry.card.art}`"
                   >
-                    <span class="attachment-name">{{ cardName(entry.card) }}{{ levelText(entry.card) }} was branded</span>
+                    <span class="attachment-name">{{ $t('deckUi.wasBranded', { name: cardName(entry.card) + levelText(entry.card) }) }}</span>
                     <span v-if="entry.count > 1" class="attachment-count">x {{ entry.count }}</span>
                   </a>
                 </div>
@@ -266,6 +217,19 @@ const attachmentHeading = (card: Arkham.CardDef) => {
 </template>
 
 <style scoped>
+.card-row--selectable { cursor: pointer; }
+.card-choice-name {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--spooky-green);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  &:hover:not(:disabled) { background: transparent; text-decoration: underline; }
+  &:focus-visible { outline: 2px solid var(--spooky-green); outline-offset: 3px; }
+}
 .card-table-wrapper {
   flex: 1;
   overflow-x: auto;
@@ -483,5 +447,40 @@ a {
 @media (max-width: 768px) {
   .class-text { display: none; }
   .class-icons { display: inline-flex; }
+}
+
+.overlay-controls {
+  display: inline-flex;
+  gap: 0.15rem;
+  margin-right: 0.35rem;
+}
+
+.overlay-controls button {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--box-border);
+  border-radius: 3px;
+  color: var(--title);
+  cursor: pointer;
+  font-size: 0.75rem;
+  line-height: 1;
+  padding: 0.1rem 0.3rem;
+
+  &:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.18);
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.3;
+  }
+}
+
+/* Taken out by the overlay, but still listed so it can be put back. */
+.card-row--out > td {
+  opacity: 0.4;
+}
+
+.card-row--out .overlay-controls {
+  opacity: 1;
 }
 </style>

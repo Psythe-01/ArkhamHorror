@@ -1,7 +1,6 @@
 <script lang="ts" setup>
 import {
   computed,
-  markRaw,
   nextTick,
   onMounted,
   onUnmounted,
@@ -10,33 +9,37 @@ import {
   shallowRef,
   watch,
 } from 'vue'
-import { useToast } from 'vue-toastification'
+import { useToast } from '@/toasts'
+import { storeToRefs } from 'pinia'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { localizedInvestigatorName } from '@/arkham/investigatorName'
+import { useNarrative } from '@/arkham/composables/useNarrative'
 import confetti from '@/effects/confetti'
 import { useWebSocket, useResizeObserver } from '@vueuse/core'
 import { MenuItem } from '@headlessui/vue'
 import {
   AdjustmentsHorizontalIcon,
   ArrowPathIcon,
-  ArrowsRightLeftIcon,
   ArrowUturnLeftIcon,
   BackwardIcon,
   BeakerIcon,
   BoltIcon,
+  BookOpenIcon,
   BugAntIcon,
   ClockIcon,
   DocumentArrowDownIcon,
-  DocumentTextIcon,
   EyeIcon,
   ExclamationTriangleIcon,
   FlagIcon,
   RectangleStackIcon,
+  TableCellsIcon,
 } from '@heroicons/vue/20/solid'
 import { LottieAnimation } from 'lottie-web-vue'
 import * as JsonDecoder from 'ts.data.json'
 import processingJSON from '@/assets/processing.json'
 import api from '@/api'
+import { setMaintenance } from '@/maintenance'
 import {
   fetchGame,
   buildWebsocketUrl,
@@ -46,19 +49,35 @@ import {
   undoTurn,
   undoPhase,
   undoRound,
+  undoToStep,
+  unarchiveGame,
+  type GameArchive,
   markEventReady,
   eventTimeUp,
 } from '@/arkham/api'
 import * as Api from '@/arkham/api'
 import { useCardStore } from '@/stores/cards'
+import { useSettings } from '@/stores/settings'
 import { useUserStore } from '@/stores/user'
 import { useEventStore } from '@/arkham/stores/event'
 import { useEventTimer } from '@/arkham/composables/useEventTimer'
+import { useStepPoller } from '@/arkham/composables/useStepPoller'
 import { awaitingOrganizer, type SharedEventState } from '@/arkham/types/EpicEvent'
-import { useMenu } from '@/composable/menu'
+import { useMenu, type MenuEntry } from '@/composable/menu'
+import { useKeybindings, type HoverAction } from '@/arkham/keybindings'
+import {
+  assetTarget,
+  enemyTarget,
+  investigatorTarget,
+  locationTarget,
+  placeTokensOn,
+  type PlaceableToken,
+  type SealTarget,
+} from '@/arkham/debugCardDrop'
 import useEmitter from '@/composable/useEmitter'
 import { useDebug } from '@/arkham/debug'
-import { cardImg, imgsrc } from '@/arkham/helpers'
+import EntityBrowser from '@/arkham/components/debug/EntityBrowser.vue'
+import { cardImg, imgsrc, isTypingTarget } from '@/arkham/helpers'
 import { cardFaceImages, cardHasDistinctBack } from '@/arkham/cardImages'
 import { handleEmbeddedI18n } from '@/arkham/i18n'
 import { getGameLocalStorageItem, setGameLocalStorageItem } from '@/arkham/localStorage'
@@ -70,8 +89,19 @@ import {
   choicesTooltipByPlayerKey,
 } from '@/arkham/composables/useGameChoices'
 import { buildGameIndexes, gameIndexesKey } from '@/arkham/composables/useGameIndexes'
-import { Card, cardDecoder, toCardContents } from '@/arkham/types/Card'
+import { Card, asCardCode, cardDecoder, toCardContents } from '@/arkham/types/Card'
+import { isDevBuild } from '@/arkham/displayRules'
+import {
+  CARD_FLIGHT_ATTR,
+  CARD_FLIGHT_PILE_ATTR,
+  CARD_FLIGHT_STATE,
+  CARD_FLIGHT_TRANSITION_CLASS,
+  cardFlightTransitionName,
+} from '@/arkham/cardFlight'
+import { PENDING_DRAWS, pendingDraws, type PendingDraw } from '@/arkham/pendingDraws'
+import { customCardDef, isCustomCardCode } from '@/arkham/customCards'
 import * as Message from '@/arkham/types/Message'
+import type { Phase } from '@/arkham/types/Phase'
 import { type Question } from '@/arkham/types/Question'
 import type { Source } from '@/arkham/types/Source'
 import { TarotCard, tarotCardDecoder, tarotCardImage } from '@/arkham/types/TarotCard'
@@ -82,6 +112,13 @@ import CardOverlay from '@/arkham/components/CardOverlay.vue'
 import CardView from '@/arkham/components/Card.vue'
 import MultiplayerLobby from '@/arkham/components/MultiplayerLobby.vue'
 import GameLog from '@/arkham/components/GameLog.vue'
+import ExportLogDialog from '@/arkham/components/ExportLogDialog.vue'
+import type { LogEntry, LogRow } from '@/arkham/types/GameLog'
+import {
+  legacyLogEntry,
+  logRowsToEntries,
+  type LegacyLocationLookup,
+} from '@/arkham/legacyLogParse'
 import HistoryPanel from '@/arkham/components/HistoryPanel.vue'
 import ScenarioSettings from '@/arkham/components/ScenarioSettings.vue'
 import Settings from '@/arkham/components/Settings.vue'
@@ -92,6 +129,8 @@ import EventActAdvanceBarrier from '@/arkham/components/EventActAdvanceBarrier.v
 import StandaloneScenario from '@/arkham/components/StandaloneScenario.vue'
 import StoryQuestion from '@/arkham/components/StoryQuestion.vue'
 import AchievementToast from '@/arkham/components/AchievementToast.vue'
+import { achievementEntryScope } from '@/arkham/achievements'
+import DrawSpotlight from '@/arkham/components/DrawSpotlight.vue'
 import Draggable from '@/components/Draggable.vue'
 import Menu from '@/components/Menu.vue'
 import Prompt from '@/components/Prompt.vue'
@@ -107,6 +146,15 @@ interface GameCardOnly {
   card: Card
 }
 
+interface GameDrewCards {
+  player: string
+  title: string
+  cards: Card[]
+  // 'upkeep' | 'action' | 'card' | 'opening' -- kept loose so an unknown kind
+  // from a newer server degrades to "not upkeep" instead of failing to decode.
+  kind: string
+}
+
 // TODO: contents should not be string
 type ServerResult =
   | { tag: 'GameError'; contents: string }
@@ -115,13 +163,28 @@ type ServerResult =
   | { tag: 'GameAchievement'; contents: string }
   | { tag: 'GameCard'; contents: string }
   | { tag: 'GameCardOnly'; contents: string }
+  | { tag: 'GameDrewCards'; contents: string }
   | { tag: 'GameUpdate'; contents: string }
+  | { tag: 'PhaseChanged'; contents: Phase }
   | { tag: 'GameShowDiscard'; contents: string }
   | { tag: 'GameShowUnder'; contents: string }
   | { tag: 'GameUI'; contents: string }
   | { tag: 'GameAudio'; contents: string }
   | { tag: 'SharedStateUpdate'; contents: SharedEventState }
   | { tag: 'EventChanged' }
+  /* An archived undo history came back. The board does not change; this says
+   * the wait is over and undo works again. */
+  | { tag: 'GameUnarchived' }
+  | { tag: 'GameUnarchiveFailed'; contents: string }
+  /* How many people are watching without a seat. Pushed by the server on every
+   * connect and disconnect -- including our own, so the first one arrives with
+   * the socket rather than being asked for. */
+  | { tag: 'GameWatcherCount'; contents: number }
+  /* The room is gone -- the game was deleted, or an admin dropped it. The server
+   * closes the socket right behind this, and `autoReconnect` would otherwise
+   * recreate the very room that was just removed, so this leaves rather than
+   * retries. */
+  | { tag: 'RoomClosed'; contents: string }
 
 export interface Props {
   gameId: string
@@ -131,13 +194,24 @@ export interface Props {
 const props = withDefaults(defineProps<Props>(), { spectate: false })
 
 const debug = useDebug()
+const showEntityBrowser = ref(false)
 const emitter = useEmitter()
 const router = useRouter()
 const route = useRoute()
 const store = useCardStore()
 const userStore = useUserStore()
+const settings = useSettings()
+const { inlineModals } = storeToRefs(settings)
 const eventStore = useEventStore()
 const { addEntry, menuItems } = useMenu()
+const {
+  is: isKey,
+  isHover: isHoverKey,
+  boundHoverActions,
+  anyBindingMatches,
+  keys: shortcutKeys,
+  profile: keybindingProfile,
+} = useKeybindings()
 const toast = useToast()
 
 // "Epic Multiplayer": a group's game can be entered two ways — via the dashboard's
@@ -249,6 +323,7 @@ const focusLightX = ref(-1000)
 const focusLightY = ref(-1000)
 
 store.fetchCards()
+store.fetchCustomCards(props.gameId)
 
 interface PlayabilityInfo {
   cardId: string
@@ -257,6 +332,35 @@ interface PlayabilityInfo {
 }
 
 const game = shallowRef<Arkham.Game | null>(null)
+
+/* A community narrative variant rewrites the campaign's prose; its messages are
+ * merged over the campaign's scope for as long as this game is the one open. */
+useNarrative(game)
+
+/* A custom card someone else created shows up in the game payload before this
+ * client has its def; refetch the game's custom cards when an unknown one
+ * appears. */
+let refetchedFor = ''
+watch(game, (g) => {
+  if (!g) return
+  const missing = (code: string) => isCustomCardCode(code) && !customCardDef(code)
+  // A custom investigator never appears in `cards`; it is only a seat.
+  const unknown = [
+    ...Object.values(g.cards).map(asCardCode),
+    ...Object.values(g.investigators).map((i) => i.cardCode),
+  ]
+    .filter(missing)
+    .sort()
+    .join(',')
+  /* `fetchCustomCards` remembers its answer for the session, so this has to say
+   * it wants a fresh one -- the whole point here is that the answer changed.
+   * Keyed on which cards are missing so a def that is genuinely gone does not
+   * buy another copy of the set on every update for the rest of the game. */
+  if (unknown && unknown !== refetchedFor) {
+    refetchedFor = unknown
+    store.fetchCustomCards(props.gameId, true)
+  }
+})
 
 // "Ready to play": the group has reached the first investigation phase of an
 // active, started scenario. Cleanest signal we have off the existing game state.
@@ -353,11 +457,19 @@ const isCthulhuDeckReveal = computed(() => {
 })
 const showTheSilenceModal = ref(false)
 const playabilityInfo = ref<PlayabilityInfo | null>(null)
-const gameLog = shallowRef<readonly string[]>(Object.freeze([]))
+/* Append-only. Replaced wholesale only when a full game payload arrives; the
+   socket appends. The previous shape copied and froze the entire history on
+   every update and again on every appended line, which is O(n) per line and
+   O(n^2) across a scenario setup. */
+const gameLog = shallowRef<readonly LogEntry[]>(Object.freeze([]))
 const playerId = ref<string | null>(null)
 const ready = ref(false)
 const resultQueue = ref<any>([])
 const showLog = ref(false)
+const showExportLog = ref(false)
+/* Spectators on this game right now, as the server last said. Zero until the
+ * first push, which our own join brings. */
+const watcherCount = ref(0)
 const showShortcuts = ref(false)
 const isMobileViewport = () =>
   typeof window !== 'undefined' && window.matchMedia('(max-width: 800px)').matches
@@ -377,11 +489,315 @@ const uiLock = ref<boolean>(false)
 const showSettings = ref(false)
 const showHistory = ref(false)
 const processing = ref(false)
+// The spinner is only worth showing for a wait a player would otherwise wonder
+// about. Most answers round-trip in well under this, so gating it behind a delay
+// keeps a plain "continue" click from flickering an animation on every press.
+const showProcessing = ref(false)
+let processingTimer: ReturnType<typeof setTimeout> | null = null
+watch(processing, (busy) => {
+  if (processingTimer) {
+    clearTimeout(processingTimer)
+    processingTimer = null
+  }
+  if (!busy) {
+    showProcessing.value = false
+    return
+  }
+  processingTimer = setTimeout(() => {
+    showProcessing.value = true
+  }, 400)
+})
+// Set while a story/interlude answer is in flight. Those screens keep their text
+// on display for the round-trip instead of blanking their question, so this is
+// what stops the passage from being answered a second time meanwhile.
+const storyAnswerPending = ref(false)
 const oldQuestion = ref<Record<string, Question> | null>(null)
 const skipAllPending = ref<Set<string>>(new Set())
-const { t } = useI18n()
+const { t, te } = useI18n()
+const phaseNotification = ref<Phase | null>(null)
+const phaseNotificationQueue = ref<Phase[]>([])
+const phaseNotificationPlaying = ref(false)
+const phaseNotificationColor = computed(() => ({
+  MythosPhase: '#7b4b91',
+  InvestigationPhase: '#a87532',
+  EnemyPhase: '#9f2929',
+  UpkeepPhase: '#315b70',
+  CampaignPhase: '#5b5b5b',
+}[phaseNotification.value ?? 'CampaignPhase']))
+
+function showPhaseNotification(phase: Phase) {
+  if (!userStore.currentUser?.phaseTransitionNotifications) return
+
+  // The server sends one PhaseChanged per phase actually entered, so announce
+  // exactly what arrives. Extrapolating forward from it invented phases the
+  // game had not reached, and ran backwards undos through the cycle.
+  if (phaseNotification.value === phase || phaseNotificationQueue.value.includes(phase)) return
+  phaseNotificationQueue.value.push(phase)
+  if (!uiLock.value) void drainPhaseNotificationQueue()
+}
+
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+async function drainPhaseNotificationQueue() {
+  if (phaseNotificationPlaying.value) return
+  phaseNotificationPlaying.value = true
+  try {
+    while (phaseNotificationQueue.value.length > 0) {
+      phaseNotification.value = phaseNotificationQueue.value.shift() ?? null
+      await wait(1300)
+      phaseNotification.value = null
+      await nextTick()
+    }
+  } finally {
+    phaseNotificationPlaying.value = false
+  }
+}
+
+/* ---- Card flight -------------------------------------------------------
+ *
+ * Both full-screen reveals -- the encounter revelation and the draw spotlight --
+ * hand their card off to wherever it actually ended up when you dismiss them:
+ * into your hand, into the threat area, onto a location, into play. The board
+ * behind the lock is already up to date (#4817), so the destination is mounted
+ * and only needs to take the transition name over at the right instant.
+ */
+type DrawSpotlightEntry = { title: string; cards: Card[] }
+
+const drawSpotlight = ref<DrawSpotlightEntry | null>(null)
+/* Cards an overlay is showing full-screen right now. Their board copies hide so
+ * that a card is never on screen twice, and a placeholder holds the slot. */
+const previewedCardIds = ref<ReadonlySet<string>>(new Set())
+/* See `PENDING_DRAWS`. Kept here because only this component sees the update
+ * with its question still on it. */
+const heldPendingDraws = ref<PendingDraw[]>([])
+const flyingCardIds = ref<ReadonlySet<string>>(new Set())
+
+/* Returns whether the overlay actually opened, so a caller holding the lock on
+ * its behalf knows to let go again. */
+function showDrawSpotlight(entry: DrawSpotlightEntry): boolean {
+  if (entry.cards.length === 0) return false
+  drawSpotlight.value = entry
+  uiLock.value = true
+  return true
+}
+
+type TransitionDocument = Document & {
+  startViewTransition?: (callback: () => Promise<void>) => { ready: Promise<void>; finished: Promise<void> }
+}
+
+/* The on-screen element a card would fly to, or null if it has none.
+ *
+ * Asked of the DOM rather than of game state: the precondition for a view
+ * transition is that a laid-out element carrying the name exists afterwards,
+ * and only the DOM knows that. A treachery may have resolved and gone; a card
+ * held by another seat is in a hand that is not on screen.
+ *
+ * It must be the *visible* one. A card is rendered more than once -- Player.vue
+ * lays out a desktop hand and a mobile one and hides the wrong one, and an
+ * inactive investigator tab keeps its whole board in the DOM at
+ * `display: none`. `querySelector` cheerfully returns the hidden copy, whose
+ * box is 0x0, and a view transition to a 0x0 target does not fail: it shrinks
+ * the card to a point and vanishes. So take the first candidate that actually
+ * occupies space. (The hidden copies carry the same name during the flight,
+ * which would normally be a fatal duplicate -- they get away with it only
+ * because an unrendered element's `view-transition-name` is ignored.) */
+function laidOutDestination(id: string): Element | null {
+  const candidates = document.querySelectorAll(`[${CARD_FLIGHT_ATTR}="${CSS.escape(id)}"]`)
+  for (const el of candidates) {
+    const r = el.getBoundingClientRect()
+    if (r.width && r.height) return el
+  }
+  return laidOutPile(id)
+}
+
+/* A card that went into a pile instead of onto the board.
+ *
+ * A discard renders only its top card, and by the time a reveal is dismissed
+ * that is usually no longer the card the reveal was showing -- the engine does
+ * not wait for the click, so everything that resolved behind the overlay has
+ * landed on top of it already. Matching on the pile's whole contents is what
+ * keeps the flight working in that very ordinary case; matching the rendered
+ * top card alone would almost never fire.
+ */
+function laidOutPile(id: string): Element | null {
+  for (const el of document.querySelectorAll(`[${CARD_FLIGHT_PILE_ATTR}]`)) {
+    if (!(el.getAttribute(CARD_FLIGHT_PILE_ATTR) ?? '').split(' ').includes(id)) continue
+    const r = el.getBoundingClientRect()
+    if (r.width && r.height) return el
+  }
+  return null
+}
+
+function cardsWithADestination(cards: Card[]): string[] {
+  return cards.map((c) => toCardContents(c).id).filter((id) => laidOutDestination(id))
+}
+
+/* A card-shaped hole left where a flying card is going to land.
+ *
+ * A view transition promotes the destination element out of the page for the
+ * duration -- one element cannot be in two places -- so the slot the card was
+ * already sitting in goes empty until the flight arrives, which reads as the
+ * card blinking out. These sit in the page (no transition name, so they are
+ * part of the root snapshot) and hold the space until the card is really back.
+ */
+const flightPlaceholders = ref<{ id: string; style: Record<string, string>; image?: string }[]>(
+  [],
+)
+
+/* What a promoted destination was showing, for the placeholder to keep showing.
+ *
+ * Only piles have one. A card flying back to its own slot leaves a slot that was
+ * empty anyway -- it is away being flown -- so a hole is the honest picture
+ * there. A discard is different: it is already showing a card, usually not even
+ * the one in flight, and that card has to stay put until the animation lands or
+ * the pile blinks out from under it.
+ */
+function pileImage(el: Element): string | undefined {
+  if (!el.hasAttribute(CARD_FLIGHT_PILE_ATTR)) return undefined
+  const img = el.querySelector('img')
+  return img instanceof HTMLImageElement ? img.src : undefined
+}
+
+function measureDestinations(ids: string[]) {
+  return ids.flatMap((id) => {
+    const el = laidOutDestination(id)
+    if (!el) return []
+    const r = el.getBoundingClientRect()
+    return [
+      {
+        id,
+        image: pileImage(el),
+        style: {
+          top: `${r.top}px`,
+          left: `${r.left}px`,
+          width: `${r.width}px`,
+          height: `${r.height}px`,
+        },
+      },
+    ]
+  })
+}
+
+/* Tear down a reveal, flying its cards home if they have anywhere to go.
+ * `hide` clears the overlay's own state and must NOT release `uiLock`: doing
+ * that inside the callback replays the queued GameUpdate mid-transition and
+ * re-renders the board out from under the cards being morphed. */
+function flyThenDismiss(cards: Card[], hide: () => void) {
+  const settle = () => {
+    flyingCardIds.value = new Set()
+    flightPlaceholders.value = []
+    uiLock.value = false
+  }
+
+  const release = () => {
+    hide()
+    settle()
+  }
+
+  const transitionDocument = document as TransitionDocument
+  const flying = cardsWithADestination(cards)
+  if (!transitionDocument.startViewTransition || settings.prefersReducedMotion || !flying.length) {
+    release()
+    return
+  }
+
+  // Measured before the transition starts, while the destinations are still
+  // laid out and unpromoted.
+  const placeholders = measureDestinations(flying)
+
+  try {
+    const transition = transitionDocument.startViewTransition(async () => {
+      // `hide` clears the overlay, which clears `previewedCardIds` and so
+      // un-hides the board copy -- it has to be visible in this new state or it
+      // captures an empty snapshot and flies as nothing. Naming it in the same
+      // render is what makes it the other end of the flight.
+      flyingCardIds.value = new Set(flying)
+      flightPlaceholders.value = placeholders
+      hide()
+      await nextTick()
+    })
+    // `finished` rejects when the transition is skipped. Either way the overlay
+    // is already gone and the lock has to come off, or the board stays frozen.
+    void transition.ready.catch(() => {})
+    transition.finished.then(settle, settle)
+  } catch (e) {
+    console.error(e)
+    release()
+  }
+}
+
+/* Whatever an overlay is currently showing. Derived rather than set at each call
+ * site so every entry point is covered -- the encounter revelation, the draw
+ * spotlight, and the dev demo alike -- and so it clears itself the moment the
+ * overlay does, which is exactly when the flight needs the board copy back. */
+watch(
+  [drawSpotlight, gameCard],
+  () => {
+    const cards = drawSpotlight.value?.cards ?? (gameCard.value ? [gameCard.value.card] : [])
+    previewedCardIds.value = new Set(cards.map((c) => toCardContents(c).id))
+  },
+  { immediate: true },
+)
+
+/* The slot is measured while the overlay is up, not when the flight starts.
+ *
+ * It has to be re-measured when the board changes: the client message announcing
+ * the draw arrives before the GameUpdate that actually puts the card in hand, so
+ * at the moment the overlay opens the destination often does not exist yet, and
+ * the hand reflows as it arrives. Placeholders are never cleared here -- they
+ * must outlive `previewedCardIds` to cover the flight -- only in `settle`. */
+watch(
+  [previewedCardIds, game],
+  async () => {
+    if (previewedCardIds.value.size === 0) return
+    await nextTick()
+    flightPlaceholders.value = measureDestinations([...previewedCardIds.value])
+  },
+  { immediate: true },
+)
+
+/* Built here rather than inline in the template: `view-transition-class` is not
+ * in Vue's CSSProperties, and a style literal in a template is checked against
+ * it strictly. */
+const revelationCardStyle = computed(() =>
+  gameCard.value
+    ? {
+        viewTransitionName: cardFlightTransitionName(gameCard.value.card),
+        viewTransitionClass: CARD_FLIGHT_TRANSITION_CLASS,
+      }
+    : undefined,
+)
+
+function dismissDrawSpotlight() {
+  const entry = drawSpotlight.value
+  if (!entry) return
+  flyThenDismiss(entry.cards, () => {
+    drawSpotlight.value = null
+  })
+}
+
+/* Undo rewinds past the draw or reveal, so it goes with it. */
+function clearDrawSpotlight() {
+  drawSpotlight.value = null
+  heldPendingDraws.value = []
+  previewedCardIds.value = new Set()
+  flyingCardIds.value = new Set()
+  flightPlaceholders.value = []
+}
+
+/* Card pop-up titles: most are i18n tokens, but a few the engine sends as fixed
+ * English words ("Revelation", "Revealed", an act's flip title). */
+const FIXED_CARD_TITLES: Record<string, string> = {
+  Revelation: 'gameUi.cardTitle.revelation',
+  Revealed: 'gameUi.cardTitle.revealed',
+  'A Mistake': 'gameUi.cardTitle.aMistake',
+  'The Bliss': 'gameUi.cardTitle.theBliss',
+  'The Brilliance': 'gameUi.cardTitle.theBrilliance',
+}
 
 const format = (str: string) => {
+  const fixed = FIXED_CARD_TITLES[str]
+  if (fixed) return t(fixed)
   return handleEmbeddedI18n(str, t)
 }
 
@@ -392,25 +808,68 @@ function handleSettingChange(event: Event) {
   }
 }
 
-function updateGameLog(nextLog: readonly string[]) {
-  const currentLog = gameLog.value
+/* What the legacy parser needs to tell a revealed location from an unrevealed
+   one. Only legacy rows consult it; structured refs carry faceDown already. */
+function legacyLocations(): LegacyLocationLookup {
+  const locations = game.value?.locations ?? {}
+  const lookup: LegacyLocationLookup = {}
+  for (const [id, location] of Object.entries(locations)) {
+    lookup[id] = { cardCode: location.cardCode, revealed: location.revealed }
+  }
+  return lookup
+}
+
+/* Scrollback: fetch the page before what we hold and prepend it.
+ *
+ * Replaces rather than merges, because `updateGameLog` would otherwise discard
+ * the older rows on the next GameUpdate -- the payload carries only the tail,
+ * so a live update must not be allowed to truncate what the reader has paged
+ * back to. `loadedOlder` keeps them. */
+const loadedOlder = shallowRef<readonly LogEntry[]>(Object.freeze([]))
+
+async function loadOlderLog(beforeSeq: number) {
+  try {
+    const rows = await Api.fetchLogBefore(props.gameId, beforeSeq)
+    if (rows.length === 0) return
+    const older = logRowsToEntries(rows, legacyLocations())
+    loadedOlder.value = Object.freeze([...older, ...loadedOlder.value])
+    gameLog.value = Object.freeze([...older, ...gameLog.value])
+  } catch (e) {
+    console.log(e)
+  }
+}
+
+function updateGameLog(nextLog: readonly LogRow[]) {
+  /* The payload carries a bounded tail and the log is append-only, so comparing
+     the ends is enough to skip a no-op rebuild without walking the rows. */
+  const current = gameLog.value
+  const last = nextLog[nextLog.length - 1]
   if (
-    currentLog.length === nextLog.length &&
-    currentLog[0] === nextLog[0] &&
-    currentLog[currentLog.length - 1] === nextLog[nextLog.length - 1]
+    current.length === nextLog.length &&
+    last?.tag === 'LogRowStructured' &&
+    last.contents.seq > 0 &&
+    current[current.length - 1]?.seq === last.contents.seq
   ) {
     return
   }
 
-  gameLog.value = Object.freeze([...nextLog])
+  /* Anything paged back to stays in front of the tail: the payload only carries
+     the newest rows, so rebuilding from it alone would throw the scrollback
+     away every time the game moved. */
+  gameLog.value = Object.freeze([
+    ...loadedOlder.value,
+    ...logRowsToEntries(nextLog, legacyLocations()),
+  ])
 }
 
+/* Drawn by the bar itself, not from a menu. Registered all the same, so the
+   binding and SkillTest's deep link still find it by id. */
 addEntry({
   id: 'viewSettings',
   icon: AdjustmentsHorizontalIcon,
   content: t('gameBar.viewSettings'),
-  shortcut: 'S',
-  nested: 'view',
+  binding: 'viewSettings',
+  nested: 'hidden',
   action: () => (showSettings.value = !showSettings.value),
 })
 
@@ -418,9 +877,24 @@ addEntry({
   id: 'viewHistory',
   icon: ClockIcon,
   content: t('gameBar.viewHistory'),
-  shortcut: 'H',
+  binding: 'viewHistory',
   nested: 'view',
+  section: 'panels',
   action: () => (showHistory.value = !showHistory.value),
+})
+
+/* Registered rather than written into the menu, so the View menu is built from
+   one list and the sections below do not have to special-case it. The key is
+   handled before `runMenuShortcut` ever sees it (it returns early), so naming
+   the binding here only labels the row -- it does not bind it twice. */
+addEntry({
+  id: 'shortcuts',
+  icon: BoltIcon,
+  content: t('gameBar.shortcuts'),
+  binding: 'showShortcuts',
+  nested: 'view',
+  section: 'preferences',
+  action: () => (showShortcuts.value = !showShortcuts.value),
 })
 
 // Computed
@@ -455,12 +929,45 @@ const choices = computed(() => {
   return choicesByPlayer.value.get(playerId.value) ?? []
 })
 const gameOver = computed(() => game.value?.gameState.tag === 'IsOver')
+const outcome = computed(() => game.value?.outcome ?? null)
+// A standalone scenario has no campaign, so the verdict is about the scenario.
+const outcomeLabel = computed(() => {
+  const o = outcome.value
+  if (!o) return t('gameOver')
+  const subject = game.value?.campaign ? 'campaign' : 'scenario'
+  if (o.result === 'Lost') return t(`${subject}Lost`)
+  // "The investigators win the campaign…?" is printed that way; say so rather
+  // than flattening it to a plain win.
+  if (o.certainty === 'Uncertain' && subject === 'campaign') return t('campaignWonUncertain')
+  return t(`${subject}Won`)
+})
+
+/* The clause the Campaign Guide attaches to the verdict, as its own line — the
+ * verdict is the headline, the caveat is the printed small print. */
+const outcomeNote = computed(() => {
+  const o = outcome.value
+  if (o?.note && te(o.note)) return t(o.note)
+  if (o?.certainty === 'Uncertain') return t('outcomeUncertain')
+  return null
+})
+// Seats pending a question, in table order. game.question is a server-side Map
+// keyed by PlayerId, so its JSON key order is UUID order, not seat order: taking
+// its head routes deck selection to a seat further down the table and leaves the
+// rows between it and the last answered one empty (#5925). IsChooseDecks carries
+// the seat list, which is also what ChooseDeck.vue orders its rows by.
+function pendingQuestionPlayers(g: Arkham.Game): string[] {
+  const asked = Object.keys(g.question).filter((pid) => !!g.question[pid])
+  const seats = g.gameState.tag === 'IsChooseDecks' ? g.gameState.contents : []
+  const ordered = seats.filter((pid) => asked.includes(pid))
+  return [...ordered, ...asked.filter((pid) => !ordered.includes(pid))]
+}
+
 const questionPlayerId = computed(() => {
   const currentGame = game.value
   if (!currentGame) return playerId.value
   if (playerId.value && currentGame.question[playerId.value]) return playerId.value
   if (solo.value && currentGame.gameState.tag === 'IsChooseDecks') {
-    return Object.keys(currentGame.question)[0] ?? playerId.value
+    return pendingQuestionPlayers(currentGame)[0] ?? playerId.value
   }
   return playerId.value
 })
@@ -478,34 +985,24 @@ watch(questionPlayerId, (owner) => {
 // after the upgrade component has unmounted, so its local waiting poll cannot
 // carry the UI through the whole chain. Keep the game view synchronized until
 // the engine leaves IsChooseDecks.
-let chooseDecksPoll: ReturnType<typeof setTimeout> | null = null
-async function pollChooseDecksState() {
-  try {
+const chooseDecksPoll = useStepPoller({
+  gameId: () => props.gameId,
+  onChange: async () => {
     const latest = await fetchGame(props.gameId, props.spectate)
     game.value = latest.game
     if (latest.playerId && !latest.game.question[playerId.value ?? '']) {
       playerId.value = latest.playerId
     }
     followPendingUpgradeQuestion(latest.game)
-    if (latest.game.gameState.tag === 'IsChooseDecks') {
-      chooseDecksPoll = setTimeout(pollChooseDecksState, 750)
-    } else {
-      chooseDecksPoll = null
-    }
-  } catch {
-    chooseDecksPoll = setTimeout(pollChooseDecksState, 1500)
-  }
-}
+  },
+  shouldContinue: () => game.value?.gameState.tag === 'IsChooseDecks',
+})
 
 watch(
   () => game.value?.gameState.tag,
   (tag) => {
-    if (tag === 'IsChooseDecks' && chooseDecksPoll === null) {
-      chooseDecksPoll = setTimeout(pollChooseDecksState, 500)
-    } else if (tag !== 'IsChooseDecks' && chooseDecksPoll !== null) {
-      clearTimeout(chooseDecksPoll)
-      chooseDecksPoll = null
-    }
+    if (tag === 'IsChooseDecks') chooseDecksPoll.start()
+    else chooseDecksPoll.stop()
   },
 )
 
@@ -527,7 +1024,7 @@ function followPendingUpgradeQuestion(g: Arkham.Game) {
   // Replacement investigators can produce follow-up trauma and setup questions
   // after ChooseUpgradeDeck has been answered. Keep following whichever solo
   // investigator owns the continuation instead of remaining on the answered tab.
-  const pendingPlayer = Object.keys(g.question)[0]
+  const pendingPlayer = pendingQuestionPlayers(g)[0]
   if (pendingPlayer) playerId.value = pendingPlayer
 }
 
@@ -554,6 +1051,7 @@ const isActualScenarioView = computed(() => {
   const activeQuestionTag = questionTag(question.value)
   return activeQuestionTag !== 'ChooseUpgradeDeck'
     && activeQuestionTag !== 'ChooseDeck'
+    && activeQuestionTag !== 'ChooseJoinDeck'
     && activeQuestionTag !== 'PickScenarioSettings'
     && activeQuestionTag !== 'PickCampaignSettings'
     && activeQuestionTag !== 'ContinueCampaign'
@@ -695,20 +1193,33 @@ watch(
     const [newId] = newVals
     if (!newId) return
     if (oldVals && newId === oldVals[0] && newVals[1] === oldVals[1]) return
-    await fetchGame(props.gameId, props.spectate).then(
-      async ({ game: newGame, playerId: newPlayerId, multiplayerMode, eventId }) => {
-        preloadImages(newGame)
-        ;(window as Window & { g?: Arkham.Game }).g = newGame
-        game.value = newGame
-        solo.value = multiplayerMode === 'Solo'
-        // Engage the Epic event this game belongs to even when the URL lacks
-        // ?event (e.g. entered via the join / take-a-seat path).
-        gamePayloadEventId.value = eventId
-        updateGameLog(newGame.log)
-        playerId.value = newPlayerId
-        ready.value = true
-      },
-    )
+    await fetchGame(props.gameId, props.spectate)
+      .then(
+        async ({ game: newGame, playerId: newPlayerId, multiplayerMode, eventId }) => {
+          preloadImages(newGame)
+          ;(window as Window & { g?: Arkham.Game }).g = newGame
+          game.value = newGame
+          solo.value = multiplayerMode === 'Solo'
+          // Engage the Epic event this game belongs to even when the URL lacks
+          // ?event (e.g. entered via the join / take-a-seat path).
+          gamePayloadEventId.value = eventId
+          updateGameLog(newGame.log)
+          playerId.value = newPlayerId
+          ready.value = true
+        },
+      )
+      .catch((err) => {
+        /* A game you hold no seat in answers 404: the handler looks for your
+         * player row and there is not one. An admin has somewhere to go with
+         * that -- the read-only admin view of the same game -- so send them
+         * there rather than leaving the page on its loading state. Everyone
+         * else keeps the error they were given. */
+        const status = (err as { response?: { status?: number } })?.response?.status
+        if (!props.spectate && userStore.isAdmin && status === 404) {
+          return router.replace({ name: 'AdminGame', params: { gameId: props.gameId } })
+        }
+        throw err
+      })
   },
   { immediate: true },
 )
@@ -731,15 +1242,37 @@ const gameCardOnlyDecoder = JsonDecoder.object<GameCardOnly>(
   'GameCard',
 )
 
+const gameDrewCardsDecoder = JsonDecoder.object<GameDrewCards>(
+  {
+    player: JsonDecoder.string(),
+    title: JsonDecoder.string(),
+    cards: JsonDecoder.array<Card>(cardDecoder, 'Card[]'),
+    kind: JsonDecoder.string(),
+  },
+  'GameDrewCards',
+)
+
 // Socket Handling
 const onError = () => {
   processing.value = false
+  storyAnswerPending.value = false
   if (game.value && oldQuestion.value) {
     setGameQuestion(oldQuestion.value)
   }
   socketError.value = true
+  /* The socket carries the token too, so a refused connection is often a dead
+   * sign-in rather than a lost network. One cheap authenticated call tells them
+   * apart: a 401 goes through the interceptor in main.ts and lands them on the
+   * sign-in form, anything else is left alone. Reconnects retry on a timer, so
+   * this is rate limited rather than one-shot -- a network blip must not spend
+   * the only probe, and this must not become a request storm. whoami only. */
+  if (Date.now() - lastAuthProbe > 30000) {
+    lastAuthProbe = Date.now()
+    void api.get('whoami').catch(() => {})
+  }
 }
 let hasConnectedOnce = false
+let lastAuthProbe = 0
 
 const onConnected = () => {
   socketError.value = false
@@ -771,7 +1304,7 @@ const qPop = () => {
   return resultQueue.value[qHead++]
 }
 let decoding = false
-let pendingUpdate: string | null = null
+let pendingUpdate: { payload: string; queued: boolean } | null = null
 
 function entitiesMoved(previous: Arkham.Game, current: Arkham.Game) {
   const placementChanged = (
@@ -789,24 +1322,43 @@ function entitiesMoved(previous: Arkham.Game, current: Arkham.Game) {
 function applyGameUpdate(updatedGame: Arkham.Game, locked: boolean) {
   const nextGame = locked ? { ...updatedGame, question: {} } : updatedGame
   const previousGame = game.value
+  /* Read before the blanking: a draw lives in the question, and the board needs
+   * it precisely while an overlay has the question hidden -- that is when the
+   * card flying out of the overlay needs a slot laid out to land in. */
+  const draws = pendingDraws(updatedGame, playerId.value ?? '')
   const apply = async () => {
     game.value = nextGame
+    heldPendingDraws.value = draws
+    storyAnswerPending.value = false
     await nextTick()
   }
   const transitionDocument = document as Document & {
-    startViewTransition?: (callback: () => Promise<void>) => unknown
+    startViewTransition?: (callback: () => Promise<void>) => { ready: Promise<void>; finished: Promise<void> }
   }
 
   if (previousGame && entitiesMoved(previousGame, nextGame) && transitionDocument.startViewTransition) {
-    transitionDocument.startViewTransition(apply)
+    const transition = transitionDocument.startViewTransition(apply)
+    // A skipped animation must not reject an otherwise successful game update.
+    void transition.ready.catch(() => {})
+    void transition.finished.catch(() => {})
   } else {
     void apply()
   }
 }
 
-function scheduleApplyUpdate(payload: string) {
+/* `queued` says whether the caller already put this update on the replay queue,
+ * which it does when the lock was held the moment the update arrived.
+ *
+ * The distinction matters because the lock is sampled again below, after the
+ * decode: an overlay can take it in between -- the draw spotlight does exactly
+ * that, from its own decode callback -- and then an update that arrived unlocked,
+ * and so was never queued, gets its question blanked with nothing left to restore
+ * it. That is a board that cannot be clicked, with no error, until a refetch. So
+ * when the lock is found to have been taken meanwhile, the update is queued here
+ * instead. */
+function scheduleApplyUpdate(payload: string, queued: boolean) {
   if (decoding) {
-    pendingUpdate = payload
+    pendingUpdate = { payload, queued }
     return
   }
   decoding = true
@@ -814,6 +1366,7 @@ function scheduleApplyUpdate(payload: string) {
     .decodePromise(payload)
     .then((updatedGame) => {
       const locked = uiLock.value
+      if (locked && !queued) qPush({ tag: 'GameUpdate', contents: payload })
       // Behind a revelation: refresh the board but keep the question hidden so the
       // player can't act until they dismiss it. On unlock the queued GameUpdate is
       // replayed (locked === false) and restores the real question + side effects.
@@ -837,8 +1390,13 @@ function scheduleApplyUpdate(payload: string) {
           questionTag(currentQuestion) === 'Read' &&
           ArkhamGame.choices(updatedGame, currentPlayer).length === 0 &&
           actionableQuestionPlayers.length > 0
+        // The server names the seat it parked on; fall back to seat order rather
+        // than the question map's UUID key order (#5925).
+        const activeIsAsked = !!updatedGame.question[updatedGame.activePlayerId]
         const nextQuestionPlayer = !questionPlayers.includes(currentPlayer)
-          ? questionPlayers[0]
+          ? activeIsAsked
+            ? updatedGame.activePlayerId
+            : pendingQuestionPlayers(updatedGame)[0]
           : currentReadIsWaiting
             ? actionableQuestionPlayers[0]
             : null
@@ -873,7 +1431,7 @@ function scheduleApplyUpdate(payload: string) {
       if (pendingUpdate) {
         const p = pendingUpdate
         pendingUpdate = null
-        scheduleApplyUpdate(p)
+        scheduleApplyUpdate(p.payload, p.queued)
       }
     })
 }
@@ -925,12 +1483,94 @@ function skipAllTriggers() {
   sendSkipFor(first.playerId, first.choiceIdx)
 }
 
-const { send, close } = useWebSocket(websocketUrl, {
+const { send, close, status: socketStatus } = useWebSocket(websocketUrl, {
   autoReconnect: true,
   onError,
   onConnected,
   onMessage,
 })
+
+// Give normal loading transitions time to settle. Log a serialised snapshot,
+// rather than a reactive object that DevTools may display with later values.
+// No tokens, deck contents or full game state belong in these diagnostics.
+watch(
+  () => JSON.stringify({
+    gameId: props.gameId,
+    ready: ready.value,
+    playerId: playerId.value,
+    gameState: game.value?.gameState,
+    phase: game.value?.phase,
+    scenarioId: game.value?.scenario?.id,
+    campaignStep: game.value?.scenario?.campaignStep?.tag,
+    activePlayerId: game.value?.activePlayerId,
+    questions: Object.fromEntries(Object.entries(game.value?.question ?? {}).map(
+      ([pid, q]) => [pid, questionTag(q)],
+    )),
+  }),
+  (snapshot, _previous, onCleanup) => {
+    const timer = window.setTimeout(() => {
+      const g = game.value
+      let reason: string | null = null
+      if (!ready.value || !g || !playerId.value) {
+        reason = 'Game view is still waiting for its initial game or player'
+      } else if (!g.campaign && g.gameState.tag !== 'IsPending' && g.gameState.tag !== 'IsOver') {
+        const tags = Object.values(g.question).map(questionTag)
+        const ownsQuestion = !!g.question[playerId.value]
+        if (questionTag(g.question[playerId.value]) === 'PickScenarioSettings') {
+          reason = 'Standalone settings have not advanced; an automatic submission or refresh may be pending'
+        } else if (!g.scenario && !ownsQuestion) {
+          reason = 'No scenario or current-player question is available to render'
+        } else if (g.gameState.tag !== 'IsActive' && tags.length === 0) {
+          reason = 'Standalone view has no active game or questions to render'
+        } else if (g.phase === 'CampaignPhase' && !ownsQuestion && !tags.includes('ChooseDeck')) {
+          reason = 'Standalone setup has no question for the current player'
+        }
+      }
+      if (reason) console.warn('[Arkham setup] Game view may be blank or waiting', JSON.stringify({
+        reason,
+        ...JSON.parse(snapshot),
+        socketStatus: socketStatus.value,
+        spectating: props.spectate,
+      }))
+    }, 5000)
+    onCleanup(() => window.clearTimeout(timer))
+  },
+  { immediate: true },
+)
+
+/* Put up in place of leaving at once when the players have gone: a watcher
+ * whose board vanished mid-scenario is owed the reason, and a toast on the way
+ * out of the page is easy to miss. Dismissing it goes home. */
+const roomAbandoned = ref(false)
+
+/* The room was deleted. Close before navigating: `autoReconnect` would
+ * otherwise bring the socket straight back up against a room the server has
+ * just removed, and recreate it. Going home rather than showing a dead board,
+ * because there is nothing left here to look at. */
+function roomClosed(reason: string) {
+  close()
+  /* Maintenance is the one reason the game still exists afterwards, so say so
+   * rather than "that game has been closed" -- which reads as though it were
+   * deleted. `setMaintenance` puts the notice up in place of the board; the
+   * socket carries this but no REST call has 503'd yet, so nothing else would. */
+  if (reason === 'maintenance') {
+    setMaintenance(true)
+  } else if (reason === 'abandoned') {
+    /* Only a spectator can receive this one -- it is sent because the last seat
+       left -- and the board behind the dialog is the last thing that happened,
+       which is worth leaving up while it is read. */
+    roomAbandoned.value = true
+    return
+  } else {
+    toast.info(t('gameClosed'), { timeout: 6000 })
+  }
+  router.push({ name: 'Home' })
+}
+
+function leaveAbandonedRoom() {
+  roomAbandoned.value = false
+  router.push({ name: 'Home' })
+}
 
 /*
  * A GameUpdate is the only message carrying new board state, and it reaches us
@@ -986,6 +1626,7 @@ async function resyncGame() {
     applyGameUpdate(refetched, uiLock.value)
     updateGameLog(refetched.log)
     processing.value = false
+    storyAnswerPending.value = false
   } catch (e) {
     console.error('Resync after reconnect failed', e)
   } finally {
@@ -1001,17 +1642,45 @@ function sendAnswer(payload: string) {
 }
 
 const handleResult = (result: ServerResult) => {
+  /* Ahead of the reset below: every other tag is the table moving, and clearing
+   * `processing` is how the board stops waiting. Somebody opening or closing a
+   * spectator tab is not that, and must not take the spinner off an answer that
+   * is still in flight. */
+  if (result.tag === 'GameWatcherCount') {
+    watcherCount.value = result.contents
+    return
+  }
   processing.value = false
   switch (result.tag) {
+    case 'RoomClosed':
+      roomClosed(result.contents)
+      return
+    case 'GameUnarchived':
+      unarchiving.value = false
+      archiveNotice.value = null
+      toast.success(t('archive.restored'), { timeout: 6000 })
+      return
+    case 'GameUnarchiveFailed':
+      unarchiving.value = false
+      toast.error(t('archive.restoreFailed'), { timeout: 8000 })
+      console.error('Unarchive failed', result.contents)
+      return
     case 'GameError':
       if (props.spectate) return
+      storyAnswerPending.value = false
       error.value = result.contents
       if (game.value && oldQuestion.value) {
         setGameQuestion(oldQuestion.value)
       }
       return
     case 'GameMessage':
-      gameLog.value = Object.freeze([...gameLog.value, localize(result.contents)])
+      /* A legacy flat line, parsed to parts once here rather than in a render
+         function. Structured entries do not come this way: they ride in the
+         game payload's log tail, so the log and the board move together. */
+      gameLog.value = Object.freeze([
+        ...gameLog.value,
+        legacyLogEntry(result.contents, 0, legacyLocations()),
+      ])
       return
     case 'GameShowDiscard':
       emitter.emit('showDiscards', result.contents)
@@ -1023,6 +1692,22 @@ const handleResult = (result: ServerResult) => {
       playAudioFile(result.contents)
       return
     case 'GameUI':
+      /* A bamf: see SmokePuffLayer.vue. Queued like any other blocking result
+       * when something already holds the lock, so the two halves of one
+       * vanishing play in order instead of on top of each other.
+       *
+       * The lock is NOT taken here. SmokePuffLayer takes it, because only it
+       * knows when the animation is over -- and if no layer is listening
+       * (outside a scenario, or the context failed) nothing is taken and
+       * nothing stalls, which is the right way round for a decoration. */
+      if (result.contents.startsWith('smokePuff:')) {
+        if (uiLock.value) {
+          qPush(result)
+          return
+        }
+        emitter.emit('arkham:smoke-puff', result.contents.slice('smokePuff:'.length))
+        return
+      }
       if (result.contents.startsWith('theSilence:')) {
         if (props.spectate) return
         const targetPlayer = result.contents.slice('theSilence:'.length)
@@ -1081,19 +1766,17 @@ const handleResult = (result: ServerResult) => {
       return
 
     case 'GameAchievement': {
-      // Non-blocking gold toast; vue-toastification stacks multiple unlocks.
-      // Strings are translated here because the toast container has no i18n.
+      // Non-blocking gold toast; several unlocks at once stack. Translated here
+      // rather than in the component so the component stays a dumb presenter.
       const tag = result.contents
-      toast(
+      toast.custom(
+        AchievementToast,
         {
-          component: markRaw(AchievementToast),
-          props: {
-            title: t('achievements.toastTitle'),
-            name: t(`achievements.entries.${tag}.name`),
-            text: t(`achievements.entries.${tag}.text`),
-          },
+          title: t('achievements.toastTitle'),
+          name: t(`${achievementEntryScope(tag)}.name`),
+          text: t(`${achievementEntryScope(tag)}.text`),
         },
-        { timeout: 8000, icon: false, closeButton: false, toastClassName: 'achievement-toast' },
+        { timeout: 8000, dismissible: false, className: 'achievement-toast' },
       )
       return
     }
@@ -1140,6 +1823,46 @@ const handleResult = (result: ServerResult) => {
           uiLock.value = false
         })
       return
+    case 'GameDrewCards': {
+      if (props.spectate) return
+      /* The one preference that costs nothing is read BEFORE the lock is taken: a
+       * draw nobody asked to see must not stall this client's queue even for the
+       * length of a decode. */
+      if (settings.drawSpotlight === 'off') return
+      if (uiLock.value) {
+        qPush(result)
+        return
+      }
+      /* Everything past here takes the lock FIRST and releases it on the paths
+       * that turn out not to open the spotlight, exactly as GameCardOnly does.
+       * Deferring the lock to the decode callback left a window in which this
+       * client looked unlocked while a spotlight was already on its way: another
+       * result popped off the replay queue could take the lock for its own overlay,
+       * and a GameUpdate handled in that window blanked its question against a lock
+       * that was not held when it arrived. */
+      uiLock.value = true
+      gameDrewCardsDecoder
+        .decodePromise(result as any)
+        .then((r) => {
+          if (!(solo.value === true || r.player === playerId.value)) {
+            uiLock.value = false
+            return
+          }
+          if (settings.drawSpotlight === 'upkeep' && r.kind !== 'upkeep') {
+            uiLock.value = false
+            return
+          }
+          // Re-takes the lock, and leaves it alone if it has nothing to show.
+          if (!showDrawSpotlight({ title: format(r.title), cards: r.cards })) {
+            uiLock.value = false
+          }
+        })
+        .catch((e) => {
+          console.error(e)
+          uiLock.value = false
+        })
+      return
+    }
     case 'SharedStateUpdate':
       // "Epic Multiplayer" shared-state feed riding on this group's game ws.
       // Forward it to the event store so the organizer bar's shared counters stay
@@ -1151,41 +1874,145 @@ const handleResult = (result: ServerResult) => {
       if (eid) void eventStore.load(eid).catch((e) => console.error(e))
       return
     }
-    case 'GameUpdate':
+    case 'PhaseChanged':
+      showPhaseNotification(result.contents as Phase)
+      return
+    case 'GameUpdate': {
       // Flush the latest state onto the board even while a revelation/modal holds
       // the UI lock, so the table behind it reflects the current situation instead
       // of freezing on the pre-revelation state (issue #4817). Keep it queued so
       // the pending question is only restored once every revelation is dismissed.
-      if (uiLock.value) qPush(result)
-      scheduleApplyUpdate(result.contents)
+      const queued = uiLock.value
+      if (queued) qPush(result)
+      scheduleApplyUpdate(result.contents, queued)
       return
+    }
   }
 }
 
 watch(uiLock, async () => {
   if (uiLock.value) return
-  // drain result queue
+  // Drain queued revelation/effect results first. Phase notifications start only
+  // after the last blocking result has finished, so they cannot race the overlay.
   for (;;) {
     const r = qPop()
     if (!r) break
     handleResult(r)
     if (uiLock.value) break
   }
+  if (!uiLock.value) void drainPhaseNotificationQueue()
 })
 
 const confirmingUndoScenario = ref(false)
 
-const actionMap = computed<Map<string, () => void>>(() => {
-  const map = new Map<string, () => void>()
+/* "Undo back to here", picked off a log entry. Holds the game step the entry
+   was written under plus a flat rendering of it, so the confirmation can name
+   what is about to be thrown away. */
+const confirmingUndoStep = ref<{ step: number; label: string } | null>(null)
+
+/* A menu entry names its shortcut so it follows the active keybinding profile;
+ * `shortcut` remains the raw-key escape hatch for keys no profile remaps. */
+const runMenuShortcut = (event: KeyboardEvent): boolean => {
   for (const item of menuItems.value) {
-    if (item.shortcut) map.set(item.shortcut, item.action)
+    if (item.binding ? isKey(item.binding, event) : item.shortcut === event.key) {
+      item.action()
+      return true
+    }
   }
-  return map
-})
+  return false
+}
+
+const menuShortcutKeys = (item: MenuEntry): string[] => {
+  if (item.binding) return shortcutKeys(item.binding)
+  return item.shortcut ? [item.shortcut] : []
+}
+
+/* The View menu, in blocks: what you can open, how the board is arranged, and
+   what you have set. An entry says which block it belongs to (see MenuSection),
+   so a panel registered by a scenario or an investigator lands in the right one
+   without this list knowing about it; an empty block draws nothing. */
+const VIEW_SECTIONS = [
+  { id: 'panels', label: 'gameBar.sectionPanels' },
+  { id: 'layout', label: 'gameBar.sectionLayout' },
+  { id: 'preferences', label: 'gameBar.sectionPreferences' },
+] as const
+
+const viewSections = computed(() =>
+  VIEW_SECTIONS.map((section) => ({
+    ...section,
+    items: menuItems.value.filter(
+      (item) => item.nested === 'view' && (item.section ?? 'panels') === section.id,
+    ),
+  })).filter((section) => section.items.length > 0),
+)
+
+/* The card under the cursor as a debug target. `data-id` sits on the card image for
+ * assets, enemies and locations, and on the two wrappers an investigator renders as
+ * -- the same four kinds `debugCardDrop` can aim at with a drag.
+ *
+ * `closest` rather than the element itself, because these keys are pressed while
+ * pointing at whatever happens to be on top: a status badge, a token pool, the
+ * action pips over a portrait. The nearest ancestor wins, so an asset in a player
+ * area still resolves to the asset and not to the investigator behind it. */
+const hoveredCardTarget = (): SealTarget | null => {
+  const id = document
+    .elementFromPoint(mouseX, mouseY)
+    ?.closest('[data-id]')
+    ?.getAttribute('data-id')
+  const currentGame = game.value
+  if (!id || !currentGame) return null
+  if (currentGame.assets[id]) return assetTarget(id)
+  if (currentGame.enemies[id]) return enemyTarget(id)
+  if (currentGame.locations[id]) return locationTarget(id)
+  if (currentGame.investigators[id]) return investigatorTarget(id)
+  return null
+}
+
+const HOVER_TOKENS: Record<Exclude<HoverAction, 'exhaustHovered'>, PlaceableToken> = {
+  placeDamage: 'Damage',
+  placeHorror: 'Horror',
+  placeDoom: 'Doom',
+  placeClue: 'Clue',
+  placeResource: 'Resource',
+}
+
+/* Runs before the board-level shortcuts, and only when a card is really under the
+ * cursor, which is what lets one press place a resource on the card you are pointing
+ * at and take resources from the pool otherwise -- the way SCE's numpad 9 does.
+ *
+ * Debug-only, because placing a token is not a player action here: the engine owns
+ * every token on the table. */
+const runHoverShortcut = (event: KeyboardEvent): boolean => {
+  if (!debug.active) return false
+  const currentGame = game.value
+  if (!currentGame) return false
+
+  const target = hoveredCardTarget()
+  if (!target) return false
+
+  if (isHoverKey('exhaustHovered', event)) {
+    if (target.tag !== 'AssetTarget') return false
+    const exhausted = currentGame.assets[target.contents]?.exhausted
+    debug.send(currentGame.id, { tag: exhausted ? 'Ready' : 'Exhaust', contents: target })
+    return true
+  }
+
+  for (const [action, token] of Object.entries(HOVER_TOKENS)) {
+    if (!isHoverKey(action as HoverAction, event)) continue
+    // Same convention as dragging a token out of the debug panel: shift places five.
+    placeTokensOn(currentGame.id, target, token, event.shiftKey ? 5 : 1)
+    return true
+  }
+
+  return false
+}
 
 const canUndoScenario = computed(() => {
   if (!game.value) return false
-  return game.value.scenarioSteps > 1
+  // Not a flat 1: a game whose scenario handed off to a second part inside the
+  // same game (Fortune and Folly, Part II) starts that part partway up the
+  // scenarioSteps count. Older games have no boundary and fall back to 1.
+  return game.value.scenarioSteps > (game.value.undoScenarioStep ?? 1)
 })
 
 const canUndoBoundary = (boundary: number | null): boolean => {
@@ -1291,9 +2118,11 @@ const feedKonami = (rawKey: string): boolean => {
 // Keyboard Shortcuts
 const handleKeyPress = (event: KeyboardEvent) => {
   if (filingBug.value) return
-  if (event.ctrlKey) return
-  if (event.metaKey) return
+  if (isTypingTarget(event.target)) return
   if (event.altKey) return
+  /* Ctrl/Cmd chords stay the browser's unless the active profile actually asked
+   * for one -- the TTS profile puts undo on Ctrl+Z. */
+  if ((event.ctrlKey || event.metaKey) && !anyBindingMatches(event)) return
 
   if (feedKonami(event.key)) return
 
@@ -1325,9 +2154,10 @@ const handleKeyPress = (event: KeyboardEvent) => {
       confirmingUndoScenario.value = true
       return
     }
-    // Pressing U again while armed = single undo (re-pressing the prefix)
-    if (k === 'u') {
+    // Pressing the prefix again while armed = single undo
+    if (isKey('undo', event) || isKey('undoChord', event)) {
       clearUndoChord()
+      event.preventDefault()
       undo()
       return
     }
@@ -1335,28 +2165,43 @@ const handleKeyPress = (event: KeyboardEvent) => {
     clearUndoChord()
   }
 
-  if (event.key === 'u') {
+  if (isKey('undo', event)) {
+    event.preventDefault()
     undo()
     return
   }
 
-  if (event.key === 'U') {
+  if (isKey('undoChord', event)) {
     armUndoChord()
     return
   }
 
-  if (event.key === 'D') {
+  if (isKey('toggleDebug', event)) {
     debug.toggle()
     return
   }
 
-  if (event.key === '?') {
+  if (isKey('showShortcuts', event)) {
     showShortcuts.value = !showShortcuts.value
     return
   }
 
-  if (event.key === ' ' || event.code === 'Space') {
+  if (runHoverShortcut(event)) return
+
+  if (isKey('continue', event) || event.code === 'Space') {
     event.preventDefault()
+
+    // Dismissing the draw spotlight runs the flight to the hand, so it cannot go
+    // through continueUI's blunt teardown.
+    if (drawSpotlight.value) {
+      dismissDrawSpotlight()
+      return
+    }
+
+    if (gameCard.value || tarotCards.value.length > 0) {
+      continueUI()
+      return
+    }
 
     const skipTriggers = choices.value.findIndex(
       (c) => c.tag === Message.MessageType.SKIP_TRIGGERS_BUTTON,
@@ -1394,7 +2239,7 @@ const handleKeyPress = (event: KeyboardEvent) => {
     return
   }
 
-  if (event.key === 'd') {
+  if (isKey('draw', event)) {
     const draw = choices.value.findIndex((c) => {
       if (c.tag !== Message.MessageType.COMPONENT_LABEL) return false
       if (c.component.tag !== 'InvestigatorDeckComponent') return false
@@ -1414,7 +2259,7 @@ const handleKeyPress = (event: KeyboardEvent) => {
     return
   }
 
-  if (event.key === 'r') {
+  if (isKey('takeResources', event)) {
     const resource = choices.value.findIndex((c) => {
       if (c.tag !== Message.MessageType.COMPONENT_LABEL) return false
       if (c.component.tag !== 'InvestigatorComponent') return false
@@ -1426,27 +2271,8 @@ const handleKeyPress = (event: KeyboardEvent) => {
     return
   }
 
-  if (event.key === 'e') {
+  if (isKey('endTurn', event)) {
     if (!game.value || !playerId.value) return
-    const elementUnderMouse = document.elementFromPoint(mouseX, mouseY)
-    if (debug.active && elementUnderMouse) {
-      const dataId = elementUnderMouse.getAttribute('data-id')
-      if (dataId && game.value.assets[dataId]) {
-        const exhausted = elementUnderMouse.classList.contains('exhausted')
-        if (exhausted) {
-          debug.send(game.value.id, {
-            tag: 'Ready',
-            contents: { tag: 'AssetTarget', contents: dataId },
-          })
-        } else {
-          debug.send(game.value.id, {
-            tag: 'Exhaust',
-            contents: { tag: 'AssetTarget', contents: dataId },
-          })
-        }
-        return
-      }
-    }
     const endTurn = choices.value.findIndex((c) => {
       if (c.tag !== Message.MessageType.END_TURN_BUTTON) return false
       return game.value?.investigators[c.investigatorId]?.playerId === playerId.value
@@ -1455,7 +2281,7 @@ const handleKeyPress = (event: KeyboardEvent) => {
     return
   }
 
-  actionMap.value.get(event.key)?.()
+  runMenuShortcut(event)
 }
 
 // Sidebar
@@ -1468,61 +2294,134 @@ const toggleSidebar = function () {
 
 // Undo
 const undoLock = ref(false)
-async function undo() {
-  processing.value = true
-  const oldQuestion = game.value?.question
-  if (game.value) setGameQuestion({})
-  resultQueue.value = []
-  gameCard.value = null
-  tarotCards.value = []
-  uiLock.value = false
-  if (undoLock.value) return
-  undoLock.value = true
-  try {
-    await undoChoice(props.gameId, debug.active)
-  } catch (e) {
-    processing.value = false
-    if (game.value && oldQuestion) setGameQuestion(oldQuestion)
-    console.log(e)
+
+/* An undo the server refused because the history is in cold storage, and the
+ * fetch that is putting it back. See `noticeArchive`. */
+const archiveNotice = ref<{ reason: string; archive: GameArchive } | null>(null)
+const unarchiving = ref(false)
+
+type ArchiveRefusal = {
+  response?: { status?: number; data?: { error?: string; archive?: GameArchive } }
+}
+
+/* Turn a refused undo into the one thing the player can do about it.
+ *
+ * Nothing checks for an archive in advance -- the game payload carries no
+ * archived flag, because it would be false for all but a handful of games -- so
+ * a 409 from an undo is where this surfaces, and this is the only place in the
+ * client that has to know archives exist.
+ *
+ * Returns whether the error was handled, so the caller can fall through to its
+ * ordinary reporting for anything else. */
+function noticeArchive(e: unknown): boolean {
+  const response = (e as ArchiveRefusal).response
+  if (response?.status !== 409) return false
+  const reason = response.data?.error
+  const archive = response.data?.archive
+  if (!archive) return false
+  if (reason === 'restoring') {
+    // Someone at the table already asked; the outcome arrives on the socket.
+    unarchiving.value = true
+    toast.info(t('archive.alreadyRestoring'), { timeout: 6000 })
+    return true
   }
-  undoLock.value = false
+  if (reason !== 'archived' && reason !== 'restoreFailed') return false
+  archiveNotice.value = { reason, archive }
+  return true
 }
 
-async function undoScenario() {
-  confirmingUndoScenario.value = false
-  processing.value = true
-  if (game.value) setGameQuestion({})
-  resultQueue.value = []
-  gameCard.value = null
-  tarotCards.value = []
-  uiLock.value = false
-  undoScenarioChoice(props.gameId)
+async function requestUnarchive() {
+  const notice = archiveNotice.value
+  archiveNotice.value = null
+  if (!notice) return
+  unarchiving.value = true
+  try {
+    await unarchiveGame(props.gameId)
+  } catch (e) {
+    unarchiving.value = false
+    toast.error(t('archive.restoreFailed'), { timeout: 8000 })
+    console.error(e)
+  }
 }
 
-async function undoBoundary(call: (gameId: string) => Promise<void>) {
+/*
+ * Every undo goes through here so the lock is taken BEFORE any UI state is
+ * touched and released in `finally`.
+ *
+ * Both halves matter. Guarding after the state wipe meant a press that lost the
+ * race still blanked the question and then returned without sending anything --
+ * the board went empty and stayed empty. And releasing only on the happy path
+ * meant a single request that never settled left `undoLock` true for the life of
+ * the page, after which every press was a silent no-op: no request, no error,
+ * nothing in the console, just a dead Undo button. The undo calls carry their own
+ * timeout (see api.ts) so the promise always settles and this `finally` can run.
+ */
+async function runUndo(call: (gameId: string) => Promise<void>) {
   if (undoLock.value) return
+  undoLock.value = true
   processing.value = true
   const oldQuestion = game.value?.question
   if (game.value) setGameQuestion({})
   resultQueue.value = []
   gameCard.value = null
   tarotCards.value = []
+  clearDrawSpotlight()
   uiLock.value = false
-  undoLock.value = true
   try {
     await call(props.gameId)
   } catch (e) {
     processing.value = false
     if (game.value && oldQuestion) setGameQuestion(oldQuestion)
-    console.log(e)
+    if (!noticeArchive(e)) console.log(e)
+  } finally {
+    undoLock.value = false
   }
-  undoLock.value = false
 }
 
-const undoActionStart = () => undoBoundary(undoAction)
-const undoTurnStart = () => undoBoundary(undoTurn)
-const undoPhaseStart = () => undoBoundary(undoPhase)
-const undoRoundStart = () => undoBoundary(undoRound)
+async function undo() {
+  await runUndo((gameId) => undoChoice(gameId, debug.active))
+}
+
+async function undoScenario() {
+  confirmingUndoScenario.value = false
+  await runUndo(undoScenarioChoice)
+}
+
+/* Who a typed line is attributed to: this client's own seat, falling back to
+   whoever is active (a multihanded-solo player holds several seats, and any of
+   them is a truthful attribution). */
+const chatInvestigatorId = computed(() => {
+  const g = game.value
+  if (!g) return null
+  const mine = Object.values(g.investigators).find((i) => i.playerId === playerId.value)
+  return mine?.id ?? g.activeInvestigatorId ?? null
+})
+
+async function say(text: string) {
+  const iid = chatInvestigatorId.value
+  if (!iid) return
+  try {
+    await Api.sayInLog(props.gameId, iid, text)
+  } catch (e) {
+    console.log(e)
+  }
+}
+
+function requestUndoToStep(step: number, label: string) {
+  confirmingUndoStep.value = { step, label }
+}
+
+async function undoToStepConfirmed() {
+  const pending = confirmingUndoStep.value
+  confirmingUndoStep.value = null
+  if (!pending) return
+  await runUndo((gameId) => undoToStep(gameId, pending.step))
+}
+
+const undoActionStart = () => runUndo(undoAction)
+const undoTurnStart = () => runUndo(undoTurn)
+const undoPhaseStart = () => runUndo(undoPhase)
+const undoRoundStart = () => runUndo(undoRound)
 
 const filingBug = ref(false)
 const submittingBug = ref(false)
@@ -1556,11 +2455,19 @@ async function fileBug() {
     })
 }
 
-const continueUI = () => {
+const clearRevealState = () => {
   gameCard.value = null
   showTheSilenceModal.value = false
   tarotCards.value = []
-  uiLock.value = false
+  drawSpotlight.value = null
+}
+
+/* The revealed card flies to whatever it became -- the enemy that spawned, the
+ * treachery in the threat area, the location placed on the map. Tarot and The
+ * Silence carry no card, so they fall through to a plain dismissal. */
+const continueUI = () => {
+  const card = gameCard.value?.card
+  flyThenDismiss(card ? [card] : [], clearRevealState)
 }
 
 function preloadImages(game: Arkham.Game): void {
@@ -1643,8 +2550,19 @@ function shouldPreserveFocusedChaosWindow() {
 // returns a new question after each card, and clearing the old one eagerly makes
 // the modal disappear and reappear between those responses.
 function shouldPreserveFocusedCardChoice() {
-  if (!game.value || !playerId.value || game.value.focusedCards.length === 0) return false
+  if (!game.value || !playerId.value) return false
+  // Not just `focusedCards`: a look that leaves its cards in the search results
+  // (putting them back in any order) is the same one-at-a-time modal.
+  if (ArkhamGame.revealedCards(game.value, playerId.value).length === 0) return false
   return Boolean(game.value.question[playerId.value])
+}
+
+// Read questions (story passages, interludes, resolutions) render as a full-page
+// spread rather than a widget over the board.
+function isStoryQuestion(question: Question | null | undefined): boolean {
+  if (!question) return false
+  const inner = question.tag === 'QuestionLabel' ? question.question : question
+  return inner?.tag === 'Read'
 }
 
 // Callbacks
@@ -1654,7 +2572,14 @@ async function choose(idx: number) {
     oldQuestion.value = game.value.question
     const questionVersion = game.value.scenarioSteps
     if (!shouldPreserveFocusedChaosWindow() && !shouldPreserveFocusedCardChoice()) {
-      setGameQuestion({})
+      // A story screen is the whole page. Blanking its question empties the view
+      // for the round-trip and the next passage pops in from nothing, so hold the
+      // text and mark its choices spent instead.
+      if (isStoryQuestion(game.value.question[playerId.value ?? ''])) {
+        storyAnswerPending.value = true
+      } else {
+        setGameQuestion({})
+      }
     }
     sendAnswer(
       JSON.stringify({
@@ -1665,11 +2590,36 @@ async function choose(idx: number) {
   }
 }
 
-async function chooseDeck(deckId: string): Promise<void> {
+/* Answer a one-at-a-time question in one go, in the order given. The engine
+ * resolves every choice in a single pass, so the whole sequence is one action
+ * and one undo step -- answering them one at a time leaves a step per choice,
+ * and undoing into the middle of a sequence strands the rest of it. Provided
+ * rather than emitted: the components between here and the panel that needs it
+ * would otherwise each have to relay an event they have no use for. */
+async function chooseOrdered(choices: number[]) {
+  if (processing.value || choices.length === 0) return
+  if (!game.value || props.spectate) return
+
+  oldQuestion.value = game.value.question
+  const questionVersion = game.value.scenarioSteps
+  if (!shouldPreserveFocusedChaosWindow() && !shouldPreserveFocusedCardChoice()) {
+    setGameQuestion({})
+  }
+  sendAnswer(
+    JSON.stringify({
+      tag: 'OrderedAnswer',
+      contents: { choices, playerId: playerId.value, questionVersion },
+    }),
+  )
+}
+
+/* An overlay chosen at deck selection applies to this game only -- it is sent
+ * with the answer rather than saved to the deck. */
+async function chooseDeck(deckId: string, overlay: any = null): Promise<void> {
   if (game.value && !props.spectate) {
     oldQuestion.value = game.value.question
     setGameQuestion({})
-    sendAnswer(JSON.stringify({ tag: 'DeckAnswer', deckId, playerId: playerId.value }))
+    sendAnswer(JSON.stringify({ tag: 'DeckAnswer', deckId, playerId: playerId.value, overlay }))
   }
 }
 
@@ -1715,13 +2665,6 @@ async function chooseAmounts(amounts: Record<string, number>): Promise<void> {
       }),
     )
   }
-}
-
-function localize(str: string): string {
-  if (str.startsWith('$')) {
-    return t(str.slice(1))
-  }
-  return str
 }
 
 async function update(state: Arkham.Game) {
@@ -1772,13 +2715,26 @@ provide('switchInvestigator', switchInvestigator)
 provide('solo', solo)
 provide('spectate', computed(() => props.spectate))
 provide('processing', processing)
+provide('chooseOrdered', chooseOrdered)
+provide('storyAnswerPending', storyAnswerPending)
 provide('uiLock', uiLock)
+provide(CARD_FLIGHT_STATE, { previewed: previewedCardIds, flying: flyingCardIds })
+provide(PENDING_DRAWS, heldPendingDraws)
 provide('skipAllTriggers', skipAllTriggers)
 provide('skipAllAvailable', skipAllAvailable)
 provide('skipAllInProgress', skipAllInProgress)
-provide('showOtherPlayersHands', showOtherPlayersHands)
+/* A spectator sees every hand. The setting is a player's, about how much of the
+ * table they want on screen while playing their own seat; somebody watching has
+ * no seat to keep anything secret from, and the settings panel it is toggled in
+ * is not rendered for them to reach it in the first place. */
+provide(
+  'showOtherPlayersHands',
+  computed(() => props.spectate || showOtherPlayersHands.value),
+)
 
 function updateFocusLight() {
+  if (!realityAcidLightActive.value) return
+
   const highlighted = [...document.querySelectorAll<HTMLElement>(
     '.source-highlight, .ability-target, .card-frame-inner.highlighted, .cards-under-indicator--highlighted',
   )].find((el) => {
@@ -1800,6 +2756,7 @@ function updateFocusLight() {
 }
 
 function scheduleFocusLightUpdate() {
+  if (!realityAcidLightActive.value) return
   if (focusLightAnimationFrame !== null) return
   focusLightAnimationFrame = requestAnimationFrame(() => {
     focusLightAnimationFrame = null
@@ -1807,9 +2764,36 @@ function scheduleFocusLightUpdate() {
   })
 }
 
+// One scenario renders this light, but the observer is a body-wide subtree
+// watch on every class change and the sweep it schedules reads a rect per
+// match. Arm it only when something is actually drawing from it.
+function connectFocusLightObserver() {
+  if (focusLightObserver) return
+  focusLightObserver = new MutationObserver(scheduleFocusLightUpdate)
+  focusLightObserver.observe(document.body, { attributes: true, attributeFilter: ['class'], subtree: true })
+  scheduleFocusLightUpdate()
+}
+
+function disconnectFocusLightObserver() {
+  focusLightObserver?.disconnect()
+  focusLightObserver = null
+  if (focusLightAnimationFrame !== null) {
+    cancelAnimationFrame(focusLightAnimationFrame)
+    focusLightAnimationFrame = null
+  }
+  focusLightX.value = -1000
+  focusLightY.value = -1000
+}
+
+watch(realityAcidLightActive, (active) => {
+  if (active) connectFocusLightObserver()
+  else disconnectFocusLightObserver()
+})
+
 const onMove = (event: MouseEvent) => {
   mouseX = event.clientX
   mouseY = event.clientY
+  if (!realityAcidLightActive.value) return
   flashlightX.value = event.clientX
   flashlightY.value = event.clientY
   scheduleFocusLightUpdate()
@@ -1834,10 +2818,54 @@ onMounted(() => {
   }
   ;(window as any).undo = undo
   ;(window as any).debugChoose = choose
+  /* Lets a dev build fire each draw-spotlight treatment against a real board
+   * without an engine change behind it, so the look can be chosen before the
+   * wiring exists. Dev only: it fabricates a reveal the game never had. */
+  if (isDevBuild()) {
+    ;(window as any).__drawSpotlightDemo = (opts: { count?: number } = {}) => {
+      const g = game.value
+      if (!g) return 'no game loaded'
+      /* Cards whose hand slot is actually on screen, so the flight on dismiss
+       * lands somewhere real -- the whole point of looking at it. An inactive
+       * investigator tab keeps its board in the DOM at `display: none`, so
+       * "in hand" is not the same as "visible", and the seat that owns this
+       * playerId is not necessarily the tab being shown. */
+      const onScreen = (cards: Card[]) =>
+        cards.filter((c) => laidOutDestination(toCardContents(c).id))
+      let investigator = Object.values(g.investigators).find(
+        (i) => i.playerId === playerId.value,
+      )
+      let pool = onScreen(investigator?.hand ?? [])
+      if (pool.length === 0) {
+        const shown = Object.values(g.investigators).find((i) => onScreen(i.hand ?? []).length)
+        if (shown) {
+          investigator = shown
+          pool = onScreen(shown.hand)
+        }
+      }
+      if (pool.length === 0) return 'no hand cards are visible to fly to'
+      const cards = pool.slice(0, Math.max(1, opts.count ?? 1))
+      // Built as the embedded-i18n string the server actually sends, and run
+      // through the same `format`, so the demo cannot drift from the real thing.
+      const name = investigator ? localizedInvestigatorName(investigator.name.title) : t('gameUi.someone')
+      const key = cards.length > 1 ? 'drewCards' : 'drewCard'
+      const title = format(`$${key} iname=s:"${name}" count=i:${cards.length}`)
+      showDrawSpotlight({ cards, title })
+      return { count: cards.length }
+    }
+    /* Feed a raw server result straight into the socket handler, so the decode
+     * and the preference gating can be exercised without a server that emits it
+     * yet. Takes the same JSON the websocket carries. */
+    ;(window as any).__feedServerResult = (payload: any) => {
+      handleResult(typeof payload === 'string' ? JSON.parse(payload) : payload)
+    }
+    ;(window as any).__drawSpotlightClear = () => {
+      clearDrawSpotlight()
+      uiLock.value = false
+    }
+  }
   document.addEventListener('mousemove', onMove, { passive: true })
-  focusLightObserver = new MutationObserver(scheduleFocusLightUpdate)
-  focusLightObserver.observe(document.body, { attributes: true, attributeFilter: ['class'], subtree: true })
-  scheduleFocusLightUpdate()
+  if (realityAcidLightActive.value) connectFocusLightObserver()
   document.addEventListener('keydown', handleKeyPress)
   window.addEventListener('arkham-setting-change', handleSettingChange)
 })
@@ -1850,10 +2878,13 @@ onUnmounted(() => {
   focusLightObserver = null
   if (focusLightAnimationFrame !== null) cancelAnimationFrame(focusLightAnimationFrame)
   window.removeEventListener('arkham-setting-change', handleSettingChange)
-  if (chooseDecksPoll !== null) clearTimeout(chooseDecksPoll)
+  if (processingTimer !== null) clearTimeout(processingTimer)
   delete (window as any).sendDebug
   delete (window as any).undo
   delete (window as any).debugChoose
+  delete (window as any).__drawSpotlightDemo
+  delete (window as any).__drawSpotlightClear
+  delete (window as any).__feedServerResult
   emitter.off('playabilityResult', onPlayabilityResult)
   close()
 })
@@ -1868,7 +2899,14 @@ onUnmounted(() => {
       </section>
     </div>
   </div>
-  <div id="game" v-else-if="ready && game && playerId" :style="{ '--epic-bar-height': epicBarHeight + 'px' }">
+  <div id="game" v-else-if="ready && game && playerId" :class="{ 'game--inline-modals': inlineModals }" :style="{ '--epic-bar-height': epicBarHeight + 'px' }">
+    <dialog v-if="roomAbandoned" class="error-dialog">
+      <h2>{{ $t('gameAbandonedTitle') }}</h2>
+      <p>{{ $t('gameAbandoned') }}</p>
+      <div class="buttons">
+        <button @click="leaveAbandonedRoom">{{ $t('close') }}</button>
+      </div>
+    </dialog>
     <dialog v-if="error" class="error-dialog">
       <h2>{{ $t('error') }}</h2>
       <p class="error-message">{{ error }}</p>
@@ -1880,7 +2918,18 @@ onUnmounted(() => {
         <button @click="error = null">{{ $t('close') }}</button>
       </div>
     </dialog>
-    <div v-if="processing" class="processing">
+    <Transition name="phase-notification">
+      <div
+        v-if="phaseNotification"
+        class="phase-notification"
+        :style="{ '--phase-color': phaseNotificationColor }"
+        role="status"
+        aria-live="polite"
+      >
+        <span :key="phaseNotification" class="phase-notification__name">{{ $t(`phaseTransition.${phaseNotification}`) }}</span>
+      </div>
+    </Transition>
+    <div v-if="showProcessing" class="processing">
       <LottieAnimation
         :animation-data="processingJSON"
         :auto-play="true"
@@ -1906,6 +2955,7 @@ onUnmounted(() => {
       <div class="shortcuts-modal">
         <div class="shortcuts-header">
           <h2 class="shortcuts-title">{{ $t('gameBar.shortcutsTitle') }}</h2>
+          <p class="shortcuts-profile">{{ $t(`gameBar.settings.keybindingProfile.${keybindingProfile}`) }}</p>
         </div>
 
         <div class="shortcuts-body">
@@ -1914,19 +2964,19 @@ onUnmounted(() => {
             <div class="shortcut-list">
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutSkipTriggers') }}</div>
-                <div class="shortcut-keys"><kbd> </kbd></div>
+                <div class="shortcut-keys"><kbd>{{ shortcutKeys('continue').join('+') }}</kbd></div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutEndTurn') }}</div>
-                <div class="shortcut-keys"><kbd>e</kbd></div>
+                <div class="shortcut-keys"><kbd>{{ shortcutKeys('endTurn').join('+') }}</kbd></div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutDraw') }}</div>
-                <div class="shortcut-keys"><kbd>d</kbd></div>
+                <div class="shortcut-keys"><kbd>{{ shortcutKeys('draw').join('+') }}</kbd></div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutTakeResources') }}</div>
-                <div class="shortcut-keys"><kbd>r</kbd></div>
+                <div class="shortcut-keys"><kbd>{{ shortcutKeys('takeResources').join('+') }}</kbd></div>
               </div>
             </div>
           </section>
@@ -1936,37 +2986,49 @@ onUnmounted(() => {
             <div class="shortcut-list">
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutUndo') }}</div>
-                <div class="shortcut-keys"><kbd>u</kbd></div>
+                <div class="shortcut-keys"><kbd>{{ shortcutKeys('undo').join('+') }}</kbd></div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('game.shortcutUndoActionStart') }}</div>
                 <div class="shortcut-keys">
-                  <kbd>U</kbd><span class="chord-arrow">+</span><kbd>A</kbd>
+                  <kbd>{{ shortcutKeys('undoChord').join('+') }}</kbd><span class="chord-arrow">+</span><kbd>A</kbd>
                 </div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('game.shortcutUndoTurnStart') }}</div>
                 <div class="shortcut-keys">
-                  <kbd>U</kbd><span class="chord-arrow">+</span><kbd>T</kbd>
+                  <kbd>{{ shortcutKeys('undoChord').join('+') }}</kbd><span class="chord-arrow">+</span><kbd>T</kbd>
                 </div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('game.shortcutUndoPhaseStart') }}</div>
                 <div class="shortcut-keys">
-                  <kbd>U</kbd><span class="chord-arrow">+</span><kbd>P</kbd>
+                  <kbd>{{ shortcutKeys('undoChord').join('+') }}</kbd><span class="chord-arrow">+</span><kbd>P</kbd>
                 </div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('game.shortcutUndoRoundStart') }}</div>
                 <div class="shortcut-keys">
-                  <kbd>U</kbd><span class="chord-arrow">+</span><kbd>R</kbd>
+                  <kbd>{{ shortcutKeys('undoChord').join('+') }}</kbd><span class="chord-arrow">+</span><kbd>R</kbd>
                 </div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutRestartScenario') }}</div>
                 <div class="shortcut-keys">
-                  <kbd>U</kbd><span class="chord-arrow">+</span><kbd>S</kbd>
+                  <kbd>{{ shortcutKeys('undoChord').join('+') }}</kbd><span class="chord-arrow">+</span><kbd>S</kbd>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Debug-only: placing a token is not a player action, the engine owns them. -->
+          <section v-if="debug.active" class="shortcuts-section">
+            <h3 class="section-title">{{ $t('game.shortcutSection.hovered') }}</h3>
+            <p class="section-hint">{{ $t('game.shortcutHover.hint') }}</p>
+            <div class="shortcut-list">
+              <div v-for="[action, binding] in boundHoverActions" :key="action" class="shortcut-row">
+                <div class="shortcut-name">{{ $t(`game.shortcutHover.${action}`) }}</div>
+                <div class="shortcut-keys"><kbd>{{ binding.display.join('+') }}</kbd></div>
               </div>
             </div>
           </section>
@@ -1976,17 +3038,27 @@ onUnmounted(() => {
             <div class="shortcut-list">
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutShowOrHideShortcuts') }}</div>
-                <div class="shortcut-keys"><kbd>?</kbd></div>
+                <div class="shortcut-keys"><kbd>{{ shortcutKeys('showShortcuts').join('+') }}</kbd></div>
               </div>
               <div class="shortcut-row">
                 <div class="shortcut-name">{{ $t('gameBar.shortcutToggleDebug') }}</div>
-                <div class="shortcut-keys"><kbd>D</kbd></div>
+                <div class="shortcut-keys"><kbd>{{ shortcutKeys('toggleDebug').join('+') }}</kbd></div>
+              </div>
+              <div class="shortcut-row">
+                <div class="shortcut-name">{{ $t('gameBar.shortcutSelectInvestigator') }}</div>
+                <div class="shortcut-keys"><kbd>1</kbd><span class="chord-arrow">…</span><kbd>4</kbd></div>
+              </div>
+              <div v-if="solo" class="shortcut-row">
+                <div class="shortcut-name">{{ $t('gameBar.shortcutSwitchPerspective') }}</div>
+                <div class="shortcut-keys">
+                  <kbd>Shift</kbd><span class="chord-arrow">+</span><kbd>1</kbd><span class="chord-arrow">…</span><kbd>4</kbd>
+                </div>
               </div>
               <template v-for="item in menuItems" :key="item.id">
-                <div v-if="item.shortcut" class="shortcut-row">
+                <div v-if="menuShortcutKeys(item).length" class="shortcut-row">
                   <div class="shortcut-name">{{ item.content }}</div>
                   <div class="shortcut-keys">
-                    <kbd>{{ item.shortcut }}</kbd>
+                    <kbd>{{ menuShortcutKeys(item).join('+') }}</kbd>
                   </div>
                 </div>
               </template>
@@ -2029,48 +3101,63 @@ onUnmounted(() => {
       <p>{{ $t('outOfSyncHint') }}</p>
     </div>
     <div class="game-bar">
-      <div class="game-bar-item">
-        <div>
-          <button @click="showLog = !showLog">
-            <DocumentTextIcon aria-hidden="true" />
-            {{ showLog ? $t('gameBar.closeLog') : $t('gameBar.viewLog') }}
-          </button>
-        </div>
+      <!-- The campaign screen. Not a menu and not a panel: it replaces the
+           board, so it is drawn as a mode you are in (active while open) and
+           sits apart from the menus. It also outgrew the name "log" -- it
+           carries achievements, special rules, partners, the chaos bag and the
+           campaign's own about page. -->
+      <div class="game-bar-item screen-switch" :class="{ active: showLog }">
+        <button :aria-pressed="showLog" @click="showLog = !showLog">
+          <BookOpenIcon aria-hidden="true" />
+          {{ $t('gameBar.campaign') }}
+        </button>
       </div>
       <div>
         <Menu>
           <EyeIcon aria-hidden="true" />
           {{ $t('gameBar.view') }}
           <template #items>
-            <MenuItem v-slot="{ active }">
-              <button :class="{ active }" @click="showShortcuts = !showShortcuts">
-                <BoltIcon aria-hidden="true" /> {{ $t('gameBar.shortcuts') }}
-                <span class="shortcut">?</span>
-              </button>
-            </MenuItem>
-            <template v-for="item in menuItems" :key="item.id">
-              <MenuItem v-if="item.nested === 'view'" v-slot="{ active }">
+            <template v-for="section in viewSections" :key="section.id">
+              <div class="menu-section">{{ $t(section.label) }}</div>
+              <MenuItem v-for="item in section.items" :key="item.id" v-slot="{ active }">
                 <button :class="{ active }" @click="item.action">
                   <component v-if="item.icon" v-bind:is="item.icon"></component>
                   {{ item.content }}
-                  <span v-if="item.shortcut" class="shortcut">{{ item.shortcut }}</span>
+                  <span v-if="menuShortcutKeys(item).length" class="shortcut">{{ menuShortcutKeys(item).join('+') }}</span>
                 </button>
               </MenuItem>
             </template>
           </template>
         </Menu>
       </div>
+      <!-- Its own item rather than a row in View: it is a panel you keep going
+           back to, and View is for what you open to read. -->
+      <div class="game-bar-item" :class="{ active: showSettings }">
+        <button :aria-pressed="showSettings" @click="showSettings = !showSettings">
+          <AdjustmentsHorizontalIcon aria-hidden="true" />
+          {{ $t('gameBar.viewSettings') }}
+        </button>
+      </div>
       <div>
         <Menu>
           <BeakerIcon aria-hidden="true" />
           {{ $t('gameBar.debug') }}
           <template #items>
+            <div class="menu-section">{{ $t('gameBar.sectionTools') }}</div>
             <MenuItem v-slot="{ active }">
               <button :class="{ active }" @click="debug.toggle">
                 <BugAntIcon aria-hidden="true" /> {{ $t('gameBar.toggleDebug') }}
-                <span class="shortcut">D</span>
+                <span class="shortcut">{{ shortcutKeys('toggleDebug').join('+') }}</span>
               </button>
             </MenuItem>
+            <MenuItem v-slot="{ active }">
+              <button :class="{ active }" @click="showEntityBrowser = true">
+                <TableCellsIcon aria-hidden="true" /> {{ $t('gameBar.debugEntities') }}
+              </button>
+            </MenuItem>
+            <!-- The debug exports: a game to feed back into the engine, which is
+                 a different thing from the log export next door. -->
+            <div class="menu-section">{{ $t('gameBar.sectionExports') }}</div>
             <MenuItem v-slot="{ active }">
               <button :class="{ active }" @click="debugExport('basic')">
                 <DocumentArrowDownIcon aria-hidden="true" /> {{ $t('gameBar.debugExport') }}
@@ -2097,7 +3184,7 @@ onUnmounted(() => {
             <MenuItem v-slot="{ active }">
               <button :class="{ active }" @click="undo">
                 <BackwardIcon aria-hidden="true" /> {{ $t('gameBar.undo') }}
-                <span class="shortcut">u</span>
+                <span class="shortcut">{{ shortcutKeys('undo').join('+') }}</span>
               </button>
             </MenuItem>
             <div
@@ -2107,7 +3194,7 @@ onUnmounted(() => {
             >
               <div class="undo-jump-header">
                 <span>{{ $t('game.undoTo') }}</span>
-                <span class="chord-prefix"><kbd>U</kbd> + <span class="chord-hint">…</span></span>
+                <span class="chord-prefix"><kbd>{{ shortcutKeys('undoChord').join('+') }}</kbd> + <span class="chord-hint">…</span></span>
               </div>
               <MenuItem v-if="canUndoAction" v-slot="{ active }">
                 <button class="undo-jump scope-action" :class="{ active }" @click="undoActionStart">
@@ -2157,20 +3244,57 @@ onUnmounted(() => {
           <ExclamationTriangleIcon aria-hidden="true" /> {{ $t('fileBug') }}
         </button>
       </div>
-      <div v-for="item in menuItems" :key="item.id">
-        <template v-if="item.nested === null || item.nested === undefined">
+      <template v-for="item in menuItems" :key="item.id">
+        <div v-if="item.nested === null || item.nested === undefined">
           <button @click="item.action">
             <component v-if="item.icon" v-bind:is="item.icon"></component>
             {{ item.content }}
           </button>
-        </template>
-      </div>
-      <div class="right">
-        <button v-if="isActualScenarioView" @click="toggleSidebar">
-          <ArrowsRightLeftIcon aria-hidden="true" /> {{ $t('gameBar.toggleSidebar') }}
+        </div>
+      </template>
+      <div v-if="isActualScenarioView" class="right">
+        <!-- Not a button: there is nothing behind the number to open, and the
+             count is read, not used. Hidden at zero so a table nobody is
+             watching carries no extra furniture. -->
+        <div
+          v-if="watcherCount > 0"
+          class="watchers"
+          role="status"
+          v-tooltip="$t('gameBar.spectators')"
+          :aria-label="$t('gameBar.watching', { count: watcherCount }, { plural: watcherCount })"
+        >
+          <EyeIcon aria-hidden="true" />
+          <span class="watcher-count">{{ watcherCount }}</span>
+        </div>
+        <!-- The log's own controls, with the log: exporting is only on offer
+             while the panel it would export is open. A seat, like the scrollback
+             endpoint it reads beside. -->
+        <button
+          v-if="showSidebar && !spectate"
+          class="drawer-toggle log-export"
+          :aria-label="$t('gameBar.exportLog')"
+          :title="$t('gameBar.exportLog')"
+          @click="showExportLog = true"
+        >
+          <DocumentArrowDownIcon aria-hidden="true" />
+        </button>
+        <button
+          class="drawer-toggle"
+          :aria-label="$t('gameBar.toggleSidebar')"
+          :title="$t('gameBar.toggleSidebar')"
+          :aria-expanded="showSidebar"
+          aria-controls="game-log-sidebar"
+          @click="toggleSidebar"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M15 4v16" />
+            <path :d="showSidebar ? 'm8 9 3 3-3 3' : 'm11 9-3 3 3 3'" />
+          </svg>
         </button>
       </div>
     </div>
+    <div id="inline-modal-container" :class="{ 'inline-modal-container--active': inlineModals }" aria-live="polite"></div>
     <div v-if="hasEventBar" ref="epicBarRef" class="epic-bar-slot">
       <OrganizerBar
         v-if="organizerEventId"
@@ -2196,7 +3320,11 @@ onUnmounted(() => {
       :player-id="playerId"
     />
     <template v-else>
-      <Draggable v-if="showSettings">
+      <!-- The panel is tabbed, so without these the window resizes and its header
+           walks up the screen every time you change tab: preserveWidth keeps the
+           widest tab's width, preservePosition pins the title bar and caps the
+           height instead of recentering. Same pair the chaos bag window uses. -->
+      <Draggable v-if="showSettings" preserveWidth preservePosition>
         <Settings
           :game="game"
           :playerId="playerId"
@@ -2221,10 +3349,10 @@ onUnmounted(() => {
       <div v-else class="game-main">
         <div v-if="showTheSilenceModal" class="the-silence-modal-backdrop">
           <div class="the-silence-modal" role="dialog" aria-modal="true" aria-labelledby="the-silence-modal-title">
-            <img class="the-silence-modal__agenda no-overlay" :src="imgsrc('cards/10652.avif')" alt="The Silence" />
+            <img class="the-silence-modal__agenda no-overlay" :src="imgsrc('cards/10652.avif')" :alt="$t('gameUi.theSilence')" />
             <div class="the-silence-modal__body">
-              <h2 id="the-silence-modal-title">The Silence</h2>
-              <p>If you look at the Cosmic Emissary enemy for more than 15 seconds at a time, you are <strong>driven insane</strong>.</p>
+              <h2 id="the-silence-modal-title">{{ $t('gameUi.theSilence') }}</h2>
+              <p>{{ $t('gameUi.theSilenceBody') }} <strong>{{ $t('gameUi.theSilenceInsane') }}</strong></p>
               <div class="the-silence-modal__actions">
                 <button type="button" class="the-silence-modal__confirm" @click="continueUI">{{ $t('ok') }}</button>
               </div>
@@ -2241,10 +3369,11 @@ onUnmounted(() => {
             <div class="revelation-card-container">
               <div
                 class="revelation-card"
+                :style="revelationCardStyle"
                 :class="{ 'cthulhu-revelation-card': isCthulhuDeckReveal }"
                 :role="isCthulhuDeckReveal ? 'button' : undefined"
                 :tabindex="isCthulhuDeckReveal ? 0 : undefined"
-                :aria-label="isCthulhuDeckReveal ? `${format(gameCard.title)}. Click to enact.` : undefined"
+                :aria-label="isCthulhuDeckReveal ? `${format(gameCard.title)}. ${$t('gameUi.clickToEnact')}.` : undefined"
                 @click="isCthulhuDeckReveal && continueUI()"
                 @keydown.enter="isCthulhuDeckReveal && continueUI()"
                 @keydown.space.prevent="isCthulhuDeckReveal && continueUI()"
@@ -2257,11 +3386,31 @@ onUnmounted(() => {
                 />
                 <img v-else :src="imgsrc('backs/back_encounter.jpg')" class="card back" />
               </div>
-              <span v-if="isCthulhuDeckReveal" class="cthulhu-revelation-hint">Click to enact</span>
+              <span v-if="isCthulhuDeckReveal" class="cthulhu-revelation-hint">{{ $t('gameUi.clickToEnact') }}</span>
               <button v-else @click="continueUI">{{ $t('ok') }}</button>
             </div>
           </div>
         </div>
+        <Teleport to="body">
+          <div
+            v-for="p in flightPlaceholders"
+            :key="p.id"
+            class="card-flight-placeholder"
+            :class="{ 'card-flight-placeholder--pile': p.image }"
+            :style="p.style"
+            aria-hidden="true"
+          >
+            <img v-if="p.image" :src="p.image" />
+          </div>
+        </Teleport>
+        <DrawSpotlight
+          v-if="drawSpotlight && game && playerId"
+          :game="game"
+          :playerId="playerId"
+          :title="drawSpotlight.title"
+          :cards="drawSpotlight.cards"
+          @dismiss="dismissDrawSpotlight"
+        />
         <HistoryPanel
           v-if="showHistory && game && playerId"
           :game="game"
@@ -2323,7 +3472,6 @@ onUnmounted(() => {
         <Campaign
           v-else-if="game.campaign"
           :game="game"
-          :gameLog="gameLog"
           :playerId="playerId"
           :campaign="game.campaign"
           :realityAcidLightDevoured="realityAcidLightDevoured"
@@ -2339,6 +3487,7 @@ onUnmounted(() => {
           :game="game"
           :scenario="game.scenario"
           :playerId="playerId"
+          @update="update"
         />
         <StandaloneScenario
           v-else-if="game.scenario && !gameOver"
@@ -2358,6 +3507,7 @@ onUnmounted(() => {
           @choose="choose"
         />
         <div
+          id="game-log-sidebar"
           class="sidebar"
           :class="{ 'sidebar--empty-log': gameLog.length === 0 }"
           v-if="
@@ -2365,10 +3515,23 @@ onUnmounted(() => {
             isActualScenarioView
           "
         >
-          <GameLog :game="game" :gameLog="gameLog" @undo="undo" />
+          <GameLog
+            :entries="gameLog"
+            :can-undo="!spectate"
+            :can-chat="!spectate && !!chatInvestigatorId"
+            :player-id="playerId"
+            @undo="requestUndoToStep"
+            @say="say"
+            @load-older="loadOlderLog"
+          />
         </div>
         <div class="game-over" v-if="gameOver">
-          <p>{{ $t('gameOver') }}</p>
+          <p
+            :class="outcome ? (outcome.result === 'Won' ? 'won' : 'lost') : null"
+          >
+            {{ outcomeLabel }}
+          </p>
+          <p v-if="outcomeNote" class="outcome-note">{{ outcomeNote }}</p>
           <button
             class="replay-button"
             @click="router.push({ name: 'ReplayGame', params: { gameId } })"
@@ -2385,16 +3548,87 @@ onUnmounted(() => {
         ></div>
       </div>
     </template>
+    <div v-if="unarchiving" class="archive-restoring">
+      <ArrowPathIcon class="archive-restoring__icon" />
+      <span>{{ $t('archive.restoringBanner') }}</span>
+    </div>
+    <Prompt
+      v-if="archiveNotice"
+      :prompt="
+        archiveNotice.reason === 'restoreFailed'
+          ? $t('archive.retryPrompt')
+          : $t('archive.prompt', { steps: archiveNotice.archive.steps })
+      "
+      :yes="requestUnarchive"
+      :no="() => (archiveNotice = null)"
+    />
     <Prompt
       v-if="confirmingUndoScenario"
       prompt="$game.areYouSureUndoScenario"
       :yes="undoScenario"
       :no="() => confirmingUndoScenario = false"
     />
+    <Prompt
+      v-if="confirmingUndoStep"
+      :prompt="
+        confirmingUndoStep.label
+          ? $t('log.undoToHereConfirm', { entry: confirmingUndoStep.label })
+          : $t('log.undoToHereConfirmPlain')
+      "
+      :yes="undoToStepConfirmed"
+      :no="() => (confirmingUndoStep = null)"
+    />
+    <Teleport to="body">
+      <EntityBrowser
+        v-if="showEntityBrowser && game !== null && playerId !== null"
+        :game="game"
+        :playerId="playerId"
+        @close="showEntityBrowser = false"
+      />
+    </Teleport>
+    <Teleport to="body">
+      <ExportLogDialog
+        v-if="showExportLog"
+        :gameId="gameId"
+        :gameName="game?.name ?? ''"
+        :playerId="playerId"
+        :legacyLocations="legacyLocations()"
+        @close="showExportLog = false"
+      />
+    </Teleport>
   </div>
 </template>
 
 <style lang="scss" scoped>
+/* Fetching an archive is a download of every step a game ever took, which can
+ * take a while, so it gets a standing indicator rather than only a toast. */
+.archive-restoring {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.75);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 0.85rem;
+}
+
+.archive-restoring__icon {
+  width: 16px;
+  height: 16px;
+  animation: archive-spin 1.2s linear infinite;
+}
+
+@keyframes archive-spin {
+  to { transform: rotate(360deg); }
+}
+
 .back-button {
   display: inline-flex;
   align-items: center;
@@ -2486,6 +3720,57 @@ onUnmounted(() => {
 
 .game-bar div .undo-jump-header {
   display: flex;
+}
+
+/* A block heading inside a menu. Same voice as the undo group's own header,
+   which is where this look came from -- small caps, dim, and untouchable, so a
+   heading is never mistaken for a row you can pick. */
+.menu-section {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  color: rgba(255, 255, 255, 0.55);
+  padding: 8px 10px 4px;
+  user-select: none;
+  pointer-events: none;
+}
+
+/* The first heading in a menu has the menu's own edge above it. */
+.menu-items > .menu-section:first-child {
+  padding-top: 6px;
+}
+
+/* The campaign screen is a mode, not a popover, so it is set apart from the
+   menus by a rule rather than by a chevron it would be wrong to draw. */
+.game-bar .screen-switch {
+  border-right: 1px solid rgba(0, 0, 0, 0.35);
+}
+
+/* Reads on the bar the way the badge on the home page's Watch button reads: the
+   same pill, so the number means the same thing in both places. */
+.game-bar .watchers {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  color: rgba(255, 255, 255, 0.75);
+
+  svg {
+    width: 16px;
+    height: 16px;
+  }
+}
+
+.watcher-count {
+  background: var(--background-dark);
+  border-radius: 999px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  min-width: 1.6em;
+  padding: 3px 6px;
+  text-align: center;
 }
 
 .undo-jump-header {
@@ -2602,6 +3887,39 @@ onUnmounted(() => {
 }
 
 #game {
+  &.game--inline-modals {
+    // Keep the board's viewport-sized height, then add the modal stack above it.
+    // The surrounding router container owns the page scroll instead of shrinking
+    // the board to make room for the dialogs.
+    flex: 0 0 auto;
+    min-height: 100%;
+    height: auto;
+    overflow: visible;
+  }
+
+  .inline-modal-container--active {
+    flex: 0 0 auto;
+    width: 100%;
+    max-height: min(70dvh, 720px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: max(8px, env(safe-area-inset-top)) 8px 8px;
+    scrollbar-gutter: stable;
+    background: color-mix(in srgb, var(--background-dark) 88%, transparent);
+    border-bottom: 1px solid var(--box-border);
+  }
+
+  .inline-modal-container--active:empty {
+    display: none;
+  }
+
+  @media (max-width: 600px) {
+    .inline-modal-container--active {
+      max-height: 65dvh;
+      padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right));
+    }
+  }
+
   width: 100vw;
   display: flex;
   flex-direction: column;
@@ -2624,6 +3942,10 @@ onUnmounted(() => {
   height: calc(100vh - 80px - var(--epic-bar-height, 0px));
   display: flex;
   flex: 1;
+}
+
+#game.game--inline-modals .game-main {
+  flex: 0 0 auto;
 }
 
 .socketWarning {
@@ -2839,6 +4161,21 @@ header {
     padding: 10px 20px;
     color: white;
     text-align: center;
+
+    &.won {
+      background: color-mix(in srgb, var(--outcome-won-dark) 75%, transparent);
+    }
+
+    &.lost {
+      background: color-mix(in srgb, var(--outcome-lost-dark) 75%, transparent);
+    }
+
+    &.outcome-note {
+      text-transform: none;
+      font-style: italic;
+      background: rgba(0, 0, 0, 0.35);
+      padding: 6px 20px;
+    }
   }
 }
 
@@ -3394,6 +4731,10 @@ header {
     button {
       background: none;
       border: 0;
+      /* base.css rounds every button by 6px, which is right for a standalone
+         control and wrong here: these are full-width rows in a flat strip, so a
+         rounded highlight floats inside a square menu. */
+      border-radius: 0;
       display: inline;
       padding: 5px 10px;
       display: flex;
@@ -3410,6 +4751,29 @@ header {
     }
   }
   justify-content: flex-start;
+
+  /* The log's controls are a row, not a stack. `.game-bar div button` makes
+     every button here a block-level flex container, so a second control in this
+     group lands on its own line and takes the whole bar to two rows with it. */
+  .right {
+    display: flex;
+  }
+
+  .right .drawer-toggle {
+    justify-content: center;
+    min-width: 40px;
+    svg {
+      width: 20px;
+      height: 20px;
+    }
+    &[aria-expanded='true'] {
+      background: rgba(0, 0, 0, 0.21);
+    }
+    &:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: -3px;
+    }
+  }
 }
 
 .game-bar-item.active,
@@ -3432,6 +4796,18 @@ header {
   padding: 8px 16px;
   background: var(--background-dark);
   border-bottom: 1px solid var(--box-border);
+}
+
+.section-hint {
+  margin: 0 0 6px;
+  font-size: 0.8em;
+  opacity: 0.7;
+}
+
+.shortcuts-profile {
+  margin: 0;
+  font-size: 0.8em;
+  opacity: 0.7;
 }
 
 .shortcuts-title {
@@ -3753,6 +5129,52 @@ dialog {
   }
 }
 
+.phase-notification {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1000;
+  height: clamp(4.5rem, 9vw, 7rem);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--phase-color) 54%, rgba(8, 11, 13, 0.88));
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+  animation: phase-notification-bloom 1.2s ease-out both;
+}
+
+.phase-notification__name {
+  color: rgba(242, 232, 207, 0.94);
+  font-family: Teutonic, serif;
+  font-size: clamp(1.8rem, 4vw, 3.8rem);
+  font-weight: 400;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  text-align: center;
+  text-shadow: 0 0 35px color-mix(in srgb, var(--phase-color) 80%, transparent), 0 5px 26px rgba(0, 0, 0, 0.8);
+  animation: phase-notification-title 1.2s ease-out both;
+}
+
+@keyframes phase-notification-bloom {
+  0% { opacity: 0; }
+  14%, 78% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes phase-notification-title {
+  0% { opacity: 0; transform: translateX(-110%); filter: blur(8px); }
+  22% { opacity: 1; transform: translateX(0); filter: blur(0); }
+  72% { opacity: 1; transform: translateX(0); filter: blur(0); }
+  100% { opacity: 0; transform: translateX(110%); filter: blur(8px); }
+}
+
+.phase-notification-enter-active,
+.phase-notification-leave-active { transition: opacity 0.35s ease; }
+.phase-notification-enter-from,
+.phase-notification-leave-to { opacity: 0; }
+
 .debug-playability-content {
   display: flex;
   gap: 1.5rem;
@@ -3798,5 +5220,78 @@ dialog {
   font-weight: bold;
   width: 1rem;
   flex-shrink: 0;
+}
+
+/* Reduced motion keeps the reveal, drops the choreography: the card still fills
+ * the screen, it just arrives already there.
+ *
+ * The flip cannot simply be shortened. The front starts rotated away, at
+ * `opacity: 0` and hidden by `backface-visibility`, and the animation is what
+ * brings it round -- so removing the animation alone leaves a card that never
+ * appears, and a very short duration still plays a rotation. The finished state
+ * is set by hand and the back face dropped instead.
+ *
+ * Selectors carry the full `.revelation-card-container` chain and this block
+ * sits last: the rules it overrides are nested a level deeper, so a shorter
+ * selector earlier in the file loses on both specificity and source order. The
+ * glow stays, static -- the pulse is an animation, the colour is not. */
+@media (prefers-reduced-motion: reduce) {
+  .revelation,
+  .revelation :deep(.card),
+  .revelation.cthulhu-revelation,
+  .revelation.cthulhu-revelation::before,
+  .revelation.cthulhu-revelation::after {
+    animation: none;
+  }
+
+  .revelation-card-container .revelation-card,
+  .revelation-card-container .tarot-card {
+    perspective: none;
+  }
+
+  .revelation-card-container .revelation-card :deep(.card-container),
+  .revelation-card-container .revelation-card .card-container,
+  .revelation-card-container .tarot-card .card-container {
+    animation: none;
+    transform: none;
+    opacity: 1;
+  }
+
+  .revelation-card-container .revelation-card .card.back,
+  .revelation-card-container .tarot-card .card.back {
+    display: none;
+  }
+}
+
+/* Teleported to body -- a `position: fixed` element is still clipped by an
+   ancestor carrying a transform or filter, and the board has several. The scope
+   attribute travels with the teleport, so this scoped rule still reaches it. */
+.card-flight-placeholder {
+  position: fixed;
+  z-index: var(--z-index-900);
+  pointer-events: none;
+  border-radius: 6px;
+  /* Reads as an empty slot waiting to be filled: light enough to see against
+     the dark board, quiet enough not to look like a card of its own. */
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+}
+
+/* A pile stands in for itself instead: it was showing a card before the flight
+   started and has to go on showing it, so this is the pile's own top card held
+   in place while the real element is away being morphed into. Sits below the
+   flying card, which is in the view-transition layer. */
+.card-flight-placeholder--pile {
+  background: none;
+  /* `.discard-card`'s own shadow, so the stand-in is not visibly flatter than
+     the pile it is standing in for. */
+  box-shadow: 1px 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+.card-flight-placeholder--pile img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
 }
 </style>

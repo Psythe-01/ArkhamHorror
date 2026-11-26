@@ -3,6 +3,8 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch, typ
 import { useI18n } from 'vue-i18n';
 import type { Game } from '@/arkham/types/Game';
 import * as ArkhamGame from '@/arkham/types/Game';
+import { pendingDraws } from '@/arkham/pendingDraws';
+import { isCollectionSearch } from '@/arkham/collectionSearch';
 import { choiceRequiresModal } from '@/arkham/types/Message';
 import { formatContent, imgsrc } from '@/arkham/helpers';
 import { cardImage } from '@/arkham/cardImages';
@@ -11,6 +13,10 @@ import { handleEmbeddedI18n } from '@/arkham/i18n';
 import { QuestionType } from '@/arkham/types/Question';
 import Draggable from '@/components/Draggable.vue';
 import Question from '@/arkham/components/Question.vue';
+import DrawSpotlight from '@/arkham/components/DrawSpotlight.vue';
+import { abilityNeedsGhostModal } from '@/arkham/ghostAbility';
+import { putBackInAnyOrderPicks } from '@/arkham/putBackInAnyOrder';
+import { storyCardRead as findStoryCardRead, storyCardChoiceRead as findStoryCardChoiceRead } from '@/arkham/storyCardRead';
 
 export interface Props {
   game: Game
@@ -28,6 +34,7 @@ async function choose(idx: number) {
   emit('choose', idx)
 }
 
+const collectionSearch = computed(() => isCollectionSearch(props.game, props.playerId))
 const inSkillTest = computed(() => props.game.skillTest !== null)
 const choices = computed(() => ArkhamGame.choices(props.game, props.playerId))
 const cthulhuDeckCardCodes = new Set([
@@ -44,6 +51,34 @@ const cthulhuDeckCardCodes = new Set([
   '11715',
 ])
 const investigator = computed(() => Object.values(props.game.investigators).find(i => i.playerId === props.playerId))
+const storyCardRead = computed(() => findStoryCardRead(props.game, props.playerId))
+const storyCardChoiceRead = computed(() => findStoryCardChoiceRead(props.game, props.playerId))
+
+/* The card on screen, and the buttons under it: either the one-option dismissal
+ * that reading a story card is, or the story's own question. */
+const storySpotlight = computed(() => {
+  const read = storyCardRead.value
+  if (read)
+    return {
+      card: read.card,
+      index: read.index,
+      flip: read.flip,
+      backImage: read.backArt ? cardImage(read.backArt) : undefined,
+      choices: [] as { label: string; index: number }[],
+    }
+
+  const asking = storyCardChoiceRead.value
+  if (asking) {
+    return {
+      card: asking.card,
+      index: asking.choices[0].index,
+      flip: asking.flip,
+      choices: asking.choices.map((choice) => ({ label: label(choice.label), index: choice.index })),
+    }
+  }
+
+  return null
+})
 const searchedCards = computed(() => {
   const playerCards = Object.entries(investigator.value?.foundCards ?? [])
 
@@ -63,7 +98,11 @@ const focusedCards = computed(() => {
     return []
   }
 
-  return props.game.focusedCards
+  // A card still being drawn is shown in the player's play area, beside the
+  // threat area, so the board stays visible while you decide whether to cancel
+  // it. Leaving it out here is what keeps the modal from opening for it at all.
+  const drawn = new Set(pendingDraws(props.game, props.playerId).map(({ card }) => toCardContents(card).id))
+  return props.game.focusedCards.filter((card) => !drawn.has(toCardContents(card).id))
 })
 
 const cthulhuDeckChoice = computed(() => {
@@ -164,13 +203,21 @@ const paymentAmountsLabel = computed(() => {
   return null
 })
 
-const choicesRequireModal = computed(() => choices.value.some(choiceRequiresModal))
+const choicesRequireModal = computed(() =>
+  choices.value.some((c) => choiceRequiresModal(c) || abilityNeedsGhostModal(props.game, c))
+)
 
 const tokenChoices = computed(() => props.game.scenario?.chaosBag.choice)
 
 const damageAssignmentTokens = computed(() => ArkhamGame.damageAssignmentTokens(props.game, props.playerId))
 
 const requiresModal = computed(() => {
+  // Nothing inside the modal renders without a question, and undo/step transitions
+  // clear the question while focused cards, tokens and search results still hold
+  // the old state -- without this the modal stays up completely empty.
+  if (!question.value) {
+    return false
+  }
   // Damage/horror assignment is done by clicking cards; show the pending tokens
   // on the investigator instead of popping the choice modal.
   if (damageAssignmentTokens.value) {
@@ -182,6 +229,7 @@ const requiresModal = computed(() => {
   if (question.value?.tag === QuestionType.READ) {
     return true
   }
+  if (collectionSearch.value) return true
   if (inSkillTest.value) {
     return false
   }
@@ -224,6 +272,11 @@ const title = computed(() => {
     return t("Results")
   }
 
+  // The put-back panel is wordless by design, so the instruction lives here.
+  if (putBackInAnyOrderPicks(props.game, props.playerId)) {
+    return t("putBackInAnyOrder.title")
+  }
+
   if (question.value && question.value.tag === QuestionType.READ) {
     if (question.value.flavorText.title) {
       return handleEmbeddedI18n(question.value.flavorText.title, t)
@@ -254,6 +307,17 @@ const title = computed(() => {
     }
   }
 
+  // A labelled question can name its own heading by adding a sibling of its
+  // "$...label..." key under "title" -- otherwise every one of them says "Choose".
+  if (body.value?.startsWith("$")) {
+    const titleKey = body.value.replace(".label.", ".title.")
+    // The key can carry i18n vars ("$a.label.b var=i:1"); `te` needs the key alone.
+    const bareKey = titleKey.slice(1).split(' ')[0]
+    if (titleKey !== body.value && te(bareKey)) {
+      return titleKey
+    }
+  }
+
   if (!question.value) {
     return ""
   }
@@ -263,8 +327,45 @@ const title = computed(() => {
 </script>
 
 <template>
+  <!-- Not gated on `requiresModal`: the question shape is specific enough on its
+       own, and a story can be read mid-skill-test, where the modal suppresses
+       itself.
+       `--spotlight-card-width` is overridden because a draw only has to be
+       recognised, while a story card has to be *read* -- the spotlight's phone
+       default (55vw) leaves its paragraphs illegible. The `55vh` term keeps the
+       card and its button inside a short window.
+       The glow is neutralised for the same reason: a draw's amber is a flourish
+       around art, but here it sits around text the player is reading, so it
+       keeps the spotlight's lightness ramp and drops the chroma.
+       Teleported to the body because this component renders inside
+       `.scenario-body`, which is `position: relative; z-index: 1` -- a stacking
+       context that caps the spotlight at 1 against the root, under the skill
+       test panel's `#modal` draggable at 100. -->
+  <Teleport v-if="storySpotlight" to="body">
+  <DrawSpotlight
+    :game="game"
+    :playerId="playerId"
+    :cards="[storySpotlight.card]"
+    :choices="storySpotlight.choices"
+    :flip="storySpotlight.flip"
+    :back-image="storySpotlight.backImage"
+    :aria-label="t('Story')"
+    :style="{
+      '--spotlight-card-width': 'min(420px, 88vw, 55vh)',
+      '--spotlight-glow-core': 'oklch(28% 0.006 250)',
+      '--spotlight-glow-mid': 'oklch(44% 0.008 250)',
+      '--spotlight-glow-ambient': 'oklch(36% 0.006 250)',
+      '--spotlight-glow-halo': 'oklch(42% 0.008 250)',
+      '--spotlight-glow-halo-dim': 'oklch(14% 0.003 250)',
+      '--story-button-color': '#4C5037',
+      '--story-button-hover-color': '#393C29',
+    }"
+    @dismiss="choose(storySpotlight.index)"
+    @choose="choose"
+  />
+  </Teleport>
   <div
-    v-if="requiresModal && cthulhuDeckChoice"
+    v-else-if="requiresModal && cthulhuDeckChoice"
     class="cthulhu-enact no-card-overlay"
     :class="{ 'cthulhu-enact--processing': isProcessing }"
   >
@@ -284,7 +385,7 @@ const title = computed(() => {
       :class="{ 'cthulhu-enact-card--ready': cthulhuRevealReady }"
       :style="cthulhuRevealStyle"
       type="button"
-      :aria-label="`Enact card ${cthulhuDeckChoice.cardCode}`"
+      :aria-label="$t('gameUi.enactCard', { code: cthulhuDeckChoice.cardCode })"
       @click="choose(cthulhuDeckChoice.index)"
     >
       <span class="cthulhu-enact-card-inner">
@@ -304,11 +405,14 @@ const title = computed(() => {
   </div>
   <Draggable
     v-else-if="requiresModal"
+    :key="collectionSearch ? 'collection-search' : 'choice'"
+    :flush="collectionSearch"
+    :width="collectionSearch ? 'min(1100px, calc(100vw - 32px))' : undefined"
     center-in-selector=".scenario-body"
     avoid-selector=".location-cell--can-interact, .location-cell--can-interact .location-wrapper, .location-cell--can-interact .card-frame"
     click-through-chrome
   >
-    <template #handle><h1 v-html="label(title)"></h1></template>
+    <template #handle><h1 v-html="collectionSearch ? t('questionFilter.collectionTitle') : label(title)"></h1></template>
     <div class="choice-modal-wrapper" :class="{ 'choice-modal-wrapper--processing': isProcessing }">
       <p class="body" v-if="body" v-html="label(body)"></p>
       <Question v-if="question" :game="game" :playerId="playerId" @choose="choose" />
@@ -689,5 +793,14 @@ const title = computed(() => {
 .choice-modal-wrapper .body {
   text-align: center;
   margin: 0;
+}
+
+/* The card pool picker's panels carry the framing, so its lede stays plain text. */
+.choice-modal-wrapper:has(.card-pool-picker) .body {
+  padding: 2px 2px 0;
+  border: 0;
+  background: none;
+  color: #e7dcc2;
+  font-size: 1.05em;
 }
 </style>

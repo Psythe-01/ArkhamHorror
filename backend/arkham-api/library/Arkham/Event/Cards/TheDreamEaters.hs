@@ -165,7 +165,9 @@ practiceMakesPerfect =
     { cdSkills = [#willpower, #intellect]
     , cdCardTraits = setFromList [Gambit, Tactic]
     , cdFastWindow = Just FastPlayerWindow
-    , cdCriteria = Just $ Criteria.DuringSkillTest SkillTestAtYourLocation
+    , cdCriteria =
+        Just
+          $ Criteria.DuringSkillTest (SkillTestAtYourLocation <> SkillTestOfInvestigator (affectsOthers Anyone))
     }
 
 extensiveResearch1 :: CardDef
@@ -176,6 +178,7 @@ extensiveResearch1 =
     , cdOutOfPlayEffects = [InHandEffect]
     , cdCriteria = Just canDiscoverCluesAtYourLocation
     , cdLevel = Just 1
+    , cdTags = [discoversCluesTag]
     }
 
 spectralRazor :: CardDef
@@ -184,7 +187,7 @@ spectralRazor =
     { cdSkills = [#willpower, #combat]
     , cdCardTraits = singleton Spell
     , cdActions = #fight
-    , cdCriteria = Just $ exists $ oneOf [CanFightEnemy ThisCard, CanEngageEnemy ThisCard]
+    , cdCriteria = Just $ oneOf [Criteria.canFightSomething ThisCard, exists $ CanEngageEnemy ThisCard]
     , cdOverrideActionPlayableIfCriteriaMet = True
     }
 

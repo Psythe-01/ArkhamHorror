@@ -12,11 +12,13 @@ import Api.Arkham.Epic (
  )
 import Api.Arkham.Helpers
 import Api.Arkham.Types.MultiplayerVariant
+import Api.Handler.Arkham.CustomCards (userCustomCards)
 import Arkham.Achievement.Types (Achievement, achievementChecklist, achievementName)
 import Arkham.Asset.Types (Asset, assetController, assetOwner, assetPlacement)
 import Arkham.Campaign.Types (CampaignAttrs)
 import Arkham.Campaigns.TheDreamEaters.Meta qualified as TheDreamEaters
 import Arkham.Card.CardCode (CardCode (..), HasCardCode (toCardCode))
+import Arkham.Card.CustomCard (CustomCard, customCardRegistryGeneration, registerCustomCards)
 import Arkham.ClassSymbol
 import Arkham.Classes.Entity (attr, overAttrs, toAttrs)
 import Arkham.Classes.GameLogger
@@ -51,14 +53,19 @@ import Arkham.Epic.Types (
 import Arkham.Event.Types (eventController)
 import Arkham.Game
 import Arkham.Game.Diff
+import Arkham.Game.Outcome (GameOutcome)
 import Arkham.Game.State
+import Arkham.Game.Utils (gameOutcomeOf)
 import Arkham.GameEnv
 import Arkham.Id
 import Arkham.Investigator (lookupInvestigator)
 import Arkham.Investigator.Types (Investigator, investigatorPlacement, investigatorPlayerId)
-import Arkham.Location.Cards qualified as Locations
+import Arkham.Location.CardDefs.TheBlobThatAteEverythingELSE qualified as Locations
+import Arkham.Log.Entry
+import Arkham.Log.Narrator (emptyNarrator, flushNarrator)
 import Arkham.Message
 import Arkham.Name
+import Arkham.Phase (Phase)
 import Arkham.Placement (
   Placement (AtLocation, AttachedToInvestigator, InPlayArea, InThreatArea, StillInHand),
  )
@@ -69,7 +76,8 @@ import Arkham.Target (Target (InvestigatorTarget))
 import Arkham.Treachery.Types (treacheryPlacement)
 import Conduit
 import Control.Concurrent.MVar
-import Control.Concurrent.STM.TBQueue (readTBQueue)
+import Control.Concurrent.STM (retry)
+import Control.Concurrent.STM.TBQueue (tryReadTBQueue)
 import Control.Lens (view)
 import Control.Monad.Random (mkStdGen)
 import Data.Aeson.Types (parse)
@@ -86,13 +94,18 @@ import Database.Esqueleto.Experimental hiding (update, (=.))
 import Database.Redis (Connection, RedisChannel, publish, runRedis)
 import Entity.Answer
 import Entity.Arkham.GameRaw
+import GHC.Clock (getMonotonicTimeNSec)
+
+import Data.Aeson qualified as Aeson
+import Entity.Arkham.LogEntry
 import Entity.Arkham.Step
 import Import hiding (delete, exists, on, (==.), (>=.))
 import Import qualified as P
 import Json
+import Text.Printf (printf)
 
 -- ConnectionOptions, connectionCompressionOptions and defaultConnectionOptions
--- come in via the Yesod.WebSockets re-export below.
+-- come in via the Yesod.WebSockets re-export below, connectionOnPong with them.
 import Network.WebSockets (
   CompressionOptions (PermessageDeflateCompression),
   ConnectionException,
@@ -100,6 +113,11 @@ import Network.WebSockets (
   defaultPermessageDeflate,
   withPingThread,
  )
+
+-- Qualified for 'sendPing' alone: Yesod.WebSockets re-exports a 'sendPing' of
+-- its own that pings the ambient 'WebSocketsT' connection, and the one wanted
+-- here takes the socket to ping as an argument.
+import Network.WebSockets qualified as WS
 import UnliftIO.Exception hiding (Handler)
 import UnliftIO.Timeout (timeout)
 import Yesod.WebSockets
@@ -180,6 +198,27 @@ websocketConnectionOptions = do
   enabled <- getsYesod $ appWebsocketCompression . appSettings
   pure $ if enabled then compressedConnectionOptions else defaultConnectionOptions
 
+{- | Serve a game socket that records when its client last answered a ping.
+
+The recording has to be set up out here, before the connection exists: the
+observer is a field of 'ConnectionOptions', and the options are chosen when the
+handler decides to upgrade. So the 'TVar' is made first and handed to both
+halves -- to the options, which write to it, and to the stream, which publishes
+it on the room as part of 'SubscriberInfo' for an admin to read.
+
+Without it a half-open socket is undetectable from the server: it stays open,
+its sender loop stays parked, the room keeps counting it, and the client behind
+it left hours ago. The pong is the only thing that can tell those apart, and a
+room that cannot be told apart from a live one is a room that never closes.
+-}
+servePongAware
+  :: (TVar (Maybe UTCTime) -> WebSocketsT Handler ()) -> Handler ()
+servePongAware mkStream = do
+  pongVar <- newTVarIO Nothing
+  base <- websocketConnectionOptions
+  let observe = getCurrentTime >>= atomically . writeTVar pongVar . Just
+  webSocketsOptions base {connectionOnPong = observe} (mkStream pongVar)
+
 {- | Warp treats a websocket as a raw response and only tickles its idle
 timeout on real socket traffic, so a quiet game (nobody taking a turn) is
 torn down after 'settingsTimeout' seconds and the client silently
@@ -192,11 +231,67 @@ withKeepAlive inner = do
   conn <- ask
   withRunInIO \run -> withPingThread conn keepAlivePingSeconds (pure ()) (run inner)
 
-gameStream :: ArkhamGameId -> WebSocketsT Handler ()
-gameStream gameId = catchingConnectionException $ withKeepAlive do
+{- | What a socket on a game room may do with it.
+
+Both roles are fed the same broadcasts; they differ only in what the server
+does with what comes back up the wire. 'Watching' is not a weaker 'Answering':
+nothing authenticates a spectator, so an inbound packet from one carries no
+seat it could be attributed to and is dropped unread.
+-}
+data StreamRole = Answering | Watching
+  deriving stock Eq
+
+-- | The socket a seated player holds: receives updates and submits answers.
+gameStream :: ArkhamGameId -> TVar (Maybe UTCTime) -> WebSocketsT Handler ()
+gameStream = gameStreamAs Answering
+
+{- | The socket a spectator holds: receives the same updates and sends nothing.
+
+Spectating used to share 'gameStream', which meant a watcher's socket accepted
+answers and could play the game it was only meant to be watching.
+-}
+spectatorStream :: ArkhamGameId -> TVar (Maybe UTCTime) -> WebSocketsT Handler ()
+spectatorStream = gameStreamAs Watching
+
+gameStreamAs
+  :: StreamRole -> ArkhamGameId -> TVar (Maybe UTCTime) -> WebSocketsT Handler ()
+gameStreamAs role gameId pongVar = catchingConnectionException $ withKeepAlive do
+  mUserId <- case role of
+    Answering -> Just <$> lift getRequestUserId
+    {- A watcher is not required to sign in, so this is the account behind the
+    socket when there is one and 'Nothing' when there is not. Worth asking even
+    though nothing is decided on the answer: a room an admin has to sweep is
+    much easier to account for when its watchers have names. -}
+    Watching -> lift lookupRequestUserId
+  let watching = role == Watching
+  {- Read once, here, rather than when the sweep wants it: the sweep runs on a
+  timer with no request behind it, and a room full of sockets is no place to
+  start opening the users table. An admin on a room is what keeps
+  'sweepAbandonedRooms' from evicting them -- see 'roomHasAdmin'. -}
+  admin <- case mUserId of
+    Nothing -> pure False
+    Just uid -> lift $ runDB $ maybe False (userAdmin . entityVal) <$> P.selectFirst [P.UserId P.==. uid] []
+  conn <- ask
+  openedAt <- liftIO getCurrentTime
+  let joining =
+        SubscriberInfo
+          { subUserId = mUserId
+          , subSpectator = watching
+          , subAdmin = admin
+          , subConnectedAt = openedAt
+          , subLastPong = pongVar
+          , subSendPing = WS.sendPing conn ("arkham-probe" :: ByteString)
+          }
   let cleanup room subId = do
         unsubscribeFromRoom room subId
         lift $ decrRoomMember gameId
+        when watching do
+          void $ adjustRoomWatchers room (-1)
+          lift $ decrRoomWatcher gameId
+        -- Before the release below: once the room is dropped there is nobody
+        -- left on this pod to tell, and the sockets still on it are exactly
+        -- the ones the new number is for.
+        lift $ publishWatcherCount gameId room
         -- Drops the room AND its Redis subscription together, under the rooms
         -- lock, if this was the last subscriber. The room owns the one
         -- subscription for this channel on this pod; this connection has no
@@ -207,39 +302,101 @@ gameStream gameId = catchingConnectionException $ withKeepAlive do
   -- rooms lock that looks the room up, so a concurrently departing connection
   -- can't release the room before we are counted on it.
   let acquire = do
-        joined <- lift $ joinGameRoom gameId
+        joined@(room, _, _) <- lift $ joinGameRoom joining gameId
         lift $ incrRoomMember gameId
+        when watching do
+          void $ adjustRoomWatchers room 1
+          lift $ incrRoomWatcher gameId
+        -- Announced on a player's connect too, though it cannot have changed:
+        -- it is how a seat that opens the game mid-session learns the count
+        -- without a route of its own to ask. This socket is already subscribed,
+        -- so the answer comes back to whoever just arrived.
+        lift $ publishWatcherCount gameId room
         pure joined
 
   bracket acquire (\(room, subId, _) -> cleanup room subId) \(room, _subId, sub) -> do
     let broadcast = broadcastToRoom room
-    let Subscriber {subQueue, subOverflow} = sub
-    let sender =
-          forever
-            ( do
-                msg <- atomically do
-                  overflowed <- readTVar subOverflow
-                  if overflowed
-                    then throwSTM SlowSubscriber
-                    else readTBQueue subQueue
-                sendTextData msg
-            )
-            `catch` (\(_ :: SlowSubscriber) -> pure ())
-
     race_
-      sender
-      (runConduit $ sourceWS .| mapM_C (handleData room broadcast))
+      (runSubscriberSender sub)
+      (runConduit $ sourceWS .| mapM_C (inbound mUserId room broadcast))
  where
-  handleData room broadcast dataPacket = lift do
+  inbound Nothing _ _ = \(_ :: ByteString) -> pure ()
+  inbound (Just userId) room broadcast = handleData userId room broadcast
+
+  handleData userId room broadcast dataPacket = lift do
     case eitherDecodeStrict dataPacket of
       Left err -> $(logWarn) $ tshow err
-      Right answer ->
-        updateGame answer gameId (Just room) `catch` \(e :: SomeException) -> do
+      Right answer -> do
+        {- Read per answer, not once per connection. 'registerCustomCards' is
+        left-biased, so a snapshot taken when the socket opened puts itself back
+        over the live library on every action -- a card-builder save was invisible
+        in an open tab until it reconnected, which is the opposite of what the
+        overlay in 'updateGame' is for. -}
+        customCards <- readLibraryTimed userId
+        updateGame customCards answer gameId (Just room) `catch` \(e :: SomeException) -> do
           liftIO $ broadcast $ encode $ GameError $ tshow e
 
-data SlowSubscriber = SlowSubscriber
+{- | 'userCustomCards', saying so when it was slow.
+
+The read sits outside 'updateGame' and so outside its timing line, but it is on
+the same per-answer path: a library whose stamp query or re-read is costing a
+player real time would otherwise be invisible between the two.
+-}
+readLibraryTimed :: UserId -> Handler (Map CardCode CustomCard)
+readLibraryTimed userId = do
+  started <- liftIO getMonotonicTimeNSec
+  cards <- userCustomCards userId
+  finished <- liftIO getMonotonicTimeNSec
+  when (finished - started >= slowLibraryReadThresholdNs)
+    $ $(logWarn)
+    $ "slow custom card library read user="
+    <> toPathPiece userId
+    <> " cards="
+    <> tshow (Map.size cards)
+    <> " took="
+    <> T.pack (printf "%.0f" (fromIntegral (finished - started) / 1e6 :: Double))
+    <> "ms"
+  pure cards
+
+-- | See 'readLibraryTimed'.
+slowLibraryReadThresholdNs :: Word64
+slowLibraryReadThresholdNs = 100_000_000
+
+{- | Why a subscriber's sender loop ended.
+
+Either way the socket goes with it: the loop is the only thing feeding the
+connection, so returning from it drops out of the 'race_' it is running in and
+runs the bracket's cleanup.
+-}
+data SubscriberStopped
+  = -- | Fell far enough behind that buffering for it was abandoned.
+    SlowSubscriber
+  | -- | The room was deleted out from under it.
+    RoomWasClosed
   deriving stock Show
   deriving anyclass Exception
+
+{- | Feed one websocket from its subscriber queue until it ends.
+
+A closed subscriber drains what is already queued before it stops, so the
+'RoomClosed' notice broadcast just before the room was deleted is the last thing
+the client receives rather than a casualty of the teardown.
+-}
+runSubscriberSender :: Subscriber -> WebSocketsT Handler ()
+runSubscriberSender Subscriber {subQueue, subOverflow, subClosed} =
+  forever
+    ( do
+        msg <- atomically do
+          overflowed <- readTVar subOverflow
+          when overflowed $ throwSTM SlowSubscriber
+          tryReadTBQueue subQueue >>= \case
+            Just m -> pure m
+            Nothing -> do
+              closed <- readTVar subClosed
+              if closed then throwSTM RoomWasClosed else retry
+        sendTextData msg
+    )
+    `catch` (\(_ :: SubscriberStopped) -> pure ())
 
 catchingConnectionException :: WebSocketsT Handler () -> WebSocketsT Handler ()
 catchingConnectionException f =
@@ -263,18 +420,10 @@ streamRoom joinRoom onLeave = catchingConnectionException $ withKeepAlive do
   let cleanup room subId = do
         unsubscribeFromRoom room subId
         lift onLeave
-  bracket (lift joinRoom) (\(room, subId, _) -> cleanup room subId) \(_room, _subId, sub) -> do
-    let Subscriber {subQueue, subOverflow} = sub
-    let sender =
-          forever
-            ( do
-                msg <- atomically do
-                  overflowed <- readTVar subOverflow
-                  if overflowed then throwSTM SlowSubscriber else readTBQueue subQueue
-                sendTextData msg
-            )
-            `catch` (\(_ :: SlowSubscriber) -> pure ())
-    race_ sender (runConduit $ sourceWS .| mapM_C (\(_ :: ByteString) -> pure ()))
+  bracket (lift joinRoom) (\(room, subId, _) -> cleanup room subId) \(_room, _subId, sub) ->
+    race_
+      (runSubscriberSender sub)
+      (runConduit $ sourceWS .| mapM_C (\(_ :: ByteString) -> pure ()))
 
 data GetGameJson = GetGameJson
   { playerId :: Maybe PlayerId
@@ -321,6 +470,8 @@ data GameDetails = GameDetails
   , scenario :: Maybe ScenarioDetails
   , campaign :: Maybe CampaignDetails
   , gameState :: GameState
+  , outcome :: Maybe GameOutcome
+  -- ^ How it ended, for a finished game; see "Arkham.Game.Outcome".
   , name :: Text
   , investigators :: [InvestigatorDetails]
   , otherInvestigators :: [InvestigatorDetails]
@@ -330,12 +481,14 @@ data GameDetails = GameDetails
   deriving stock (Show, Generic)
   deriving anyclass ToJSON
 
-data GameDetailsEntry = FailedGameDetails Text | SuccessGameDetails GameDetails
+data GameDetailsEntry
+  = FailedGameDetails ArkhamGameId Text Text
+  | SuccessGameDetails GameDetails
   deriving stock (Show, Generic)
 
 instance ToJSON GameDetailsEntry where
   toJSON = \case
-    FailedGameDetails t -> object ["error" .= t]
+    FailedGameDetails gid name t -> object ["id" .= gid, "name" .= name, "error" .= t]
     SuccessGameDetails gd -> toJSON gd
 
 {- | A broadcast callback. Used to fan out log lines and game-state updates
@@ -368,8 +521,47 @@ data EpicOrganizerGateBlocked = EpicOrganizerGateBlocked
   deriving stock Show
   deriving anyclass Exception
 
-updateGame :: Answer -> ArkhamGameId -> Maybe Room -> Handler ()
-updateGame response gameId mRoom = do
+{- | The phases to announce, in the order the action actually entered them.
+@entered@ holds every phase whose @Begin@ ran, so an answer that carries the
+game through a whole round announces each phase instead of nothing; the final
+phase is appended for the paths that set it without a @Begin@.
+-}
+phaseTransitions :: Phase -> Phase -> [Phase] -> [Phase]
+phaseTransitions oldPhase newPhase entered = go oldPhase (entered <> [newPhase])
+ where
+  go _ [] = []
+  go prev (p : ps)
+    | p == prev = go prev ps
+    | otherwise = p : go p ps
+
+{- | How long an action may take before its timing is worth a warning.
+
+The split below is logged at 'LevelInfo' for every action, which production
+does not keep (see 'shouldLogIO'), and escalated past this point -- so a server
+log carries the actions that were actually slow, broken down far enough to say
+which part of answering was.
+-}
+slowAnswerThresholdNs :: Word64
+slowAnswerThresholdNs = 500_000_000
+
+updateGame :: Map CardCode CustomCard -> Answer -> ArkhamGameId -> Maybe Room -> Handler ()
+updateGame customCards response gameId mRoom = do
+  answerStarted <- liftIO getMonotonicTimeNSec
+  {- TEMPORARY. The registry is written twice per answer -- the row's frozen
+  snapshot as 'FromJSON Game' runs, then the owner's live library over it -- and
+  the two only agree while the library is untouched since the snapshot was taken.
+  A write that changes anything drops every compiled card, for every game on the
+  process, so what matters is how often that happened while this answer ran
+  rather than which request caused it. 0 means the caches survived. -}
+  generationBefore <- customCardRegistryGeneration
+  phasesRef <- newIORef []
+  let
+    -- Each mark closes the phase that led up to it, so the labels read as the
+    -- work done to reach them rather than the instant they were taken at.
+    mark :: MonadIO m => Text -> m ()
+    mark label = liftIO do
+      now <- getMonotonicTimeNSec
+      modifyIORef' phasesRef ((label, now) :)
   let broadcast :: Broadcast
       broadcast = case mRoom of
         Nothing -> \_ -> pure ()
@@ -377,29 +569,44 @@ updateGame response gameId mRoom = do
   let rejectOrganizerGate action =
         action `catch` \EpicOrganizerGateBlocked ->
           permissionDenied "This event is waiting for the organizer's clue allocation"
-  (ArkhamGame {..}, oldLogEntries, updatedLog, mSharedUpdate, actAdvanced, newAchievements) <- rejectOrganizerGate $ runDB $ atomicallyWithGame gameId \g@ArkhamGame {..} -> do
+  ( ArkhamGame {..}
+    , publishLog
+    , mSharedUpdate
+    , actAdvanced
+    , newAchievements
+    , mPhaseChanged
+    ) <- rejectOrganizerGate $ runDB $ atomicallyWithGame gameId \g@ArkhamGame {..} -> do
     -- Read the prior log from the per-room cache when it's in sync with
     -- the just-locked game's step; otherwise fall back to the DB. Avoids
-    -- the 217-row-avg getGameLog read on every action in the common case.
+    -- the 217-row-avg log read on every action in the common case, and the
+    -- fallback is now a bounded tail rather than the whole history.
     oldLogEntries <-
       liftIO (lookupCachedLog mRoom arkhamGameStep) >>= \case
         Just entries -> pure entries
-        Nothing -> gameLogToLogEntries <$> getGameLog gameId Nothing
+        Nothing -> gameLogToLogEntries <$> getGameLogTail gameId gameLogTailSize
 
     mLastStep <- getBy $ UniqueStep gameId arkhamGameStep
     let
-      gameJson@Game {..} = arkhamGameCurrentData
+      gameJson@Game {gamePhase = oldPhase, ..} = arkhamGameCurrentData
       currentQueue =
         maybe [] (choiceMessages . arkhamStepChoice . entityVal) mLastStep
 
+    -- Deserializing `arkhamGameCurrentData` registered its durable snapshot.
+    -- Overlay the owner's library after that point so card-builder saves are
+    -- live in games already using the card.
+    registerCustomCards customCards
+
     activePlayer <- runReaderT getActivePlayer gameJson
+    -- The row is read, its 379KB of JSON parsed, and the libraries registered.
+    mark "load"
 
     let playerId = fromMaybe activePlayer (answerPlayer response)
 
-    logRef <- newIORef []
+    pendingLogRef <- newIORef []
     reply <- handleAnswer gameJson playerId response
     case reply of
-      Unhandled _ -> pure (g, oldLogEntries, [], Nothing, False, [])
+      -- Nothing happened, so the log to publish is the one already there.
+      Unhandled _ -> pure (g, oldLogEntries, Nothing, False, [], [])
       Handled answerMessages -> do
         -- Epic Multiplayer: if this game is a group within an event, build an
         -- EpicEnv so Shared* messages emitted during the action are captured as
@@ -429,7 +636,7 @@ updateGame response gameId mRoom = do
             [SetActivePlayer playerId | activePlayer /= playerId]
               <> answerMessages
               <> [SetActivePlayer activePlayer | activePlayer /= playerId]
-        gameRef <- newIORef gameJson
+        gameRef <- newIORef $ gameJson {gameCollectionCards = Transient (Just customCards)}
         queueRef <- newQueue ((ClearUI : syncMsgs <> messages) <> currentQueue)
         genRef <- newIORef $ mkStdGen gameSeed
 
@@ -441,19 +648,36 @@ updateGame response gameId mRoom = do
         -- and lets the worker return to the pool.
         -- Above-the-table achievements: collect EarnAchievement messages via
         -- the (otherwise unused) runMessages message logger; persisted below.
+        -- Narrator state for this action only: it accumulates across the
+        -- messages of one multi-message event and is thrown away after.
+        narratorRef <- newIORef emptyNarrator
         achievementsRef <- newIORef []
+        achievementsByRef <- newIORef []
         achievementProgressRef <- newIORef []
+        achievementProgressByRef <- newIORef []
+        enteredPhasesRef <- newIORef []
         let
-          collectAchievements = \case
+          collectFromRun = \case
             EarnAchievement a -> modifyIORef' achievementsRef (a :)
+            EarnAchievementBy iid a -> modifyIORef' achievementsByRef ((iid, a) :)
             AchievementProgress a items -> modifyIORef' achievementProgressRef ((a, items) :)
+            AchievementProgressBy iid a items ->
+              modifyIORef' achievementProgressByRef ((iid, a, items) :)
+            Begin phase -> modifyIORef' enteredPhasesRef (phase :)
             _ -> pure ()
         mResult <- liftIO $ timeout runMessagesTimeoutMicros do
-          runGameApp (GameApp gameRef queueRef genRef (handleMessageLog logRef broadcast) mEpicEnv) do
-            runMessages (gameIdToText gameId) (Just collectAchievements)
+          runGameApp (GameApp gameRef queueRef genRef (handleMessageLog pendingLogRef broadcast) mEpicEnv) do
+            runMessages
+              (gameIdToText gameId)
+              RunObservers {observeMessage = Just collectFromRun, observeNarration = Just narratorRef}
+            -- Anything the narrator was still holding for a following entry that
+            -- never came gets said now, rather than being dropped with the ref.
+            flushNarrator narratorRef
         case mResult of
           Just () -> pure ()
           Nothing -> liftIO $ throwIO $ RunMessagesTimeout gameId runMessagesTimeoutMicros
+
+        mark "engine"
 
         ge <- readIORef gameRef
         let diffDown = diff ge arkhamGameCurrentData
@@ -467,20 +691,58 @@ updateGame response gameId mRoom = do
 
         updatedQueue <- readIORef $ queueToRef queueRef
         -- handleMessageLog conses for O(1) inserts; reverse here to restore order.
-        updatedLog <- reverse <$> readIORef logRef
+        pendingRows <- reverse <$> readIORef pendingLogRef
+        -- Stamp the structured entries with sequence numbers continuing from
+        -- whatever this game already has, then write them back to the ref so
+        -- the post-commit publish sends the stamped ones.
+        firstSeq <- nextLogSeq gameId
+        let stampedRows = stampPendingRows firstSeq pendingRows
+        enteredPhases <- reverse <$> readIORef enteredPhasesRef
 
         now <- liftIO getCurrentTime
+        -- A one-player game is created WithFriends, but its player adding a second
+        -- hand makes it multihanded solo: both seats now belong to the same user.
+        -- The row was inserted by handleAnswer above, in this transaction.
+        variant' <- case response of
+          JoinCampaignAnswer | arkhamGameMultiplayerVariant /= Solo -> do
+            seats <- P.count [ArkhamPlayerArkhamGameId P.==. gameId]
+            pure $ if seats > 1 then Solo else arkhamGameMultiplayerVariant
+          _ -> pure arkhamGameMultiplayerVariant
         deleteWhere [ArkhamStepArkhamGameId P.==. gameId, ArkhamStepStep P.>. arkhamGameStep]
         let g' =
               ArkhamGame
                 arkhamGameName
                 ge
                 (arkhamGameStep + 1)
-                arkhamGameMultiplayerVariant
+                variant'
                 arkhamGameCreatedAt
                 now
+                arkhamGameAllowSpectators
         replace gameId g'
-        insertMany_ $ map (newLogEntry gameId arkhamGameStep now) updatedLog
+        {- In order, one row at a time, NOT every insert then every retraction.
+
+        A narration may retract its own previous line and immediately write the
+        replacement -- a record count superseding the last one does exactly that
+        -- and batching the inserts ahead of the deletes would delete the new
+        row along with the old, because they share a tag. -}
+        let retractions = [tag | PendingRetract tag <- stampedRows]
+        for_ stampedRows \row -> case row of
+          PendingRetract tag -> retractTaggedRows gameId tag
+          _ -> traverse_ insert_ (pendingRowToEntity gameId arkhamGameStep now row)
+        {- The log to publish, already complete -- NOT "this action's new rows".
+
+        These two branches used to return different things and the caller
+        prepended the previous tail to both, which published everything twice
+        the moment a retraction made this the whole tail. One value, one
+        meaning, is what stops that coming back. -}
+        publishLog <-
+          if null retractions
+            then
+              pure
+                $ lastN gameLogTailSize
+                $ oldLogEntries
+                <> mapMaybe (pendingRowToLogRow arkhamGameStep) stampedRows
+            else gameLogToLogEntries <$> getGameLogTail gameId gameLogTailSize
         void
           $ upsertBy
             (UniqueStep gameId (arkhamGameStep + 1))
@@ -517,22 +779,44 @@ updateGame response gameId mRoom = do
         -- achievement, ever. insertUnique against UniqueUserAchievement makes
         -- re-earns no-ops; only genuinely new rows produce a toast.
         earned <- liftIO $ ordNub . reverse <$> readIORef achievementsRef
+        -- Single-investigator earns (EarnAchievementBy): credited only to the
+        -- player controlling that investigator.
+        earnedBy <- liftIO $ ordNub . reverse <$> readIORef achievementsByRef
         -- Checklist progress (AchievementProgress): merge this action's items
         -- per achievement, then per user below.
         progressed <- liftIO $ reverse <$> readIORef achievementProgressRef
+        progressedBy <- liftIO $ reverse <$> readIORef achievementProgressByRef
         let
           progressList =
             [ (a, ordNub $ concat [zs | (a', zs) <- progressed, a' == a])
             | a <- ordNub (map fst progressed)
             ]
         newAchievements <-
-          if null earned && null progressList
+          if null earned && null earnedBy && null progressList && null progressedBy
             then pure []
             else do
               players <- P.selectList [ArkhamPlayerArkhamGameId P.==. gameId] []
               let userIds = ordNub $ map (arkhamPlayerUserId . entityVal) players
+              let
+                -- Seat rows are written in two formats: the deck-selection path
+                -- stores the bare ArkhamDB code ("03004"), while the debug import
+                -- and claim-seat paths store the JSON-shaped, 'c'-prefixed one
+                -- ("c03004"). Compare both ends stripped, the way CardCode's
+                -- FromJSON does, or an earn silently credits nobody.
+                normalizeSeat = T.dropWhile (== 'c')
+                usersFor iid =
+                  ordNub
+                    [ arkhamPlayerUserId p
+                    | p <- map entityVal players
+                    , normalizeSeat (arkhamPlayerInvestigatorId p) == normalizeSeat (coerce iid)
+                    ]
               directEarns <- fmap concat $ for earned \achievement -> do
                 inserted <- for userIds \uid ->
+                  P.insertUnique
+                    $ ArkhamAchievement uid achievement (Just now) (Just gameId) Null
+                pure [achievement | any isJust inserted]
+              soloEarns <- fmap concat $ for earnedBy \(iid, achievement) -> do
+                inserted <- for (usersFor iid) \uid ->
                   P.insertUnique
                     $ ArkhamAchievement uid achievement (Just now) (Just gameId) Null
                 pure [achievement | any isJust inserted]
@@ -543,13 +827,26 @@ updateGame response gameId mRoom = do
                 completions <- for userIds \uid ->
                   applyAchievementProgress uid achievement items gameId now
                 pure [achievement | or completions]
-              pure $ ordNub $ directEarns <> progressEarns
+              soloProgressEarns <- fmap concat $ for progressedBy \(iid, achievement, items) -> do
+                completions <- for (usersFor iid) \uid ->
+                  applyAchievementProgress uid achievement items gameId now
+                pure [achievement | or completions]
+              pure $ ordNub $ directEarns <> soloEarns <> progressEarns <> soloProgressEarns
 
-        pure (g', oldLogEntries, updatedLog, mSharedUpdate, actAdvanced, newAchievements)
+        mark "persist"
 
-  -- Update the per-room cache after the DB transaction has committed,
-  -- so the cache is never ahead of durably-stored state.
-  let publishLog = oldLogEntries <> updatedLog
+        pure
+          ( g'
+          , publishLog
+          , mSharedUpdate
+          , actAdvanced
+          , newAchievements
+          , case ge of
+              Game {gamePhase = newPhase} -> phaseTransitions oldPhase newPhase enteredPhases
+          )
+
+  -- Update the per-room cache after the DB transaction has committed, so the
+  -- cache is never ahead of durably-stored state.
   liftIO $ writeCachedLog mRoom arkhamGameStep publishLog
 
   -- Publish shared state before the acting game's parked question. In particular,
@@ -574,6 +871,8 @@ updateGame response gameId mRoom = do
       arkhamGameCurrentData
 
   -- Achievement unlock toasts, after the rows are durably committed.
+  for_ mPhaseChanged \phase -> publishToRoom gameId $ PhaseChanged phase
+
   for_ newAchievements \achievement ->
     publishToRoom gameId $ GameAchievement (achievementName achievement)
 
@@ -583,6 +882,26 @@ updateGame response gameId mRoom = do
   -- step so it can't be locally undone (the other groups follow on their own turns
   -- via 'ActAdvanceGen'). 'arkhamGameStep' here is the post-commit (new) step.
   when actAdvanced $ setGameUndoFloor gameId arkhamGameStep
+
+  mark "publish"
+  phases <- reverse <$> readIORef phasesRef
+  finished <- liftIO getMonotonicTimeNSec
+  generationAfter <- customCardRegistryGeneration
+  let
+    elapsed since until' = T.pack (printf "%.0f" (fromIntegral (until' - since) / 1e6 :: Double)) <> "ms"
+    split _ [] = []
+    split previous ((label, at) : rest) = (label <> "=" <> elapsed previous at) : split at rest
+    timing =
+      T.intercalate
+        " "
+        ( ("game=" <> gameIdToText gameId)
+            : ("total=" <> elapsed answerStarted finished)
+            : ("cardgen=" <> tshow (generationAfter - generationBefore))
+            : split answerStarted phases
+        )
+  if finished - answerStarted >= slowAnswerThresholdNs
+    then $(logWarn) $ "slow answer " <> timing
+    else $(logInfo) $ "answer " <> timing
 
 {- | Merge reported checklist items into the user's progress row for a
 cross-playthrough achievement (see 'achievementChecklist'); the row's
@@ -635,7 +954,7 @@ applyAchievementProgress uid achievement items gameId now = do
 game's current step. Returns Nothing on a mismatch (so the caller refetches
 from the DB and refreshes the cache).
 -}
-lookupCachedLog :: Maybe Room -> Int -> IO (Maybe [Text])
+lookupCachedLog :: Maybe Room -> Int -> IO (Maybe [LogRow])
 lookupCachedLog Nothing _ = pure Nothing
 lookupCachedLog (Just room) currentStep = atomically do
   cachedVal <- readTVar (roomLogCache room)
@@ -647,7 +966,7 @@ lookupCachedLog (Just room) currentStep = atomically do
 post-update step; the next action will read the game at that step and find
 a consistent cache.
 -}
-writeCachedLog :: Maybe Room -> Int -> [Text] -> IO ()
+writeCachedLog :: Maybe Room -> Int -> [LogRow] -> IO ()
 writeCachedLog Nothing _ _ = pure ()
 writeCachedLog (Just room) newStep entries =
   atomically $ writeTVar (roomLogCache room) $ Just $ RoomLogCache newStep entries
@@ -658,38 +977,157 @@ newtype RawGameJsonPut = RawGameJsonPut
   deriving stock (Show, Generic)
   deriving anyclass FromJSON
 
+{- | One thing the log accumulated during an action, in the order it happened.
+
+Both kinds are collected into a single list rather than two, because during the
+migration an action can produce both and splitting them would reorder the log:
+all the legacy lines, then all the structured ones. Each becomes exactly one
+'ArkhamLogEntry' row.
+-}
+data PendingLogRow
+  = -- | A legacy 'ClientText': the brace-DSL string, with a NULL payload.
+    PendingText Text
+  | {- | A structured entry. Its row carries both the payload and a flat
+    rendering in @body@, so it is one row, not two.
+    -}
+    PendingEntry LogEntry
+  | {- | Take back whatever was written under this tag. Writes no row of its
+    own; see 'retractTaggedRows'.
+    -}
+    PendingRetract Text
+
+{- | The last @n@ elements. ClassyPrelude has no list @takeEnd@, and
+Data.Text's shadows the name.
+-}
+lastN :: Int -> [a] -> [a]
+lastN n xs = drop (length xs - n) xs
+
+{- | Number the structured entries from @start@, leaving legacy text rows alone.
+
+Legacy rows keep a NULL seq: they are strictly older than any structured entry
+in the same game, so the client can order by (step, id) as it does today and use
+seq only as identity for the rows that have one.
+-}
+stampPendingRows :: Int -> [PendingLogRow] -> [PendingLogRow]
+stampPendingRows = go
+ where
+  go _ [] = []
+  go n (PendingText t : rest) = PendingText t : go n rest
+  go n (PendingEntry e : rest) = PendingEntry e {logEntrySeq = n} : go (n + 1) rest
+  go n (PendingRetract t : rest) = PendingRetract t : go n rest
+
+{- | One durable row per pending row.
+
+Plain inserts: the log is append-only again. An entry that belongs to a block
+carries that block's id and is grouped by the renderer, so nothing here has to
+find and rewrite an earlier row -- which is what made the publish path, the
+client's change detection and undo all subtly wrong in turn.
+-}
+pendingRowToEntity :: ArkhamGameId -> Int -> UTCTime -> PendingLogRow -> Maybe ArkhamLogEntry
+pendingRowToEntity gameId step now = \case
+  PendingText t -> Just $ newLogEntry gameId step now t
+  PendingEntry e -> Just $ newStructuredLogEntry gameId step now e
+  PendingRetract _ -> Nothing
+
+{- | Delete the rows carrying this tag.
+
+Scoped to the recent tail rather than the whole history: a retraction follows
+what it retracts within moments -- a card committed and then uncommitted in the
+same test -- so anything older is not a candidate, and this stays one bounded,
+indexed read instead of a scan of the game.
+-}
+retractTaggedRows :: MonadIO m => ArkhamGameId -> Text -> SqlPersistT m ()
+retractTaggedRows gameId tag = do
+  recent <-
+    P.selectList
+      [ArkhamLogEntryArkhamGameId P.==. gameId]
+      [P.Desc ArkhamLogEntryStep, P.Desc ArkhamLogEntryId, P.LimitTo gameLogTailSize]
+  let
+    matches (Entity rowId row) = case arkhamLogEntryPayload row of
+      Just v
+        | Aeson.Success (e :: LogEntry) <- Aeson.fromJSON v
+        , e.logEntryTag == Just tag ->
+            Just rowId
+      _ -> Nothing
+  for_ (mapMaybe matches recent) P.delete
+
+{- | A pending row as the client sees it, without a round trip to the DB. The
+step is the one the row will be written under, so a live entry is as undoable
+as one read back later.
+-}
+pendingRowToLogRow :: Int -> PendingLogRow -> Maybe LogRow
+pendingRowToLogRow step = \case
+  PendingText t -> Just $ LogRowLegacy t (Just step)
+  PendingEntry e -> Just $ LogRowStructured (atLogStep step e)
+  PendingRetract _ -> Nothing
+
 handleMessageLog
-  :: MonadIO m => IORef [Text] -> Broadcast -> ClientMessage -> m ()
-handleMessageLog logRef broadcast msg = liftIO $ do
+  :: MonadIO m => IORef [PendingLogRow] -> Broadcast -> ClientMessage -> m ()
+handleMessageLog pendingLogRef broadcast msg = liftIO $ case msg of
+  {- Accumulated, NOT broadcast. The action's entries reach the client in the
+  'GameUpdate' that follows, inside the game payload's log tail -- one frame
+  for the whole action rather than one per line, which is what made a scenario
+  setup hundreds of separately deflated ~100 byte frames. It also means the
+  log and the board move together instead of the log racing ahead. -}
+  ClientLogEntry e -> cons (PendingEntry e)
+  ClientRetractLog tag -> cons (PendingRetract tag)
+  _ -> do
+    for_ (toClientText msg) $ \txt -> cons (PendingText txt)
+    broadcast (encode $ toGameMessage msg)
+ where
   -- Cons in O(1); the caller reverses once when reading the IORef.
   -- The previous (logs <> [txt]) was O(n) per call -> O(n^2) per action,
   -- which mattered during scenario setup with hundreds of log lines.
-  for_ (toClientText msg) $ \txt ->
-    atomicModifyIORef' logRef (\logs -> (txt : logs, ()))
-  broadcast (encode $ toGameMessage msg)
- where
+  cons row = atomicModifyIORef' pendingLogRef (\rows -> (row : rows, ()))
   toGameMessage = \case
     ClientText txt -> GameMessage txt
+    -- Unreachable: handled above, and deliberately has no wire message of its
+    -- own. Present so the case stays total and a new ClientMessage constructor
+    -- is a compile error rather than a silently dropped log line.
+    ClientLogEntry e -> GameMessage (logEntryToText e)
+    -- Unreachable, as above: accumulated, never broadcast on its own.
+    ClientRetractLog tag -> GameMessage tag
     ClientError txt -> GameError txt
     ClientUI txt -> GameUI txt
     ClientAudio txt -> GameAudio txt
     ClientCard t v -> GameCard t v
     ClientCardOnly i t v -> GameCardOnly i t v
+    ClientDrewCards i t v k -> GameDrewCards i t v k
     ClientTarot v -> GameTarot v
     ClientShowDiscard v -> GameShowDiscard v
     ClientShowUnder v -> GameShowUnder v
     ClientPlayabilityReport cid cc chks -> GamePlayabilityInfo cid cc chks
+    ClientCustomCardIssue cc detail payload -> GameCustomCardIssue cc detail payload
   toClientText = \case
     ClientText txt -> Just txt
+    -- Never reached (see above), and would be wrong anyway: a structured entry
+    -- already becomes its own row via PendingEntry.
+    ClientLogEntry {} -> Nothing
+    ClientRetractLog {} -> Nothing
     ClientError {} -> Nothing
     ClientUI {} -> Nothing
     ClientAudio {} -> Nothing
     ClientCard {} -> Nothing
     ClientCardOnly {} -> Nothing
+    -- A UI event, not a log line: the log already says what was drawn.
+    ClientDrewCards {} -> Nothing
     ClientTarot {} -> Nothing
     ClientShowDiscard {} -> Nothing
     ClientShowUnder {} -> Nothing
     ClientPlayabilityReport {} -> Nothing
+    ClientCustomCardIssue {} -> Nothing
+
+{- | Tell a game's room how many people are watching it.
+
+The cross-pod total when there is a Redis broker, and the room's own tally
+otherwise -- which is the same number on a single pod, and the only one a
+local dev setup has.
+-}
+publishWatcherCount :: ArkhamGameId -> Room -> Handler ()
+publishWatcherCount gameId room = do
+  shared <- getRedisWatcherCount gameId
+  local' <- roomWatcherCount room
+  publishToRoom gameId $ GameWatcherCount $ fromMaybe local' shared
 
 publishToRoom :: (MonadIO m, ToJSON a, HasApp m) => ArkhamGameId -> a -> m ()
 publishToRoom gameId a = do
@@ -861,7 +1299,7 @@ runMessagesInGroupCore p msgs gid = do
         genRef <- liftIO $ newIORef (mkStdGen (gameSeed arkhamGameCurrentData))
         liftIO
           $ runGameApp (GameApp gameRef queueRef genRef (pure . const ()) Nothing)
-          $ runMessages (gameIdToText gid) Nothing
+          $ runMessages (gameIdToText gid) noRunObservers
         updatedGame <- liftIO $ readIORef gameRef
         -- The queue left after the run: empty for a pure board sync (it drains to
         -- empty), or the continuation of a question the run parked (e.g. the
@@ -879,6 +1317,7 @@ runMessagesInGroupCore p msgs gid = do
               arkhamGameMultiplayerVariant
               arkhamGameCreatedAt
               now
+              arkhamGameAllowSpectators
         replace gid game'
         insert_
           $ ArkhamStep
@@ -1272,6 +1711,20 @@ settleOrganizerAdvance eid stage spendByOrdinal = do
     -- (3) broadcast LAST: clears AwaitingOrganizer -> lifts the overlay
     broadcastSharedToEvent eid newState
 
+{- | 'toGameDetailsEntry' is lazy, and an unknown card code is a pure 'error'
+rather than an aeson failure, so one unloadable game used to 500 the whole
+list. Force the encoding here and report the throw as the same failed entry a
+decode failure produces, so the rest of the list still renders and the broken
+game can be deleted.
+-}
+tryGameDetailsEntry :: MonadIO m => Entity ArkhamGameRaw -> Int -> m GameDetailsEntry
+tryGameDetailsEntry e@(Entity gameId game) playerCount = liftIO do
+  let entry = toGameDetailsEntry e playerCount
+  result <- try @_ @SomeException $ evaluate $ BSL.length $ Aeson.encode entry
+  pure $ case result of
+    Right _ -> entry
+    Left err -> FailedGameDetails (coerce gameId) (arkhamGameRawName game) (tshow err)
+
 toGameDetailsEntry :: Entity ArkhamGameRaw -> Int -> GameDetailsEntry
 toGameDetailsEntry (Entity gameId game) playerCount =
   case fromJSON @Game (arkhamGameRawCurrentData game) of
@@ -1306,6 +1759,7 @@ toGameDetailsEntry (Entity gameId game) playerCount =
                 That _ -> Nothing
                 These c _ -> Just $ CampaignDetails c.id c.difficulty c.currentCampaignMode
             , gameState = a.gameGameState
+            , outcome = gameOutcomeOf a
             , name = arkhamGameRawName game
             , investigators
             , otherInvestigators =
@@ -1319,7 +1773,7 @@ toGameDetailsEntry (Entity gameId game) playerCount =
             , multiplayerVariant = variant
             , hasOpenSeats = variant == WithFriends && playerCount < length investigators
             }
-    Error e -> FailedGameDetails ("Failed to load " <> tshow gameId <> ": " <> T.pack e)
+    Error e -> FailedGameDetails (coerce gameId) (arkhamGameRawName game) (T.pack e)
  where
   campaignOtherInvestigators j = case parse (withObject "" (.: "otherCampaignAttrs")) j of
     Error _ -> mempty
@@ -1336,9 +1790,15 @@ deleteRoom = forceDeleteRoom appGameRooms
 deleteEventRoom :: ArkhamEpicEventId -> Handler ()
 deleteEventRoom = forceDeleteRoom appEventRooms
 
+{- | Delete a room on THIS pod and evict everyone on it.
+
+Only this pod: the rooms are per-replica, and nothing published here reaches
+the others. For a game room that is not enough on its own, which is why
+'Api.Handler.Arkham.Games.Admin.deleteApiV1AdminRoomR' goes through
+'runRoomOp' instead -- see "Api.Arkham.RoomOps". This is still right where the
+caller is acting on the pod it is already on, as the event-room delete is.
+-}
 forceDeleteRoom :: Ord k => (App -> MVar (Map k Room)) -> k -> Handler ()
 forceDeleteRoom roomsOf key = do
   roomsVar <- getsYesod roomsOf
-  liftIO $ modifyMVar_ roomsVar \rooms -> do
-    for_ (Map.lookup key rooms) $ tryRedis_ . join . readTVarIO . roomUnsubscribe
-    pure $ Map.delete key rooms
+  void $ closeRoomIn roomsVar key $ encode $ RoomClosed "deleted"

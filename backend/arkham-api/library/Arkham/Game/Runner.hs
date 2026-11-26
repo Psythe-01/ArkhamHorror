@@ -13,9 +13,11 @@ import Arkham.Asset
 import Arkham.Asset.Cards qualified as Assets
 import Arkham.Asset.Types (Asset, AssetAttrs (..), Field (..), assetIsStory)
 import Arkham.Attack
+import Arkham.Calculation qualified as Calc
 import Arkham.Campaign.Option
 import Arkham.Campaign.Types hiding (campaign, modifiersL)
 import Arkham.CampaignLog
+import Arkham.CampaignStep (CampaignStep (ScenarioStep))
 import Arkham.Campaigns.TheScarletKeys.Key.Id
 import Arkham.Campaigns.TheScarletKeys.Keys
 import Arkham.Card
@@ -26,8 +28,14 @@ import Arkham.Classes.HasGame
 import Arkham.Cost qualified as Cost
 import Arkham.DamageEffect
 import Arkham.Debug
+import Arkham.Debug.CardDestination
+import Arkham.Debug.SkillTest
 import Arkham.Deck qualified as Deck
 import Arkham.Decklist
+import Arkham.Decklist.RandomBasicWeakness (
+  RandomBasicWeaknessContext (..),
+  sampleRandomBasicWeaknessMatching,
+ )
 import Arkham.Difficulty
 import Arkham.Effect
 import Arkham.Effect.Types (EffectAttrs (effectFinished, effectOnDisable))
@@ -36,6 +44,7 @@ import Arkham.Enemy
 import Arkham.Enemy.Creation (EnemyCreation (..), EnemyCreationMethod (..))
 import Arkham.Enemy.Runner (getPreyMatcher)
 import Arkham.Enemy.Types (Enemy, EnemyAttrs (..), Field (..), delayEngagementL)
+import Arkham.Enemy.Types qualified as Field
 import Arkham.EnemyLocation hiding (EnemyLocation)
 import Arkham.EnemyLocation.Types (EnemyLocationAttrs (..))
 import Arkham.Entities
@@ -44,9 +53,11 @@ import Arkham.Event.Types
 import Arkham.Game.Base
 import Arkham.Game.Diff
 import Arkham.Game.Json ()
+import Arkham.Game.Outcome
 import Arkham.Game.Settings (
   activeUltimatumsAndBoons,
   settingsAsIfRuling,
+  settingsCustomRandomWeaknessPools,
   settingsRolledUltimatumOrBoon,
   settingsScreamedAllies,
   settingsUltimatumsAndBoons,
@@ -54,10 +65,16 @@ import Arkham.Game.Settings (
  )
 import Arkham.Game.State
 import Arkham.Game.Utils
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
+import Arkham.GameT (GameT)
 import Arkham.Helpers
+import Arkham.Helpers.Ability (abilityDelaysAdditionalCosts, abilityRidesAlong, isForcedAbility)
+import Arkham.Helpers.Action (getPreventedActions, getPreventedPlayerAbilities)
+import Arkham.Helpers.Card (passesLimits)
+import Arkham.Helpers.ChaosBag (getBagChaosTokens)
 import Arkham.Helpers.Criteria
 import Arkham.Helpers.Customization
+import Arkham.Helpers.Dreaming (canCreateDreamingCard, getDreamingValue)
 import Arkham.Helpers.Enemy (getModifiedKeywords, spawnAt)
 import Arkham.Helpers.Investigator hiding (findCard, investigator)
 import Arkham.Helpers.Log (hasCampaignOption)
@@ -73,6 +90,7 @@ import Arkham.Helpers.Playable
 import Arkham.Helpers.Query
 import Arkham.Helpers.Ref
 import Arkham.Helpers.Scenario
+import Arkham.Helpers.Slot (retainSlotAssets, slotSource)
 import Arkham.Helpers.Source
 import Arkham.Helpers.Window hiding (getAsset, getEnemy, getLocation)
 import Arkham.History
@@ -88,11 +106,13 @@ import Arkham.Investigator (
   returnToBody,
  )
 import Arkham.Investigator.Cards qualified as Investigators
+import Arkham.Investigator.Runner.Card (revelationResolution)
 import Arkham.Investigator.Types (Investigator, InvestigatorAttrs (..))
 import Arkham.Investigator.Types qualified as Investigator
 import Arkham.Keyword qualified as Keyword
 import Arkham.Location
 import Arkham.Location.Types (Field (..), LocationAttrs (..), updateLocation)
+import Arkham.Log qualified as Log
 import Arkham.Matcher hiding (
   AssetCard,
   AssetDefeated,
@@ -120,7 +140,6 @@ import Arkham.Name
 import Arkham.Phase
 import Arkham.Placement
 import Arkham.Placement qualified as Placement
-import Arkham.PlayerCard
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.Scenario
@@ -140,6 +159,7 @@ import Arkham.Target
 import Arkham.Tarot qualified as Tarot
 import Arkham.Timing qualified as Timing
 import Arkham.Token qualified as Token
+import Arkham.Trait qualified as Trait
 import Arkham.Treachery
 import Arkham.Treachery.Types (
   Field (..),
@@ -149,7 +169,7 @@ import Arkham.Treachery.Types (
   treacheryWaiting,
  )
 import Arkham.UltimatumsAndBoons.Types
-import Arkham.Window (Window (..), mkAfter, mkWhen, mkWindow)
+import Arkham.Window (Window (..), mkAfter, mkCancel, mkWhen, mkWindow)
 import Arkham.Window qualified as Window
 import Arkham.Zone qualified as Zone
 import Control.Lens (each, itraverseOf, itraversed, non, over, set)
@@ -177,6 +197,185 @@ revelation resolves.
 resolveRevelations :: [ModifierType] -> Message -> [Message]
 resolveRevelations modifiers' revelation =
   replicate (1 + max 0 (sum [n | AdditionalRevelations n <- modifiers'])) revelation
+
+-- | Whether a departing investigator is kept for a possible return.
+data Departure = SetAside | ForgetSeat
+  deriving stock Eq
+
+{- | Take an investigator out of the game between scenarios.
+
+'SetAside' keeps the whole entity in 'gameRetiredInvestigators', so rejoining
+restores the xp and trauma the campaign log recorded for them. 'ForgetSeat' is for
+an investigator who never played: nothing remembers them afterwards.
+-}
+removeSeat :: Departure -> InvestigatorId -> Game -> Game
+removeSeat departure iid g = case Map.lookup iid (g ^. entitiesL . investigatorsL) of
+  Nothing -> g
+  Just investigator ->
+    g
+      & (retiredInvestigatorsL %~ if departure == SetAside then Map.insert iid investigator else id)
+      & (entitiesL . investigatorsL .~ remaining)
+      & (playersL .~ remainingPlayers)
+      & (playerOrderL .~ order)
+      & (playerCountL %~ max 1 . subtract 1)
+      & (inHandEntitiesL %~ Map.delete iid)
+      & (committedEntitiesL %~ Map.delete iid)
+      & (inDiscardEntitiesL %~ Map.delete iid)
+      & (phaseHistoryL %~ Map.delete iid)
+      & (turnHistoryL %~ Map.delete iid)
+      & (roundHistoryL %~ Map.delete iid)
+      & (questionL %~ Map.delete pid)
+      & (modifiersL %~ Map.delete (InvestigatorTarget iid))
+      & (cardUsesL %~ Map.map (filter (/= iid)))
+      & (activeInvestigatorIdL %~ replaceIid)
+      & (leadInvestigatorIdL %~ replaceIid)
+      & (turnPlayerInvestigatorIdL %~ fmap replaceIid)
+      & (activePlayerIdL %~ replacePid)
+   where
+    pid = attr investigatorPlayerId investigator
+    remaining = Map.delete iid (g ^. entitiesL . investigatorsL)
+    order = filter (/= iid) (gamePlayerOrder g)
+    remainingPlayers = filter (/= pid) (gamePlayers g)
+    -- The departing seat can be the lead or the active one; hand those to whoever
+    -- is left rather than leaving the game pointing at an absent investigator.
+    heir = fromMaybe iid (headMay order <|> headMay (Map.keys remaining))
+    heirPid = fromMaybe pid (headMay remainingPlayers)
+    replaceIid x = if x == iid then heir else x
+    replacePid x = if x == pid then heirPid else x
+
+-- fight/evade choices coerce as-if-enemy locations and assets into EnemyId, so
+-- only a real enemy counts as the event's target
+setEventEnemyTarget :: HasGame m => EventId -> EnemyId -> Game -> m Game
+setEventEnemyTarget eid enemyId g = do
+  isEnemy <- selectAny $ EnemyWithId enemyId
+  pure $ if isEnemy then setEventTarget eid (EnemyTarget enemyId) g else g
+
+{- | First target an event picks sticks, later choices are not what it targeted.
+A card in hand or discard is skipped: no "targets an X" matcher reads
+'CardIdTarget', and recording it would hide the real target behind an earlier
+discard\/play choice (Blood Rite picks the card to discard before its enemy).
+-}
+setEventTarget :: EventId -> Target -> Game -> Game
+setEventTarget _ (CardIdTarget _) = id
+setEventTarget eid target =
+  entitiesL . eventsL . ix eid %~ overAttrs \attrs ->
+    if isJust attrs.target then attrs else attrs {eventTarget = Just target}
+
+{- | The innermost event still resolving, i.e. the first pending 'FinishedEvent'
+in the queue. An event played during another event's resolution pushes its own
+'FinishedEvent' in front, so the first one found is the one whose messages are
+running now.
+-}
+resolvingEventId :: [Message] -> Maybe EventId
+resolvingEventId = go
+ where
+  go [] = Nothing
+  go (m : ms) = case m of
+    FinishedEvent eid -> Just eid
+    Run xs -> go (xs <> ms)
+    Simultaneously xs -> go (xs <> ms)
+    Would _ xs -> go (xs <> ms)
+    MoveWithSkillTest x -> go (x : ms)
+    Do x -> go (x : ms)
+    Priority x -> go (x : ms)
+    Retain x -> go (x : ms)
+    _ -> go ms
+
+{- | Whether a seat's window ask consists solely of non-blocking reactions (plus the Skip
+Triggers button). Such an ask is dropped unless some other seat is stopping the window
+anyway -- see the @WindowAsk@ handler. A question with no ability choices at all is not
+"only non-blocking": it has something real to offer.
+-}
+questionIsOnlyNonBlocking :: HasGame m => Question Message -> m Bool
+questionIsOnlyNonBlocking q = case q of
+  ChooseOne cs -> go cs
+  WindowChooseOne cs -> go cs
+  PlayerWindowChooseOne cs -> go cs
+  _ -> pure False
+ where
+  go cs = if null [() | AbilityLabel {} <- cs] then pure False else allM ok cs
+  ok = \case
+    AbilityLabel {investigatorId = i, ability = ab, windows = ws} -> abilityRidesAlong i ws ab
+    SkipTriggersButton {} -> pure True
+    _ -> pure False
+
+-- | Card codes recorded in 'cardUsesL' that carry a limit matching the predicate.
+cardUsesMatching :: (CardLimit -> Bool) -> Game -> [CardCode]
+cardUsesMatching p g =
+  map cdCardCode
+    . filter (any p . cdLimits)
+    . mapMaybe lookupCardDef
+    $ Map.keys (view cardUsesL g)
+
+isPerRoundLimit :: CardLimit -> Bool
+isPerRoundLimit = \case
+  MaxPerRound _ -> True
+  MaxPerTraitPerRound _ _ -> True
+  LimitPerRound _ -> True
+  _ -> False
+
+isPerTurnLimit :: CardLimit -> Bool
+isPerTurnLimit = \case
+  MaxPerTurn _ -> True
+  _ -> False
+
+{- | Stop the game, recording how it ended.
+
+@mverdict@ is what the ending declared, if it declared anything ('GameOverWith').
+Without one the outcome is inferred -- from the campaign's step and resolutions,
+or, for a standalone, from the resolution the scenario reached. The mode is
+collapsed to the campaign here, which drops the scenario, so the outcome is
+computed first.
+-}
+endGame :: Maybe Verdict -> Game -> GameT Game
+endGame mverdict g = do
+  clearQueue
+  pure $ g & (gameStateL .~ IsOver) & (modeL .~ newMode) & (outcomeL .~ outcome)
+ where
+  mode = g ^. modeL
+  newMode = case mode of
+    This c -> This c
+    That c -> That c
+    These c1 _ -> This c1
+  ending = g ^. lastResolutionL
+  outcome = case mverdict of
+    Just verdict -> Just $ GameOutcome verdict ending Recorded
+    Nothing -> case modeCampaign mode of
+      Just c ->
+        let attrs = toAttrs c
+         in withEnding
+              <$> inferCampaignOutcome
+                (campaignId attrs)
+                (campaignStep attrs)
+                (campaignCompletedSteps attrs)
+                (campaignResolutions attrs)
+      Nothing -> standaloneOutcome <$> ending
+  -- The resolution the game actually saw beats the one reconstructed from the
+  -- campaign's records, which cannot tell which scenario was last.
+  withEnding o = o {outcomeEnding = ending <|> outcomeEnding o}
+
+{- | The state a turn is played out of, shared by beginning one ('BeginTurn') and
+picking a suspended one back up ('Arkham.Question.ResumeTurnPlayer'). The
+windows are the caller's business; this is only the bookkeeping, and a resumed
+turn needs all of it -- in particular the undo boundary, so an undo from inside
+the resumed turn lands at its first action and not back in the mythos phase.
+-}
+turnStartState :: InvestigatorId -> PlayerId -> Game -> Game
+turnStartState x player g =
+  g
+    & (activeInvestigatorIdL .~ x)
+    & (activePlayerIdL .~ player)
+    & (turnPlayerInvestigatorIdL ?~ x)
+    & (activeAbilitiesL .~ mempty)
+    & (logBlockStackL .~ mempty)
+    & (actionRemovedEntitiesL .~ mempty)
+    & (tombstonesL .~ mempty)
+    & (entitiesL %~ clearRemovedEntities)
+    -- +1 because the batch processing the turn's start ends at the next Ask
+    -- (the investigator's first action choice). We want undo to land there,
+    -- not at the prior batch (which would be the choose-player question or
+    -- the end of mythos).
+    & (undoTurnStepL ?~ (gameScenarioSteps g + 1))
 
 runGameMessage :: Runner Game
 runGameMessage msg g = case msg of
@@ -245,6 +444,21 @@ runGameMessage msg g = case msg of
   SetAsIfAtIgnored iid True -> pure $ g & asIfAtIgnoredL %~ insertSet iid
   SetAsIfAtIgnored iid False -> pure $ g & asIfAtIgnoredL %~ deleteSet iid
   SetLocationOffset lid x y -> pure $ g & locationOffsetsL %~ insertMap lid (x, y)
+  SetCustomRandomWeaknessPool enabled sets -> do
+    pid <- getActivePlayer
+    push $ SetPlayerCustomRandomWeaknessPool pid enabled sets
+    pure g
+  SetPlayerCustomRandomWeaknessPool pid enabled sets -> do
+    let updated =
+          g & settingsL %~ \settings ->
+            settings
+              { settingsCustomRandomWeaknessPools =
+                  insertMap pid (enabled, setFromList sets) settings.settingsCustomRandomWeaknessPools
+              }
+    let available = fromMaybe mempty (getTransient $ gameCollectionCards g) <> gameCustomCards g
+    defs <- runReaderT (getCustomRandomWeaknessCards pid) $ updated & customCardsL .~ available
+    let snapshots = Map.restrictKeys available (setFromList $ map toCardCode defs)
+    pure $ updated & customCardsL %~ (snapshots <>)
   SetAsIfRuling ruling -> do
     currentWindows <- concat <$> getWindowStack
     when (any (\w -> Window.windowType w == Window.FastPlayerWindow) currentWindows) do
@@ -326,6 +540,8 @@ runGameMessage msg g = case msg of
       %~ (\e -> foldr (over biplate . swapCard) e cards')
       & inHandEntitiesL
       %~ (\e -> foldr (over biplate . swapCard) e cards')
+      & committedEntitiesL
+      %~ (\e -> foldr (over biplate . swapCard) e cards')
       & inDiscardEntitiesL
       %~ (\e -> foldr (over biplate . swapCard) e cards')
       & inSearchEntitiesL
@@ -341,6 +557,9 @@ runGameMessage msg g = case msg of
   ReplaceInvestigator oldIid decklist -> do
     playerId <- getPlayer oldIid
     dl <- loadDecklist decklist
+    -- The card pool is fixed once chosen (in the app or by the deck), so a later
+    -- decklist can only ever supply one we don't have yet.
+    let keptCardPool = attr investigatorCardPool =<< Map.lookup oldIid (gameInvestigators g)
     let iid' = dl.investigator
     let deck = dl.cards
     let sideDeck = dl.extra
@@ -353,6 +572,7 @@ runGameMessage msg g = case msg of
           updateAttrs (lookupInvestigator iid' playerId) \ia ->
             ia
               { investigatorTaboo = dl.taboo
+              , investigatorCardPool = keptCardPool <|> dl.cardPool
               , investigatorMutated = tabooMutated' dl.taboo (coerce iid')
               , investigatorSettings =
                   let settings = investigatorSettings ia
@@ -394,8 +614,10 @@ runGameMessage msg g = case msg of
           These (Campaign c) _ -> invalidCards c
 
     -- if the player is changing decks during the game (i.e. prologue investigators) we need to replace the old investigator
-    let mOldId = toId <$> find ((== playerId) . attr investigatorPlayerId) (toList $ gameInvestigators g)
+    let mOldInvestigator = find ((== playerId) . attr investigatorPlayerId) (toList $ gameInvestigators g)
+        mOldId = toId <$> mOldInvestigator
         replaceIds = InvestigatorId "00000" : toList mOldId
+        keptCardPool = attr investigatorCardPool =<< mOldInvestigator
 
     dl <- loadDecklist decklist
     let invalids = filter ((`elem` invalid) . toCardCode) dl.cards
@@ -415,6 +637,7 @@ runGameMessage msg g = case msg of
           updateAttrs (lookupInvestigator iid' playerId) \ia ->
             ia
               { investigatorTaboo = dl.taboo
+              , investigatorCardPool = keptCardPool <|> dl.cardPool
               , investigatorMutated = tabooMutated' dl.taboo (coerce iid')
               , investigatorSettings =
                   let settings = ia.settings
@@ -458,6 +681,7 @@ runGameMessage msg g = case msg of
             ( \ia ->
                 ia
                   { investigatorTaboo = dl.taboo
+                  , investigatorCardPool = ia.cardPool <|> dl.cardPool
                   , investigatorMutated = tabooMutated' dl.taboo (coerce iid')
                   , investigatorSettings =
                       let settings = investigatorSettings ia
@@ -504,7 +728,37 @@ runGameMessage msg g = case msg of
       %~ map replaceF
       & leadInvestigatorIdL
       %~ replaceF
+  RetireInvestigator iid -> pure $ removeSeat SetAside iid g
+  RemoveInvestigatorFromCampaign iid -> pure $ removeSeat ForgetSeat iid g
+  UnretireInvestigator iid -> case Map.lookup iid (gameRetiredInvestigators g) of
+    Nothing -> pure g
+    Just investigator -> do
+      let pid = attr investigatorPlayerId investigator
+      pure
+        $ g
+        & (retiredInvestigatorsL %~ Map.delete iid)
+        & (entitiesL . investigatorsL %~ insertEntity investigator)
+        & (playersL %~ \ps -> if pid `elem` ps then ps else ps <> [pid])
+        & (playerOrderL %~ \po -> if iid `elem` po then po else po <> [iid])
+        & (playerCountL %~ (+ 1))
+  JoinCampaign pid ->
+    pure
+      $ g
+      & (playersL %~ \ps -> if pid `elem` ps then ps else ps <> [pid])
+      & (playerCountL %~ (+ 1))
   Run msgs -> g <$ pushAll msgs
+  -- The main loop unwraps 'Priority' before 'runMessage' ever sees it, so this
+  -- only fires for a 'Priority' running inside a 'Simultaneously' branch (which
+  -- calls 'runMessage' directly). Without it the wrapped message -- every
+  -- 'Priority $ EarnAchievement' or 'Priority $ SetGlobal' pushed from a
+  -- simultaneous defeat -- was silently dropped. Jumping the queue is
+  -- meaningless inside a branch, so degrade to a plain push.
+  Priority msg' -> g <$ push msg'
+  -- Only the main loop can run a 'Simultaneously' (it needs to capture each
+  -- branch's queue), so one that itself ends up as a branch -- the interleave
+  -- splices branch output verbatim -- reached 'runMessage' and was dropped
+  -- along with everything inside it. Push it back so the loop picks it up.
+  Simultaneously {} -> g <$ push msg
   If wType _ -> do
     window <- checkWindows [mkWindow Timing.AtIf wType]
     g <$ pushAll [window, Do msg]
@@ -553,6 +807,59 @@ runGameMessage msg g = case msg of
   ForTarget GameTarget (EndOfScenario _) -> do
     persistedAssets <- select $ AssetWithModifier Persist
     let
+      survivingEffects =
+        Map.keysSet
+          $ filterMap (or . sequence [effectIsForResolution, effectIsForNextGame])
+          $ g
+          ^. entitiesL
+          . effectsL
+      sourceGone = \case
+        ActSource _ -> True
+        AgendaSource _ -> True
+        EnemyAttackSource _ -> True
+        EnemyDefeatSource _ -> True
+        EnemySource _ -> True
+        EventSource _ -> True
+        LocationSource _ -> True
+        ScenarioSource -> True
+        SkillSource _ -> True
+        SkillTestSource _ -> True
+        StorySource _ -> True
+        TreacherySource _ -> True
+        AssetSource aid -> aid `notElem` persistedAssets
+        EffectSource eid -> eid `Set.notMember` survivingEffects
+        AbilitySource s _ -> sourceGone s
+        IndexedSource _ s -> sourceGone s
+        PaymentSource s -> sourceGone s
+        UseAbilitySource _ s _ -> sourceGone s
+        BothSource x y -> sourceGone x || sourceGone y
+        ProxySource x y -> sourceGone x || sourceGone y
+        _ -> False
+      targetGone = \case
+        ActTarget _ -> True
+        AgendaTarget _ -> True
+        EnemyTarget _ -> True
+        EventTarget _ -> True
+        LocationTarget _ -> True
+        ScenarioTarget -> True
+        SkillTarget _ -> True
+        SkillTestTarget _ -> True
+        StoryTarget _ -> True
+        TreacheryTarget _ -> True
+        AssetTarget aid -> aid `notElem` persistedAssets
+        EffectTarget eid -> eid `Set.notMember` survivingEffects
+        BothTarget x y -> targetGone x || targetGone y
+        ProxyTarget x y -> targetGone x || targetGone y
+        LabeledTarget _ t -> targetGone t
+        SkillTestInitiatorTarget t -> targetGone t
+        _ -> False
+      keeps m = maybe (not $ sourceGone m.source) (`Set.member` survivingEffects) m.effect
+      -- 'preloadModifiers' will not rebuild this in campaign mode, so a row left
+      -- here outlives the entity that published it for the whole interlude.
+      pruneModifiers =
+        Map.filter notNull
+          . Map.map (filter keeps)
+          . Map.filterWithKey (\target _ -> not (targetGone target))
       update g' =
         g'
           & (entitiesL . assetsL %~ Map.filterWithKey (\k _ -> k `elem` persistedAssets))
@@ -571,13 +878,17 @@ runGameMessage msg g = case msg of
           & (skillTestResultsL .~ Nothing)
           & (inDiscardEntitiesL .~ mempty)
           & (inHandEntitiesL .~ mempty)
+          & (committedEntitiesL .~ mempty)
           & (inSearchEntitiesL .~ mempty)
           & (focusedCardsL .~ mempty)
           & (focusedChaosTokensL .~ mempty)
           & (activeCardL .~ Nothing)
           & (activeAbilitiesL .~ mempty)
+          & (logBlockStackL .~ mempty)
           & (actionRemovedEntitiesL .~ mempty)
+          & (tombstonesL .~ mempty)
           & (activeAbilitiesL .~ mempty)
+          & (modifiersL %~ pruneModifiers)
           -- A scenario-ending action (e.g. Resign) leaves the game "in action"
           -- with a revert diff/snapshot pointing at the entities we just tore
           -- down. Clear the action bookkeeping so we don't persist a stale diff
@@ -593,12 +904,30 @@ runGameMessage msg g = case msg of
     persistedAssets <- select (AssetWithModifier Persist)
     let keepCardCache =
           Persist `elem` map modifierType (Map.findWithDefault [] GameTarget (gameModifiers g))
+    -- investigatorSlots is not part of gameEntities, so it survives the wipe below with
+    -- dangling AssetIds. `ForInvestigators [] ResetGame` normally rebuilds it right after,
+    -- but skipInvestigatorSetup (Hemlock Vale's afterPrelude) skips that message (#5593).
+    let assetSurvives aid = aid `elem` persistedAssets
+    let slotSourceGone = \case
+          AssetSource aid -> not (assetSurvives aid)
+          EventSource _ -> True
+          BothSource x y -> slotSourceGone x || slotSourceGone y
+          ProxySource x y -> slotSourceGone x || slotSourceGone y
+          _ -> False
+    let pruneSlots attrs =
+          attrs
+            { investigatorSlots =
+                Map.map
+                  (map (retainSlotAssets assetSurvives) . filter (not . slotSourceGone . slotSource))
+                  (investigatorSlots attrs)
+            }
     pure
       $ g
       & (encounterDiscardEntitiesL .~ defaultEntities)
       & (skillTestL .~ Nothing)
       & (skillTestResultsL .~ Nothing)
       & (entitiesL . assetsL %~ Map.filterWithKey (\k _ -> k `elem` persistedAssets))
+      & (entitiesL . investigatorsL . each %~ overAttrs pruneSlots)
       & (entitiesL . locationsL .~ mempty)
       & (entitiesL . enemiesL .~ mempty)
       & (entitiesL . enemyLocationsL .~ mempty)
@@ -614,14 +943,17 @@ runGameMessage msg g = case msg of
       & (modeL %~ fmap (\s -> toResultDefault s (toJSON s)))
       & (inDiscardEntitiesL .~ mempty)
       & (inHandEntitiesL .~ mempty)
+      & (committedEntitiesL .~ mempty)
       & (gameStateL .~ IsActive)
       & (turnPlayerInvestigatorIdL .~ Nothing)
       & (focusedCardsL .~ mempty)
       & (focusedChaosTokensL .~ mempty)
       & (activeCardL .~ Nothing)
       & (activeAbilitiesL .~ mempty)
+      & (logBlockStackL .~ mempty)
       & (playerOrderL .~ (g ^. entitiesL . investigatorsL . to keys))
       & (actionRemovedEntitiesL .~ mempty)
+      & (tombstonesL .~ mempty)
       & (activeAbilitiesL .~ mempty)
       & (foundCardsL .~ mempty)
       & (highlightedCardsL .~ mempty)
@@ -692,8 +1024,11 @@ runGameMessage msg g = case msg of
     -- non-chaos-bag entry for this game only. Re-rolled every StartScenario;
     -- cleared when the ultimatum isn't active.
     let
+      -- A Refraction belongs to one campaign or scenario, so rolling one into
+      -- any other game would do nothing but confuse the log.
       eligibleForRoll entry =
         not (affectsDeckbuildingOrChaosBag entry)
+          && not (isRefraction entry)
           && entry
           `notElem` settingsUltimatumsAndBoons (gameSettings g)
     rolled <-
@@ -794,6 +1129,7 @@ runGameMessage msg g = case msg of
           , activeCostPayments = Cost.NoPayment
           , activeCostTarget = ForAdditionalCost batchId
           , activeCostWindows = []
+          , activeCostInitiationTick = Just (gameWindowTick g)
           , activeCostInvestigator = iid
           , activeCostSealedChaosTokens = []
           , activeCostCancelled = False
@@ -814,11 +1150,7 @@ runGameMessage msg g = case msg of
       isExplore = abilityIs ability #explore
       isResign = abilityIs ability #resign
 
-    doDelayAdditionalCosts <- case abilityDelayAdditionalCosts ability of
-      Nothing -> pure False
-      Just delay -> case delay of
-        DelayAdditionalCosts -> pure True
-        DelayAdditionalCostsWhen c -> passesCriteria iid Nothing ability.source ability.source [] c
+    doDelayAdditionalCosts <- abilityDelaysAdditionalCosts iid ability
     investigateCosts <-
       if isInvestigate && not doDelayAdditionalCosts
         then do
@@ -882,6 +1214,13 @@ runGameMessage msg g = case msg of
     -- NOTE: In order for Frozen in Fear to affect free triggered abilities
     -- like those provided by Shortcut (2) we have to add a 0 value ActionCost
     -- here so that it can add the additional
+    --
+    -- Not for an ability that delays its additional costs, though. The surcharge is
+    -- read off 'ability.actions', and for an 'OrActions' ability that is the UNION of
+    -- every branch -- so Summoned Hound (1)'s Fight/Investigate was taxed on #fight
+    -- before the player had even chosen to investigate (#5990). A delaying ability
+    -- defers ALL of its additional costs, this one included, and each branch charges
+    -- its own once the action is known.
     let
       fixEnemy =
         (maybe id replaceThatInvestigator $ getThatInvestigator windows')
@@ -898,18 +1237,26 @@ runGameMessage msg g = case msg of
                         ++ exploreCosts
                         ++ resignCosts
                         ++ performActionCosts
-                        ++ [ActionCost 0]
+                        ++ [ActionCost 0 | not doDelayAdditionalCosts]
                   )
           , activeCostPayments = Cost.NoPayment
           , activeCostTarget = ForAbility ability
           , activeCostWindows = windows'
+          , activeCostInitiationTick = Just (gameWindowTick g)
           , activeCostInvestigator = iid
           , activeCostSealedChaosTokens = []
           , activeCostCancelled = False
           , activeCostChosenOrAction = Nothing
           , activeCostPendingEventId = Nothing
           }
-    push $ CreatedCost acId
+    {- The #cancel window sits ahead of the cost, so an ability cancelled here has not
+    paid anything yet -- unlike the #when window, which `PayCostFinished` opens once the
+    cost is already spent. A canceller answers it with `CancelCostPayment`, which
+    `CreatedCost` then reads to skip the payment entirely. Forced abilities get no
+    activation windows at all, the same way `PayCostFinished` skips theirs. -}
+    isForced <- isForcedAbility iid ability
+    cancelWindow <- checkWindows [mkCancel (Window.ActivateAbility iid windows' ability)]
+    pushAll $ [cancelWindow | not isForced] <> [CreatedCost acId]
     pure $ g & activeCostL %~ insertMap acId activeCost
   PayCostFinished acId -> pure $ g & activeCostL %~ deleteMap acId
   CreateWindowModifierEffect effectWindow effectMetadata source target -> do
@@ -937,15 +1284,34 @@ runGameMessage msg g = case msg of
     push $ CreatedEffect effectId Nothing source (toTarget iid)
     pure $ g & entitiesL . effectsL %~ insertMap effectId effect
   CreateEndOfTurnEffect source iid message -> do
-    (effectId, effect) <- createEndOfTurnEffect source iid message
-    push $ CreatedEffect effectId Nothing source (toTarget iid)
-    pure $ g & entitiesL . effectsL %~ insertMap effectId effect
+    -- "At the end of your turn" with the turn already over has to resolve now, not
+    -- never: a reaction deferred past a nested skill test (Spiritual Echo (2)'s echoed
+    -- Fight or Investigate) runs after EndTurn, so the effect was created behind its own
+    -- trigger and sat inert until some later turn's EndTurn fired every orphan at once
+    -- (#5945). The phase guard matters: investigatorEndedTurn is only cleared by
+    -- BeginRound/Begin InvestigationPhase, so it stays set through the later phases.
+    turnOver <- case gamePhase g of
+      InvestigationPhase {} -> maybe False (attr investigatorEndedTurn) <$> getInvestigatorMaybe iid
+      _ -> pure False
+    if turnOver
+      then do
+        pushAll message
+        pure g
+      else do
+        (effectId, effect) <- createEndOfTurnEffect source iid message
+        push $ CreatedEffect effectId Nothing source (toTarget iid)
+        pure $ g & entitiesL . effectsL %~ insertMap effectId effect
   CreateEndOfRoundEffect source message -> do
     (effectId, effect) <- createEndOfRoundEffect source message
     push $ CreatedEffect effectId Nothing source GameTarget
     pure $ g & entitiesL . effectsL %~ insertMap effectId effect
   DisableEffect effectId -> do
-    mEffect <- maybeEffect effectId
+    -- Only the live effect counts. One duration can be ended by several
+    -- messages -- a move fires MoveAction, Move and ResolvedMovement -- and each
+    -- pushes its own DisableEffect. 'maybeEffect' falls back to the removed
+    -- entities, so the later ones used to find the finished copy and run its
+    -- onDisable body again (Close Watch spawned an enemy per trigger).
+    let mEffect = preview (entitiesL . effectsL . ix effectId) g
     for_ mEffect \effect ->
       for_ (attr effectOnDisable effect) pushAll
     pure
@@ -1003,13 +1369,27 @@ runGameMessage msg g = case msg of
   ChoosePlayer iid SetTurnPlayer -> do
     pushAll [BeginTurn iid, After (BeginTurn iid)]
     pure $ g & activeInvestigatorIdL .~ iid & turnPlayerInvestigatorIdL ?~ iid
+  {- A turn suspended mid-turn is picked back up: the bookkeeping 'BeginTurn'
+  does, with none of its windows, because the turn is not beginning. The queue
+  drain then opens this investigator's action window, so the phase resumes at
+  2.2.1 rather than 2.2. See 'Arkham.Modifier.ResumesSuspendedTurn'. -}
+  ChoosePlayer iid ResumeTurnPlayer -> do
+    player <- getPlayer iid
+    pure $ turnStartState iid player g
   After (MoveTo (moveTarget -> InvestigatorTarget iid)) -> do
+    -- Where it ended up, as well as that it happened: "moved to a location with
+    -- an enemy" is a question about the destination, and read afterwards, which
+    -- is when the investigator is already standing there.
+    arrived <- field Investigator.InvestigatorLocation iid
     let
-      historyItem = HistoryItem HistoryMoved 1
+      historyItems =
+        HistoryItem HistoryMoved 1
+          : [HistoryItem HistoryMovedTo [lid] | lid <- maybeToList arrived]
       turn = isJust $ view turnPlayerInvestigatorIdL g
-      setTurnHistory =
-        if turn then turnHistoryL %~ insertHistory iid historyItem else id
-    pure $ g & (phaseHistoryL %~ insertHistory iid historyItem) & setTurnHistory
+      record item =
+        (phaseHistoryL %~ insertHistory iid item)
+          . (if turn then turnHistoryL %~ insertHistory iid item else id)
+    pure $ foldr record g historyItems
   Arkham.Helpers.Message.Defeated (EnemyTarget eid) _ source _ -> do
     attrs <- toAttrs <$> getEnemy eid
     mlid <- field EnemyLocation eid
@@ -1046,25 +1426,20 @@ runGameMessage msg g = case msg of
       $ g
       & (foundCardsL . each %~ deleteFirstMatch ((== cardId) . toCardId))
       . (focusedCardsL %~ map (filter ((/= cardId) . toCardId)))
-  GameOver -> do
-    clearQueue
-    let newMode = case g ^. modeL of
-          This c -> This c
-          That c -> That c
-          These c1 _ -> This c1
-    pure $ g & gameStateL .~ IsOver & modeL .~ newMode
-  PlaceLocation lid card ->
+  GameOver -> endGame Nothing g
+  GameOverWith verdict -> endGame (Just verdict) g
+  PlaceLocation lid card miid ->
     if isNothing $ g ^. entitiesL . locationsL . at lid
       then do
         let location = lookupLocation (toCardCode card) lid (toCardId card)
-        push (PlacedLocation (toName location) (toCardCode card) lid)
+        push (PlacedLocation (toName location) (toCardCode card) lid miid)
         pure $ g & entitiesL . locationsL . at lid ?~ location
       else pure g
-  PlaceLocationWith lid card update ->
+  PlaceLocationWith lid card update miid ->
     if isNothing $ g ^. entitiesL . locationsL . at lid
       then do
         let location = overAttrs (updateLocation [update]) (lookupLocation (toCardCode card) lid (toCardId card))
-        push (PlacedLocation (toName location) (toCardCode card) lid)
+        push (PlacedLocation (toName location) (toCardCode card) lid miid)
         pure $ g & entitiesL . locationsL . at lid ?~ location
       else pure g
   -- Place an enemy-location card directly into play as an enemy-location entity.
@@ -1072,7 +1447,7 @@ runGameMessage msg g = case msg of
     if isNothing $ g ^. entitiesL . enemyLocationsL . at lid
       then do
         let el = lookupEnemyLocation (toCardCode card) lid (toCardId card)
-        push (PlacedLocation (toName el) (toCardCode card) lid)
+        push (PlacedLocation (toName el) (toCardCode card) lid Nothing)
         pure $ g & entitiesL . enemyLocationsL . at lid ?~ el
       else pure g
   -- Flip a location to its enemy-location side.
@@ -1095,6 +1470,7 @@ runGameMessage msg g = case msg of
                         , locationWithoutClues = Token.countTokens Token.Clue (locationTokens la) == 0
                         , locationLabel = locationLabel la
                         , locationPosition = locationPosition la
+                        , locationGroup = locationGroup la
                         , locationPlacement = locationPlacement la
                         , locationConnectedMatchers = locationConnectedMatchers la
                         , locationConnectsTo = locationConnectsTo la
@@ -1138,6 +1514,7 @@ runGameMessage msg g = case msg of
                   , locationWithoutClues = Token.countTokens Token.Clue (locationTokens la) == 0
                   , locationLabel = locationLabel la
                   , locationPosition = locationPosition la
+                  , locationGroup = locationGroup la
                   , locationPlacement = locationPlacement la
                   , locationConnectedMatchers = locationConnectedMatchers la
                   , locationConnectsTo = locationConnectsTo la
@@ -1183,7 +1560,7 @@ runGameMessage msg g = case msg of
         <> NotAsset StoryAsset
     pushAll $ concatMap (resolve . toDiscard GameSource) assets
     pure $ g & entitiesL . enemyLocationsL %~ deleteMap lid
-  ReplaceLocation lid card replaceStrategy -> do
+  ReplaceLocation lid card replaceStrategy miid -> do
     -- if replaceStrategy is swap we also want to copy over revealed, all tokens
     location <- getLocation lid
     let
@@ -1217,6 +1594,7 @@ runGameMessage msg g = case msg of
                 , locationGlobalMeta =
                     Map.insert "replacedLocation" (toJSON oldAttrs.cardCode) (locationGlobalMeta oldAttrs)
                 , locationPosition = locationPosition oldAttrs
+                , locationGroup = locationGroup oldAttrs
                 , locationLabel = locationLabel oldAttrs
                 , locationDirections = locationDirections oldAttrs
                 , locationConnectsTo = locationConnectsTo oldAttrs
@@ -1230,7 +1608,7 @@ runGameMessage msg g = case msg of
       then pushAll $ map EnemyCheckEngagement enemies
       else
         pushAll
-          $ [PlacedLocation (toName card) (toCardCode card) lid]
+          $ [PlacedLocation (toName card) (toCardCode card) lid miid]
           <> map EnemyCheckEngagement enemies
     pure $ g & entitiesL . locationsL . at lid ?~ location'
   ReplaceEnemy eid card replaceStrategy -> do
@@ -1246,6 +1624,9 @@ runGameMessage msg g = case msg of
               attrs
                 { enemyTokens = enemyTokens oldAttrs
                 , enemyPlacement = enemyPlacement oldAttrs
+                , -- Swap is the same physical card flipped over, so an enemy that
+                  -- is its own location keeps its grid cell.
+                  enemyAsSelfLocation = enemyAsSelfLocation oldAttrs
                 , enemyAssignedDamage = enemyAssignedDamage oldAttrs
                 , enemyExhausted = enemyExhausted oldAttrs
                 , enemyMovedFromHunterKeyword = enemyMovedFromHunterKeyword oldAttrs
@@ -1261,7 +1642,16 @@ runGameMessage msg g = case msg of
     pushWhen (replaceStrategy == DefaultReplace) $ EnemyCheckEngagement eid
     when (card.id == toCardId enemy) $ replaceCard card.id card
     -- todo: should we just run this in place?
-    pure $ g & entitiesL . enemiesL . at eid ?~ enemy'
+    -- The replacement side enters play now, so it cannot respond to a window whose
+    -- condition already occurred -- including the fight or evade that flipped it.
+    pure
+      $ g
+      & entitiesL
+      . enemiesL
+      . at eid
+      ?~ enemy'
+      & entryTicksL
+      %~ insertMap card.id (gameWindowTick g)
   Do (DiscardCard iid _ cid) -> do
     card <- getCard cid
     if cdCardInHandEffects (toCardDef card)
@@ -1276,6 +1666,17 @@ runGameMessage msg g = case msg of
           & actionRemovedEntitiesL
           %~ (\e -> addCardEntityWith iid setAssetPlacement (unsafeCardIdToUUID card.id) e card)
       else pure g
+  -- Snapshot an asset on its way out, while its placement is still real: the
+  -- Asset runner's `RemovedFromPlay` handler clobbers it to `OutOfPlay
+  -- RemovedZone`, after which `AssetAt`/`AssetControlledBy` can no longer resolve
+  -- it. `withRemovedEntities` splices this copy back in while a leave-play window
+  -- is open so reactions to the removal can still match what left. #5518
+  RemoveFromPlay (AssetSource aid) -> do
+    parked <-
+      maybeAsset aid <&> \case
+        Nothing -> id
+        Just asset -> tombstonesL . assetsL %~ insertEntity asset
+    pure $ g & parked
   RemoveAsset aid -> do
     removedEntitiesF <-
       if notNull (gameActiveAbilities g)
@@ -1312,12 +1713,21 @@ runGameMessage msg g = case msg of
       Just enemy -> do
         swarms <- select $ SwarmOf eid
 
+        -- a swarm card can itself have swarm cards, so this must happen even
+        -- when the enemy leaving play is a swarm card, otherwise they are
+        -- orphaned with a host that no longer exists
+        pushAll $ map RemoveEnemy swarms
+
         case attr enemyPlacement enemy of
           AsSwarm _ c -> case toCardOwner c of
             Just owner -> push $ PutCardOnBottomOfDeck owner (Deck.InvestigatorDeck owner) c
-            Nothing -> unlessM (hasCampaignOption UseSwarmPlaceholders) $ error "Missing owner"
-          _ -> do
-            pushAll $ map RemoveEnemy swarms
+            Nothing -> unlessM (hasCampaignOption UseSwarmPlaceholders) $ case c of
+              -- A scenario effect can slide an encounter card under a host enemy
+              -- (Dark Matter's Duplication). There is no owner's deck to return
+              -- it to, so it leaves play to the encounter discard instead.
+              EncounterCard ec -> push $ AddToEncounterDiscard ec
+              _ -> error "Missing owner"
+          _ -> pure ()
 
         zone <-
           case attr enemyPlacement enemy of
@@ -1370,22 +1780,24 @@ runGameMessage msg g = case msg of
   When (RemoveLocation lid) -> do
     pushM $ checkWindows [mkWhen (Window.LeavePlay $ toTarget lid)]
     pure g
-  RemovedLocation lid -> do
-    push $ Do msg
-    treacheries <- select $ TreacheryAt $ LocationWithId lid
-    pushAll $ concatMap (resolve . toDiscard GameSource) treacheries
-    enemies <- select $ enemyAt lid
-    pushAll $ concatMap (resolve . toDiscard GameSource) enemies
-    events <- select $ eventAt lid
-    pushAll $ concatMap (resolve . toDiscard GameSource) events
-    assets <- select $ assetAt lid
-    pushAll $ concatMap (resolve . toDiscard GameSource) assets
-    investigators <- select $ investigatorAt lid
-    -- since we handle the would be defeated window in the previous message we
-    -- skip directly to the is defeated message even though we would normally
-    -- not want to do this
-    pushAll $ concatMap (resolve . Msg.InvestigatorIsDefeated (toSource lid)) investigators
-    pure g
+  -- Nothing to sweep from here. Each entity notices that its own location left
+  -- play and discards itself (the `RemovedLocation` cases in the Enemy, Event,
+  -- Asset, Treachery and Investigator runners), and anything *attached* to one
+  -- of those entities rides along on its host's removal instead.
+  --
+  -- Do not move the sweep back here. `enemyAt`/`eventAt`/`assetAt` resolve a
+  -- location transitively through `placementLocation`, so an attachment counts
+  -- as being "at" its host's location -- and because `runGameMessage` is not
+  -- inside `runQueueT`, consecutive pushes here prepend and resolve in reverse
+  -- source order. Together that discarded a Rod of Carnamagos Rot before its
+  -- host enemy ever reached its leave-play window, so the Rot's forced
+  -- `EnemyLeavesPlay #when` reaction never fired and it went to the discard
+  -- pile instead of back to the bonded cards, #5426.
+  --
+  -- `Do (RemovedLocation lid)` is queued as a sibling behind this message (see
+  -- `removedLocation` in Arkham.Message.Lifted.Location) so the location entity
+  -- outlives the entities standing on it.
+  RemovedLocation _ -> pure g
   Do (RemovedLocation lid) -> do
     maybeLocation lid >>= \case
       Nothing -> pure g
@@ -1485,7 +1897,7 @@ runGameMessage msg g = case msg of
     pure $ g & entitiesL . investigatorsL %~ map (rewriteUsedAbilityWindows matchesP rewriteWT)
   CommitCard iid card -> do
     let alreadyCommitted = any ((== card.id) . toCardId) (g ^. entitiesL . skillsL)
-    if alreadyCommitted
+    if alreadyCommitted || isNothing (g ^. skillTestL)
       then pure g
       else do
         push $ InvestigatorCommittedCard iid card
@@ -1617,6 +2029,7 @@ runGameMessage msg g = case msg of
       & (phaseHistoryL %~ insertHistory iid historyItem)
       & (actionRemovedEntitiesL . skillsL %~ Map.foldr' (\s m -> Map.insert s.id s m) skills')
       & setTurnHistory
+  Msg.RestoreSkillTestForWindow mst -> pure $ g & (skillTestL .~ mst)
   Msg.SkillTestEnded _ -> do
     let abilitiesToResolve = filter abilityTriggersSkillTest (g ^. activeAbilitiesL)
     replaceAllMessagesMatching
@@ -1682,6 +2095,25 @@ runGameMessage msg g = case msg of
         push $ addToHand iid card
         pure $ g & entitiesL . skillsL %~ deleteMap skillId
       Nothing -> pure g
+  {- "Flip facedown" = leave play and go into the dream zone. The asset LEAVES
+  PLAY, so `RemoveFromPlay` does the whole teardown (leave-play windows, sealed
+  tokens returned, attachments discarded, damage and uses gone with the entity,
+  slot freed) -- do not hand-roll any of it. Mirrors ReturnToHand below.
+
+  Gated on the cap up front: at the cap a forced flip does NOTHING, so the asset
+  must not leave play either. -}
+  FlipAssetFacedown iid assetId n -> do
+    whenM (canCreateDreamingCard iid) do
+      maybeAsset assetId >>= traverse_ \_ -> do
+        removeAllMessagesMatching \case
+          Discarded (AssetTarget assetId') _ _ -> assetId == assetId'
+          _ -> False
+        card <- field AssetCard assetId
+        underneath <- field AssetCardsUnderneath assetId
+        flippedWindow <- checkWindows [mkAfter (Window.AssetFlippedFacedown iid assetId)]
+        pushAll [RemoveFromPlay (toSource assetId), PlaceDreamingCard iid card n, flippedWindow]
+        for_ underneath (push . addToDiscard iid)
+    pure g
   ReturnToHand iid (AssetTarget assetId) -> do
     -- If we try to return to hand but the asset is gone, then do nothing
     mAsset <- maybeAsset assetId
@@ -1692,11 +2124,9 @@ runGameMessage msg g = case msg of
 
       card <- field AssetCard assetId
       underneath <- field AssetCardsUnderneath assetId
-      if assetIsStory $ toAttrs asset
-        then do
-          unless (cdDoubleSided (toCardDef asset)) do
-            push $ addToHand iid card
-        else pushAll [RemoveFromPlay (toSource assetId), addToHand iid card]
+      -- a double-sided story asset flips rather than leaving play
+      unless (assetIsStory (toAttrs asset) && cdDoubleSided (toCardDef asset)) do
+        pushAll [RemoveFromPlay (toSource assetId), addToHand iid card]
       for_ underneath (push . addToDiscard iid)
     pure g
   When (PlaceInBonded _ (toCardId -> cardId)) -> do
@@ -1718,18 +2148,32 @@ runGameMessage msg g = case msg of
   RemovedFromPlay (TreacherySource treacheryId) -> do
     runMessage (RemoveTreachery treacheryId) g
   ReturnToHand iid (EventTarget eventId) -> do
-    event' <- getEvent eventId
-    card <- field EventCard eventId
-    push $ addToHand iid card
-    removedEntitiesF <-
-      if gameInAction g || attr eventWaiting event'
-        then do
-          pure
-            $ actionRemovedEntitiesL
-            . eventsL
-            %~ insertEntity (overAttrs (\e -> e {eventPlacement = Unplaced}) event')
-        else pure id
-    pure $ g & entitiesL . eventsL %~ deleteMap eventId & removedEntitiesF
+    -- More than one return can be queued for the same event -- orphaned end-of-turn
+    -- effects (Spiritual Echo (2) under TabooList25) pile up and all fire at the same
+    -- EndTurn -- and the first one wins, so a later one finds nothing (#5945).
+    getEventMaybe eventId >>= \case
+      Nothing -> pure g
+      Just event' -> do
+        card <- field EventCard eventId
+        push $ addToHand iid card
+        removedEntitiesF <-
+          if gameInAction g || attr eventWaiting event'
+            then do
+              pure
+                $ actionRemovedEntitiesL
+                . eventsL
+                %~ insertEntity (overAttrs (\e -> e {eventPlacement = Unplaced}) event')
+            else pure id
+        pure $ g & entitiesL . eventsL %~ deleteMap eventId & removedEntitiesF
+  -- fight/evade events pick their enemy during resolution, so record it as the
+  -- event's target for "targets an enemy" matchers
+  ChoseEnemy _ _ ((.event) -> Just eid) enemyId -> setEventEnemyTarget eid enemyId g
+  -- an event's costs are paid before its 'FinishedEvent' is queued, so payment
+  -- choices find no resolving event and are skipped
+  ChoseTarget target -> do
+    queue <- peekQueue
+    pure $ maybe g (\eid -> setEventTarget eid target g) (resolvingEventId queue)
+  ChosenEvadeEnemy _ ((.event) -> Just eid) enemyId -> setEventEnemyTarget eid enemyId g
   After (ShuffleIntoDeck _ (AssetTarget aid)) -> do
     runMessage (RemoveAsset aid) g
   After (ShuffleIntoDeck _ (EventTarget eid)) ->
@@ -1772,33 +2216,55 @@ runGameMessage msg g = case msg of
       isPlayAction = if isFast then NotPlayAction else IsPlayAction
     activeCost <- createActiveCostForCard iid card isPlayAction windows'
 
-    let historyItem = HistoryItem HistoryPlayedCards [card]
-        turn = isJust $ view turnPlayerInvestigatorIdL g
-        setTurnHistory = if turn then turnHistoryL %~ insertHistory iid historyItem else id
-
     push $ CreatedCost $ activeCostId activeCost
+    {- Mark the play as resolving, for the log. The block it opens has to span
+    the cost and the card, and nothing else in state does: the ActiveCost below
+    is deleted by @PayCostFinished@ the moment the cost is paid, and a reaction
+    to the card entering play ends the action, so the narrator cannot hold it
+    either. Popped by 'ResolvedPlayCard'. -}
     pure
       $ g
-      & activeCostL
-      %~ insertMap (activeCostId activeCost) activeCost
-      & (phaseHistoryL %~ insertHistory iid historyItem)
-      & setTurnHistory
+      & (activeCostL %~ insertMap (activeCostId activeCost) activeCost)
+      & (cardPlayStackL %~ (<> [toCardId card]))
+  {- Ends the block opened above. The narrator sees this message BEFORE it runs,
+  so the stack is still set when the entry naming the card is built. -}
+  ResolvedPlayCard _ card -> pure $ g & cardPlayStackL %~ filter (/= toCardId card)
   WindowAsk ws pid q -> do
     -- get all other asks for these windows and combine into an AskMap
     others <- popMessagesMatching \case
       WindowAsk ws' _ _ -> ws == ws'
       _ -> False
 
+    -- A non-blocking reaction rides along with any prompt this window raises but never
+    -- creates one. Only here is that decidable: `runWindow` runs per seat and cannot see
+    -- whether another seat is stopping the window, so every seat pushes its ask and the
+    -- purely non-blocking ones are dropped once the whole set is in hand. With nothing
+    -- blocking anywhere the window raises no prompt at all -- and must NOT re-check, or
+    -- the same set would be rebuilt and dropped forever. #5784
+    let allAsks = (pid, q) : [(pid', q') | WindowAsk _ pid' q' <- others]
+    anyBlocking <- anyM (fmap not . questionIsOnlyNonBlocking . snd) allAsks
+    let kept = if anyBlocking then allAsks else []
+    -- An ask holding a materialised set's pending window effects must drive its own
+    -- re-checking: reaching a trailing check re-derives the set and REPLACES the ask, and
+    -- that ask is the last copy of those effects ('holdsPendingWindowEffects'). The set
+    -- re-checks itself instead -- every use pushes the marker back, which re-filters and,
+    -- once empty, pushes the @Do (CheckWindows ws)@ itself (#5743, #5764). A second seat
+    -- answering first was enough to reach the trailing one and eat a fight's damage. #5798
+    let selfRechecking = any (holdsPendingWindowEffects . snd) kept
     pushAll
-      $ ( if notNull others
-            then AskMap $ Map.fromList $ (pid, q) : [(pid', q') | WindowAsk _ pid' q' <- others]
-            else Ask pid q
-        )
-      : [Do (CheckWindows ws) | notNull ws]
+      $ [ case kept of
+            [(pid', q')] -> Ask pid' q'
+            _ -> AskMap (Map.fromList kept)
+        | notNull kept
+        ]
+      <> [Do (CheckWindows ws) | notNull ws, notNull kept, not selfRechecking]
 
     pure g
+  {- A dreaming card was paid for by going facedown into the dream zone, so the
+  play is already complete and nothing may be put into play now. It enters play
+  later, through `PutCardIntoPlay`, when its last dream comes off. -}
+  PlayCard _ _ _ payment _ False | Cost.wasDreamed payment -> pure g
   PlayCard iid card mtarget payment windows' False -> do
-    investigator' <- getInvestigator iid
     let ignoreSelfModifiers = card.cardCode `elem` ["90088", "90089", "90090", "90091", "90092"]
     cardMods <- getModifiers (CardIdTarget $ toCardId card)
     let playSource = fromMaybe (toSource iid) $ asum [Just source | PlaySource source <- cardMods]
@@ -1812,7 +2278,6 @@ runGameMessage msg g = case msg of
         let owner = fromMaybe iid $ listToMaybe [o | PlayableCardOf o c <- mods, c == card]
         let controller = fromMaybe owner $ listToMaybe [c | PlayUnderControlOf c <- cardMods]
 
-        send $ format investigator' <> " played " <> format card
         g' <- runGameMessage (PutCardIntoPlay controller card mtarget payment windows') g
         let
           recordLimit g'' = \case
@@ -1823,7 +2288,15 @@ runGameMessage msg g = case msg of
             MaxPerTraitPerRound _ _ -> g'' & cardUsesL . at (toCardCode card) . non [] %~ (iid :)
             LimitPerRound _ -> g'' & cardUsesL . at (toCardCode card) . non [] %~ (iid :)
             _ -> g''
-        pure $ foldl' recordLimit g' (cdLimits $ toCardDef card)
+        mlid <- getMaybeLocation iid
+        let
+          historyItem = HistoryItem HistoryPlayedCards [PlayedCard card mlid mtarget payment]
+          turn = isJust $ view turnPlayerInvestigatorIdL g'
+          setTurnHistory = if turn then turnHistoryL %~ insertHistory iid historyItem else id
+        pure
+          $ foldl' recordLimit g' (cdLimits $ toCardDef card)
+          & (phaseHistoryL %~ insertHistory iid historyItem)
+          & setTurnHistory
       else do
         debugOut InfoLevel
           $ "Tried to play "
@@ -1878,8 +2351,14 @@ runGameMessage msg g = case msg of
                 (SetOriginalCardCode $ pcOriginalCardCode pc)
                 (createAsset card aid)
           let isPermanent = cdPermanent $ toCardDef pc
+          {- A dreaming card is PLAYED once, facedown, and the last dream coming
+          off only makes it ENTER play -- the keyword says "it enters play", not
+          that it is played again. `PlayCard` short-circuits on a dreamed
+          payment, so no route reaches here having paid resources for a card with
+          a dreaming value, and the play windows must stay shut. -}
+          notPlayed <- (isPermanent ||) . isJust <$> getDreamingValue card
           playWindowMsgs <-
-            if isPermanent
+            if notPlayed
               then pure []
               else do
                 whenPlayAsset <- checkWindows [mkWindow #when $ Window.PlayAsset iid aid]
@@ -1913,7 +2392,9 @@ runGameMessage msg g = case msg of
                     attrs
                       { eventWindows = windows'
                       , eventPlayedFrom = zone
-                      , eventTarget = mtarget
+                      , -- a target chosen before costs were paid (move events pick their
+                        -- destination up front) stands unless the play names one
+                        eventTarget = mtarget <|> eventTarget attrs
                       , eventOriginalCardCode = pcOriginalCardCode pc
                       , eventPayment = payment
                       , eventPlacement = Limbo
@@ -2216,6 +2697,12 @@ runGameMessage msg g = case msg of
           HunterGroup ->
             mapFromList <$> forMaybeM (mapToList targetMap) \(target, msgs) -> runMaybeT do
               eid <- hoistMaybe target.enemy
+              -- An enemy batched into the hunter group can leave play while an
+              -- earlier target's move resolves (Sunken Halls defeating it as it
+              -- enters, a WouldMoveFromHunter reaction, ...), so confirm it is
+              -- still on the table before projecting any of its fields.
+              enemyAttrs <- toAttrs <$> MaybeT (project @Enemy eid)
+              guard $ isInPlayPlacement enemyAttrs.placement && not enemyAttrs.defeated
               kws <- lift $ toList <$> getModifiedKeywords eid
               liftGuardM $ flip anyM kws \case
                 Keyword.Patrol lm -> matches eid (#ready <> #unengaged <> not_ (EnemyAt $ replaceThatEnemy eid lm))
@@ -2320,7 +2807,15 @@ runGameMessage msg g = case msg of
         player <- case allAttacked of
           [iid] -> getPlayer iid
           _ -> getPlayer (gameLeadInvestigatorId g)
-        push $ chooseOneAtATime player $ map toUI as
+        -- Capture hosts before resolving the attacks: a swarm card may leave
+        -- play before the completion message reaches its host.
+        hosts <-
+          catMaybes <$> for attackingEnemies \eid -> do
+            fieldMay EnemyPlacement eid <&> \case
+              Just (AsSwarm host _) -> Just host
+              _ -> Nothing
+        pushAll
+          [chooseOneAtATime player $ map toUI as, FinishedEnemyAttacks $ nub (attackingEnemies <> hosts)]
         pure
           $ g
           & entitiesL
@@ -2373,7 +2868,7 @@ runGameMessage msg g = case msg of
           then pushAll msgs'
           else do
             askMap <-
-              fmap (QuestionLabel "$label.chooseAfterSkillTestEffect" Nothing . ChooseOneAtATime) . Map.unionsWith (<>) <$> forMaybeM (msg : options) \case
+              fmap (QuestionLabel "$label.chooseAfterSkillTestEffect" [] . ChooseOneAtATime) . Map.unionsWith (<>) <$> forMaybeM (msg : options) \case
                 AfterSkillTestOption iid lbl xs -> do
                   playerId <- getPlayer iid
                   pure $ Just $ singletonMap playerId [Label lbl xs]
@@ -2407,28 +2902,43 @@ runGameMessage msg g = case msg of
             pushAll [msg', msg]
           _ ->
             getSkillTest >>= \case
-              Just st -> case opts of
-                [opt] -> when (opt.kind /= PreOriginalOptionKind) do
-                  case opt.criteria of
-                    Nothing -> push $ uiToRun opt.option
-                    Just c -> do
-                      ok <- passesCriteria st.investigator Nothing st.source st.source [] c
-                      when ok $ push $ uiToRun opt.option
-                _ -> do
-                  opts' <-
-                    opts & mapMaybeM \opt -> do
-                      case opt.criteria of
-                        Nothing -> pure $ Just opt
-                        Just c -> do
-                          ok <- passesCriteria st.investigator Nothing st.source st.source [] c
-                          pure $ if ok then Just opt else Nothing
-                  let blocked = any (\opt -> opt.kind == BlockingOptionKind) opts'
-                  pid <- getPlayer st.investigator
-                  push $ Ask pid $ ChooseOne $ opts & eachWithRest & mapMaybe \(opt, rest) -> do
-                    guard $ elem opt opts'
-                    guard $ not blocked || opt.kind /= OriginalOptionKind
-                    guard $ opt.kind /= PreOriginalOptionKind || any (\o -> o.kind == OriginalOptionKind) rest
-                    pure $ uiAnd opt.option (SkillTestResultOptions rest)
+              Just st -> do
+                {- This is where a gated option lives or dies. An option whose
+                criteria fail is not offered, but it rides on in @rest@ and is
+                asked again each time the remaining options are, so "not now"
+                is not "not ever" -- only the last option standing is settled.
+                'whenUnmet' is its parting shot: see the field's own note. -}
+                let unmet opt = pushAll (fromMaybe [] opt.whenUnmet)
+                case opts of
+                  [opt] -> when (opt.kind /= PreOriginalOptionKind) do
+                    case opt.criteria of
+                      Nothing -> push $ uiToRun opt.option
+                      Just c -> do
+                        ok <- passesCriteria st.investigator Nothing st.source st.source [] c
+                        if ok then push (uiToRun opt.option) else unmet opt
+                  _ -> do
+                    opts' <-
+                      opts & mapMaybeM \opt -> do
+                        case opt.criteria of
+                          Nothing -> pure $ Just opt
+                          Just c -> do
+                            ok <- passesCriteria st.investigator Nothing st.source st.source [] c
+                            pure $ if ok then Just opt else Nothing
+                    let blocked = any (\opt -> opt.kind == BlockingOptionKind) opts'
+                    pid <- getPlayer st.investigator
+                    let
+                      choices =
+                        opts & eachWithRest & mapMaybe \(opt, rest) -> do
+                          guard $ elem opt opts'
+                          guard $ not blocked || opt.kind /= OriginalOptionKind
+                          guard $ opt.kind /= PreOriginalOptionKind || any (\o -> o.kind == OriginalOptionKind) rest
+                          pure $ uiAnd opt.option (SkillTestResultOptions rest)
+                    {- Every option gated out at once leaves nothing to ask, and
+                    'chooseOne' on an empty list throws. They are all settled
+                    here, so spend their 'whenUnmet' rather than the game. -}
+                    if null choices
+                      then traverse_ unmet opts
+                      else push $ Ask pid $ ChooseOne choices
               Nothing -> error "missing skill test"
     pure g
   CollectSkillTestOptions -> do
@@ -2440,7 +2950,16 @@ runGameMessage msg g = case msg of
           isOpt (SkillTestResultOptions _) = True
           isOpt _ = False
        in (filter (not . isOpt) q, concatMap gather q)
-    unless (null collected) $ push $ SkillTestResultOptions collected
+    unless (null collected) do
+      -- Double or Nothing resolves the determined results twice. Each repeat has
+      -- to be its own ordering round, so the extra ones ride inside 'Run': the
+      -- 'SkillTestResultOptions' handler merges with an immediately adjacent
+      -- option message, which would otherwise collapse both rounds into a single
+      -- prompt with duplicated entries.
+      times <- getSkillTestResolveTimes
+      pushAll
+        $ SkillTestResultOptions collected
+        : replicate (times - 1) (Run [SkillTestResultOptions collected])
     pure g
   Flipped (AssetSource aid) card | toCardType card /= AssetType -> do
     replaceCard card.id card
@@ -2501,23 +3020,25 @@ runGameMessage msg g = case msg of
   Discard _ _ (SearchedCardTarget cardId) -> do
     investigator' <- getActiveInvestigator
     let
-      card =
-        fromJustNote "must exist"
-          $ find ((== cardId) . toCardId)
+      mCard =
+        find ((== cardId) . toCardId)
           $ fromMaybe [] (headMay $ g ^. focusedCardsL)
           <> ( concat
                  . Map.elems
                  . view Investigator.foundCardsL
                  $ toAttrs investigator'
              )
-    case card of
-      PlayerCard pc -> do
+    case mCard of
+      -- The card already left the search (for instance a duplicate resolution of the ability that
+      -- discarded it as a cost). Nothing left to discard, so don't take the game down with us.
+      Nothing -> pure g
+      Just card@(PlayerCard pc) -> do
         pushAll
           [ RemoveCardFromSearch (toId investigator') cardId
           , AddToDiscard (toId investigator') pc
           ]
         pure $ g & focusedCardsL %~ map (filter (/= card))
-      _ -> error "should not be an option for other cards"
+      Just _ -> error "should not be an option for other cards"
   Discard _ _ (ActTarget aid) ->
     pure $ g & entitiesL . actsL %~ Map.filterWithKey (\k _ -> k /= aid)
   Discard _ _ (AgendaTarget aid) ->
@@ -2531,8 +3052,10 @@ runGameMessage msg g = case msg of
     pure $ g & removedFromPlayL %~ (card :)
   AddToVictory miid (SkillTarget sid) -> do
     card <- field SkillCard sid
-    pushAll $ windows [Window.AddedToVictory miid card]
-    pure $ g & (entitiesL . skillsL %~ deleteMap sid) -- we might not want to remove here?
+    pushAll $ ObtainCard card.id : Do msg : windows [Window.AddedToVictory miid card]
+    pure g
+  Do (AddToVictory _ (SkillTarget sid)) -> do
+    pure $ g & (entitiesL . skillsL %~ deleteMap sid)
   AddToVictory miid (EventTarget eid) -> do
     card <- field EventCard eid
     pushAll $ windows [Window.AddedToVictory miid card]
@@ -2551,8 +3074,9 @@ runGameMessage msg g = case msg of
         pushAll $ windows [Window.AddedToVictory miid card']
         pure $ g & (entitiesL . storiesL %~ deleteMap sid)
   AddToVictory miid (TreacheryTarget tid) -> do
-    card <- field TreacheryCard tid
-    pushAll $ RemoveTreachery tid : windows [Window.AddedToVictory miid card]
+    whenM (selectAny $ TreacheryWithId tid) do
+      card <- field TreacheryCard tid
+      pushAll $ RemoveTreachery tid : windows [Window.AddedToVictory miid card]
     pure g
   AddToVictory miid (LocationTarget lid) -> do
     case preview (entitiesL . enemyLocationsL . ix lid) g of
@@ -2570,9 +3094,12 @@ runGameMessage msg g = case msg of
   PlayerWindow iid _ _ _ -> do
     player <- getPlayer iid
     pure $ g & activeInvestigatorIdL .~ iid & activePlayerIdL .~ player
+  {- The first turn's player is chosen by 'ChooseTurnPlayer' rather than a
+  question built here, because the steps below are all queued before the "when
+  the investigation phase begins" window has run -- and a card in that window
+  can decide who takes the first turn. See 'ChooseTurnPlayer'. -}
   Begin InvestigationPhase -> do
     let phaseStep step msgs = Msg.PhaseStep (InvestigationPhaseStep step) msgs
-    investigatorIds <- getInvestigators
     phaseBeginsWindow <-
       checkWindows
         [ mkWhen Window.AnyPhaseBegins
@@ -2586,44 +3113,59 @@ runGameMessage msg g = case msg of
         ]
 
     fastWindow <- checkWindows [mkWhen Window.FastPlayerWindow]
-    case investigatorIds of
-      [] -> error "no investigators"
-      [iid] ->
-        pushAll
-          [ phaseStep InvestigationPhaseBeginsStep [phaseBeginsWindow, afterPhaseBeginsWindow]
-          , phaseStep InvestigationPhaseBeginsWindow [fastWindow]
-          , phaseStep NextInvestigatorsTurnBeginsStep [ChoosePlayer iid SetTurnPlayer]
-          ]
-      xs@(x : _) -> do
-        let fixId z = if z == "00000" then x else z
-        player <- getPlayer (fixId (g ^. leadInvestigatorIdL))
-        pushAll
-          [ phaseStep InvestigationPhaseBeginsStep [phaseBeginsWindow, afterPhaseBeginsWindow]
-          , phaseStep InvestigationPhaseBeginsWindow [fastWindow]
-          , phaseStep
-              NextInvestigatorsTurnBeginsStep
-              [ questionLabel "$label.choosePlayerToTakeTurn" player
-                  $ ChooseOne
-                    [PortraitLabel iid [ChoosePlayer iid SetTurnPlayer] | iid <- xs]
-              ]
-          ]
+    {- The window between 2.1 and 2.2 is left out when a turn is resuming: that
+    turn is already in progress when the phase begins, so the phase never
+    reaches a point between turns for a player window to sit in. Read here, not
+    in the window itself, because the step is queued either way. -}
+    resuming <- anyM (`hasModifier` ResumesSuspendedTurn) (g ^. playerOrderL)
+    pushAll
+      $ [phaseStep InvestigationPhaseBeginsStep [phaseBeginsWindow, afterPhaseBeginsWindow]]
+      <> [phaseStep InvestigationPhaseBeginsWindow [fastWindow] | not resuming]
+      <> [phaseStep NextInvestigatorsTurnBeginsStep [ChooseTurnPlayer]]
     pure $ g & phaseL .~ InvestigationPhase & undoPhaseStepL ?~ (gameScenarioSteps g + 1)
+  ChooseTurnPlayer -> do
+    playing <- filterM (fmap (not . doneWithTurn) . getInvestigator) (g ^. playerOrderL)
+    -- A seat owed the rest of a suspended turn narrows the offer and is resumed
+    -- rather than begun; several of them are still chosen between, which is
+    -- what the players expect to be asked.
+    resuming <- filterM (`hasModifier` ResumesSuspendedTurn) playing
+    let choice = if null resuming then SetTurnPlayer else ResumeTurnPlayer
+    case if null resuming then playing else resuming of
+      [] -> pushEnd EndInvestigation
+      [x] -> push $ ChoosePlayer x choice
+      xs
+        -- No lead yet: settle that first, then come back and ask them.
+        | g ^. leadInvestigatorIdL == "00000" -> pushAll [ChooseLeadInvestigator, ChooseTurnPlayer]
+        | otherwise -> do
+            player <- getPlayer (g ^. leadInvestigatorIdL)
+            push
+              $ questionLabel "$label.choosePlayerToTakeTurn" player
+              $ ChooseOne [PortraitLabel iid [ChoosePlayer iid choice] | iid <- xs]
+    pure g
   BeginTurn x -> do
     player <- getPlayer x
-    pushM $ checkWindows [mkWhen (Window.TurnBegins x), mkAfter (Window.TurnBegins x)]
-    pure
-      $ g
-      & (activeInvestigatorIdL .~ x)
-      & (activePlayerIdL .~ player)
-      & (turnPlayerInvestigatorIdL ?~ x)
-      & (activeAbilitiesL .~ mempty)
-      & (actionRemovedEntitiesL .~ mempty)
-      & (entitiesL %~ clearRemovedEntities)
-      -- +1 because the batch processing this BeginTurn ends at the next Ask
-      -- (the investigator's first action choice). We want undo to land there,
-      -- not at the prior batch (which would be the choose-player question or
-      -- the end of mythos).
-      & (undoTurnStepL ?~ (gameScenarioSteps g + 1))
+    -- Two checks, not one batch: a `When your turn begins` reaction is a different timing
+    -- point from an `After your turn begins` Forced, and `runWindow`'s forced branch would
+    -- otherwise resolve the Forced first and offer the reaction only afterwards. #5784
+    whenWindow <- checkWindows [mkWhen (Window.TurnBegins x)]
+    afterWindow <- checkWindows [mkAfter (Window.TurnBegins x)]
+    {- Say what this seat may not trigger this turn. A fast or action ability has
+    no window of its own to be announced at, and the player window it belongs to
+    reopens several times a turn, so turn start is the one moment that happens
+    exactly once. 'withActiveInvestigator' because the criteria pass reads the
+    active investigator and this handler runs before 'activeInvestigatorIdL' is
+    x. 'AbilityPrevented' is narration only. #5827 -}
+    prevented <-
+      withActiveInvestigator x
+        $ map (uncurry $ AbilityPrevented x)
+        <$> getPreventedPlayerAbilities x
+    {- "At the start of your turn, you remove 1 dream from each dreaming card you
+    control." A separate message, not inline: this handler returns
+    `turnStartState x player g` and an inline write would be clobbered. It carries
+    `x` because BeginTurn runs before `activeInvestigatorIdL` is x, so reading the
+    active investigator here would sweep the wrong seat. -}
+    pushAll $ prevented <> [RemoveDreamsAtTurnStart x, whenWindow, afterWindow]
+    pure $ turnStartState x player g
   SetPlayerOrder -> do
     lead <- getLead
     players <- getInvestigators
@@ -2651,15 +3193,7 @@ runGameMessage msg g = case msg of
         ]
     pure $ g & activeInvestigatorIdL .~ gameLeadInvestigatorId g
   After (EndTurn _) -> do
-    let
-      isPerTurn = \case
-        MaxPerTurn _ -> True
-        _ -> False
-    let turnEndUses =
-          map cdCardCode
-            . filter (any isPerTurn . cdLimits)
-            . mapMaybe lookupCardDef
-            $ Map.keys (view cardUsesL g)
+    let turnEndUses = cardUsesMatching isPerTurnLimit g
     pure
       $ g
       & (turnHistoryL .~ mempty)
@@ -2673,6 +3207,161 @@ runGameMessage msg g = case msg of
     let card = lookupCard cardCode cardId
     replaceCard cardId card
     pure g
+  AskCollection iid source codes -> do
+    let
+      available = fromMaybe mempty (getTransient $ gameCollectionCards g) <> gameCustomCards g
+      custom =
+        Map.restrictKeys
+          (Map.fromList [(toCardCode card.customCardDef, card) | card <- toList available])
+          (setFromList codes)
+      offered = filter (\code -> not (isCustomCardCode code) || Map.member code custom) codes
+    registerCustomCards custom
+    unless (null offered) do
+      player <- getPlayer iid
+      push $ Ask player $ ChooseFromCollection iid source offered
+    pure $ g & customCardsL %~ (custom <>)
+  DebugRegisterCustomCard customCard -> do
+    let def = (customCardDef customCard) {cdCardCode = cardCode, cdArt = unCardCode cardCode}
+        cardCode = sanitizeCustomCardCode (toCardCode $ customCardDef customCard)
+        customCard' = customCard {customCardDef = def}
+    registerCustomCards (singletonMap cardCode customCard')
+    pure $ g & customCardsL %~ insertMap cardCode customCard'
+  DebugRemoveCustomCard cardCode -> pure $ g & customCardsL %~ deleteMap cardCode
+  DebugPlaceCard iid cardId -> do
+    card <- getCard cardId
+    case cdCardType (toCardDef card) of
+      LocationType -> push =<< placeLocation_ card
+      EnemyLocationCardType -> push =<< placeLocation_ card
+      -- Drawn rather than placed: this is the path that spawns an enemy and
+      -- resolves a revelation, so surge and peril behave as they would at the
+      -- table.
+      cardType | cardType `elem` [EnemyType, TreacheryType] -> case card of
+        EncounterCard ec -> push $ InvestigatorDrewEncounterCard iid ec
+        _ -> push $ putCardIntoPlay iid card
+      PlayerEnemyType -> push $ DrewPlayerEnemy iid card
+      -- A skill has no in-play state, so a hand is the only place to put it.
+      SkillType -> push $ DebugAddToHand iid cardId
+      StoryType -> push $ StoryMessage (ReadStory iid card ResolveIt Nothing)
+      -- Assets, events and weaknesses: into play for free, no cost paid.
+      _ -> push $ putCardIntoPlay iid card
+    pure g
+  DebugAddToCampaignDeck iid cardId -> do
+    card <- getCard cardId
+    when (cdCardType (toCardDef card) `elem` playerCardTypes) do
+      card' <- setOwner iid card
+      pushAll
+        [ AddCampaignCardToDeck iid ShuffleIn card'
+        , ShuffleCardsIntoDeck (Deck.InvestigatorDeck iid) [card']
+        ]
+    pure g
+  DebugAddToEncounterDeck deck cardId -> do
+    card <- getCard cardId
+    push $ ShuffleCardsIntoDeck deck [card]
+    pure g
+  DebugSealChaosToken tokenId target -> do
+    tokens <- getBagChaosTokens
+    for_ (find ((== tokenId) . (.id)) tokens) \token ->
+      pushAll [SealChaosToken token, SealedChaosToken token Nothing target]
+    pure g
+  DebugBeginSkillTest spec -> do
+    let
+      iid = debugTestInvestigator spec
+      refuse key = g <$ Log.sendLog (Log.notice [Log.ikeyPart key []])
+      -- an enemy target, and its value for "use the target's value" if it has one
+      enemyWithValue eid fld = do
+        inPlay <- selectAny $ EnemyWithId eid
+        value <- fieldMayJoin fld eid
+        pure
+          $ if inPlay
+            then Just (EnemyTarget eid, Calc.EnemyMaybeFieldCalculation eid fld <$ value)
+            else Nothing
+    iids <- getInvestigators
+    inTest <- isJust <$> getSkillTestId
+    mSourceCard <- traverse getCardMaybe (debugTestSourceCard spec)
+    mTarget <- case (debugTestAction spec, debugTestTarget spec) of
+      (Nothing, mtarget) -> pure $ Just (fromMaybe (toTarget iid) mtarget, Nothing)
+      (Just Action.Fight, Just (EnemyTarget eid)) -> enemyWithValue eid Field.EnemyFight
+      (Just Action.Evade, Just (EnemyTarget eid)) -> enemyWithValue eid Field.EnemyEvade
+      (Just Action.Parley, Just (EnemyTarget eid)) -> fmap (\(t, _) -> (t, Nothing)) <$> enemyWithValue eid Field.EnemyFight
+      (Just Action.Parley, Nothing) -> pure $ Just (toTarget iid, Nothing)
+      (Just Action.Investigate, Just (LocationTarget lid)) -> do
+        inPlay <- selectAny $ LocationWithId lid
+        shroud <- fieldMayJoin LocationShroud lid
+        pure
+          $ if inPlay
+            then Just (LocationTarget lid, Calc.LocationMaybeFieldCalculation lid LocationShroud <$ shroud)
+            else Nothing
+      _ -> pure Nothing
+    let
+      mTestType = case debugTestSkill spec of
+        DebugTestOneSkill skillType -> Just (SkillSkillTest skillType, SkillBaseValue skillType)
+        DebugTestCombined [] -> Nothing
+        DebugTestCombined [skillType] -> Just (SkillSkillTest skillType, SkillBaseValue skillType)
+        DebugTestCombined skillTypes -> Just (AndSkillTest skillTypes, AndSkillBaseValue skillTypes)
+        DebugTestFixed n -> Just (BaseValueSkillTest n [(#wild, 1), (#wildMinus, -1)], FixedBaseValue n)
+    if
+      | inTest -> refuse "log.debug.skillTestActive"
+      | iid `notElem` iids -> refuse "log.debug.invalidRequest"
+      | Just Nothing <- mSourceCard -> refuse "log.debug.invalidRequest"
+      | otherwise -> case (mTarget, mTestType) of
+          (Just (target, mTargetValue), Just (testType, baseValue)) -> do
+            let
+              mDifficulty = case debugTestDifficulty spec of
+                DebugDifficultyFixed n -> Just (Calc.Fixed n)
+                DebugDifficultyOfTarget -> mTargetValue
+            case mDifficulty of
+              Nothing -> refuse "log.debug.noTargetValue"
+              Just difficulty -> do
+                sid <- getRandom
+                let source = maybe GameSource CardIdSource (debugTestSourceCard spec)
+                Log.sendLog
+                  $ Log.mechanic
+                    [Log.ikeyPart "log.debug.startsSkillTest" ["investigator" Log.~> Log.investigatorRefById iid]]
+                push
+                  $ BeginSkillTest
+                  $ (buildSkillTest sid iid source target testType baseValue (SkillTestDifficulty difficulty))
+                    { skillTestAction = debugTestAction spec
+                    , skillTestSourceCard = debugTestSourceCard spec
+                    }
+                pure g
+          _ -> refuse "log.debug.invalidRequest"
+  DebugMoveCard cardId destination -> do
+    card <- getCard cardId
+    case destination of
+      -- RemoveCard, SetAsideCards and DebugAddToHand each obtain the card as
+      -- their first step, so they already pull it out of every other zone.
+      DebugCardRemovedFromGame -> push $ RemoveCard cardId
+      DebugCardSetAside -> push $ SetAsideCards [card]
+      DebugCardLocation ->
+        when (cdCardType (toCardDef card) `elem` [LocationType, EnemyLocationCardType]) do
+          placement <- placeLocation_ card
+          pushAll [ObtainCard cardId, placement]
+      DebugCardHand iid -> push $ DebugAddToHand iid cardId
+      DebugCardDiscard -> case card of
+        EncounterCard ec -> push $ AddToEncounterDiscard ec
+        PlayerCard pc -> do
+          -- AddToDiscard only answers for the investigator who owns the card, and
+          -- a card sitting in the victory display may have no owner at all.
+          iid <- maybe getLead pure pc.owner
+          pushAll [ObtainCard cardId, AddToDiscard iid (setPlayerCardOwner iid pc)]
+        VengeanceCard _ -> pure ()
+      DebugCardDeck deck position ->
+        when (cardDefCanEnterDeck (toCardDef card) deck) do
+          -- The investigator only names whose deck to touch; every other deck
+          -- ignores it, so fall back to the lead rather than inventing an id.
+          iid <- maybe getLead pure deck.investigator
+          -- Obtain first: PutCardOnTopOfDeck leaves the victory display alone, so
+          -- without this the card would exist in both places, #5662.
+          pushAll
+            $ ObtainCard cardId
+            : case position of
+              DebugDeckTop | deckSupportsEnds deck -> [PutCardOnTopOfDeck iid deck card]
+              DebugDeckBottom | deckSupportsEnds deck -> [PutCardOnBottomOfDeck iid deck card]
+              -- Only three deck signifiers implement top/bottom; for the rest the
+              -- message is a no-op, and since the card has already been obtained
+              -- that would destroy it. Shuffling in is handled for every deck.
+              _ -> [ShuffleCardsIntoDeck deck [card]]
+    pure g
   After EndPhase -> do
     clearQueue
     case g ^. phaseL of
@@ -2684,7 +3373,7 @@ runGameMessage msg g = case msg of
       CampaignPhase {} -> error "should not be called in this situation"
     pure
       $ g
-      & (roundHistoryL %~ (<> view phaseHistoryL g))
+      & (roundHistoryL %~ foldPhaseHistory g)
       & (phaseHistoryL %~ mempty)
   EndInvestigation -> do
     whenWindow <- checkWindows [mkWhen (Window.PhaseEnds InvestigationPhase)]
@@ -2694,7 +3383,7 @@ runGameMessage msg g = case msg of
     pure
       $ g
       & (phaseHistoryL .~ mempty)
-      & (roundHistoryL %~ (<> view phaseHistoryL g))
+      & (roundHistoryL %~ foldPhaseHistory g)
       & (turnPlayerInvestigatorIdL .~ Nothing)
   Begin EnemyPhase -> do
     runQueueT $ runEnemyPhase EndEnemy
@@ -2718,7 +3407,7 @@ runGameMessage msg g = case msg of
         [mkWhen (Window.PhaseEnds EnemyPhase)]
     pure
       $ g
-      & (roundHistoryL %~ (<> view phaseHistoryL g))
+      & (roundHistoryL %~ foldPhaseHistory g)
       & (phaseHistoryL .~ mempty)
   Begin UpkeepPhase -> do
     let phaseStep step msgs = Msg.PhaseStep (UpkeepPhaseStep step) msgs
@@ -2747,7 +3436,7 @@ runGameMessage msg g = case msg of
         [mkWhen (Window.PhaseEnds UpkeepPhase)]
     pure
       $ g
-      & (roundHistoryL %~ (<> view phaseHistoryL g))
+      & (roundHistoryL %~ foldPhaseHistory g)
       & (phaseHistoryL .~ mempty)
   EndRoundWindow -> do
     windows' <-
@@ -2768,17 +3457,7 @@ runGameMessage msg g = case msg of
       & (phaseStepL ?~ MythosPhaseStep MythosPhaseBeginsStep)
   EndRound -> do
     pushAllEnd [BeginRoundWindow, BeginRound, Begin MythosPhase]
-    let
-      isPerRound = \case
-        MaxPerRound _ -> True
-        MaxPerTraitPerRound _ _ -> True
-        LimitPerRound _ -> True
-        _ -> False
-    let roundEndUses =
-          map cdCardCode
-            . filter (any isPerRound . cdLimits)
-            . mapMaybe lookupCardDef
-            $ Map.keys (view cardUsesL g)
+    let roundEndUses = cardUsesMatching isPerRoundLimit g
     let tabooRoundEndUses = ["02266", "05156", "08055"]
     pure
       $ g
@@ -2806,7 +3485,7 @@ runGameMessage msg g = case msg of
     let phaseStep s msgs = Msg.PhaseStep (MythosPhaseStep s) msgs
     pushAllEnd
       $ phaseStep MythosPhaseBeginsStep [phaseBeginsWindow]
-      : [ phaseStep PlaceDoomOnAgendaStep [placeDoomOnAgenda]
+      : [ phaseStep PlaceDoomOnAgendaStep [placeDoomOnAgenda GameSource]
         | SkipMythosPhaseStep PlaceDoomOnAgendaStep `notElem` modifiers
         ]
         <> [phaseStep CheckDoomThresholdStep [AdvanceAgendaIfThresholdSatisfied, afterCheckDoomThreshold]]
@@ -2834,15 +3513,23 @@ runGameMessage msg g = case msg of
   AllDrawEncounterCard -> do
     push $ SetActiveInvestigator $ g ^. activeInvestigatorIdL
     mGloria <- selectOne $ investigatorIs Investigators.gloriaGoldberg
-    investigators <- filterM (fmap not . isEliminated) =<< getInvestigatorsInOrder
+    -- A seat that cannot draw one is dropped from the draw rather than handed one
+    -- that does nothing, so it is also absent from Gloria Goldberg's draw order.
+    investigators <-
+      filterM
+        (\iid -> andM [not <$> isEliminated iid, not <$> hasModifier iid CannotDrawEncounterCards])
+        =<< getInvestigatorsInOrder
     case mGloria of
-      Just gloria -> push $ SendMessage (toTarget gloria) (ForInvestigators investigators AllDrawEncounterCard)
-      Nothing -> do
-        for_ (reverse investigators) \iid -> push $ ForInvestigator iid AllDrawEncounterCard
+      Just gloria | gloria `elem` investigators -> do
+        push $ SendMessage (toTarget gloria) (ForInvestigators investigators AllDrawEncounterCard)
+      _ -> for_ (reverse investigators) \iid -> push $ ForInvestigator iid AllDrawEncounterCard
     pure g
   ForInvestigator iid AllDrawEncounterCard -> do
     iid' <- fromMaybe iid <$> selectOne (InvestigatorWithModifier DrawsEachEncounterCard)
-    whenM (not <$> isEliminated iid) do
+    -- Also guarded here, not only in the fan-out above: a scenario that rebuilds
+    -- the draw pushes these directly (Ages Unwound VI).
+    cannotDraw <- hasModifier iid CannotDrawEncounterCards
+    unless cannotDraw $ whenM (not <$> isEliminated iid) do
       player <- getPlayer iid'
       mods <- getModifiers iid'
       viaTargets <- nub . concat <$> traverse select [tm | DrawEncounterCardsVia tm <- mods]
@@ -2855,7 +3542,7 @@ runGameMessage msg g = case msg of
       =<< checkWindows [mkWhen (Window.PhaseEnds MythosPhase)]
     pure
       $ g
-      & (roundHistoryL %~ (<> view phaseHistoryL g))
+      & (roundHistoryL %~ foldPhaseHistory g)
       & (phaseHistoryL .~ mempty)
   BeginSkillTestWithPreMessages _ pre skillTest -> runMessage (BeginSkillTestWithPreMessages' pre skillTest) g
   BeginSkillTestWithPreMessages' pre skillTest -> do
@@ -2920,7 +3607,11 @@ runGameMessage msg g = case msg of
         <> pre
         <> msgs'
         <> [SetActiveInvestigator (g ^. activeInvestigatorIdL)]
-      pure $ g & (skillTestL ?~ skillTest)
+      -- The cards go on before the test is installed: a revelation window or a
+      -- skill-choice ask opens ahead of BeginSkillTestAfterFast, and the client renders
+      -- the test from these fields.
+      skillTest' <- withSkillTestCards skillTest
+      pure $ g & (skillTestL ?~ skillTest')
   BeforeSkillTest skillTestId -> do
     getSkillTest >>= \case
       Nothing -> pure g
@@ -2970,7 +3661,7 @@ runGameMessage msg g = case msg of
                     -- test is active, the new test is relocated to after the current
                     -- one. ResolvedStory (which removes the story) must travel with
                     -- it, or the story is removed before its own test resolves.
-                    MoveWithSkillTest (StoryMessage (ResolvedStory storyMode storyId))
+                    MoveWithSkillTest (StoryMessage (ResolvedStory iid storyMode storyId))
                   ]
               ]
           ]
@@ -2981,7 +3672,7 @@ runGameMessage msg g = case msg of
             [ targetLabel
                 (toTarget storyId)
                 [ StoryMessage (ResolveStory iid storyMode storyId)
-                , MoveWithSkillTest (StoryMessage (ResolvedStory storyMode storyId))
+                , MoveWithSkillTest (StoryMessage (ResolvedStory iid storyMode storyId))
                 ]
             ]
     pure $ g & entitiesL . storiesL . at storyId ?~ story'
@@ -2996,9 +3687,26 @@ runGameMessage msg g = case msg of
       ?~ story'
       & entryTicksL
       %~ insertMap card.id (gameWindowTick g)
-  StoryMessage (ResolveStory _ _ sid) -> do
+  StoryMessage (ResolveStory iid mode sid) -> do
     card <- field StoryCard sid
+    {- The when-half of the resolution window. This runs after the story entity has
+    already queued its own resolution, and 'push' prepends, so the window still
+    resolves in front of the story's effects. -}
+    when (mode == ResolveIt) do
+      whenResolve <- checkWhen $ Window.ResolvesStory iid sid
+      push whenResolve
     pure $ g & focusedCardsL %~ map (filter (/= card))
+  {- The after-half. Raised here rather than at the push sites so that every path
+  that ends a story read gets it: both of 'ReadStoryWithPlacement''s prompts
+  (where it travels with the story's skill test, since 'ResolvedStory' does), and
+  anything that queues 'ResolvedStory' itself. Because this runs after the
+  entities -- which is where 'RemoveStory' is pushed -- and 'push' prepends, the
+  window always resolves while the story is still in play. -}
+  StoryMessage (ResolvedStory iid mode sid) -> do
+    when (mode == ResolveIt) do
+      afterResolve <- checkAfter $ Window.ResolvesStory iid sid
+      push afterResolve
+    pure g
   StoryMessage (RemoveStory storyId) -> do
     pure $ g & entitiesL . storiesL %~ deleteMap storyId
   CreateSkill skillId card investigatorId placement -> do
@@ -3017,6 +3725,23 @@ runGameMessage msg g = case msg of
       Just cost -> do
         pushAll [PutCardIntoPlay iid card mTarget payment ws, CreatedCost (activeCostId cost)]
         pure $ g & (activeCostL %~ insertMap (activeCostId cost) cost)
+  RescuedCard iid card -> do
+    afterRescue <- checkAfter $ Window.CardRescued iid card
+    if cardMatch card CardIsStoryAsset
+      then do
+        -- Create only the temporary entity: CreateAssetAt also removes its card
+        -- from the victory display, where a rescued story asset must remain.
+        aid <- getRandom
+        let asset =
+              overAttrs (\attrs -> attrs {assetPlacement = OutOfPlay VictoryDisplayZone}) $ createAsset card aid
+        pushAll [afterRescue, Do (RescuedCard iid card)]
+        pure $ g & entitiesL . assetsL . at aid ?~ asset
+      else g <$ push afterRescue
+  Do (RescuedCard _ card) -> do
+    for_ (toList $ g ^. entitiesL . assetsL) \asset -> do
+      when (toCardId asset == card.id && asset.placement == OutOfPlay VictoryDisplayZone) do
+        push $ RemoveAsset (toId asset)
+    pure g
   CreateAssetAt assetId card placement -> do
     let asset = createAsset card assetId
     iid <- getActiveInvestigatorId
@@ -3246,25 +3971,25 @@ runGameMessage msg g = case msg of
     pure $ g & (phaseHistoryL %~ insertHistory iid historyItem) & setTurnHistory
   FoundEncounterCardFrom {} -> pure $ g & (focusedCardsL .~ mempty) & (foundCardsL .~ mempty)
   FoundAndDrewEncounterCard {} -> pure $ g & (focusedCardsL .~ mempty) & (foundCardsL .~ mempty)
+  -- Every caller searches for a basic weakness, so this shares the deck building
+  -- sampler and only layers @matcher@ on top of the filters it already applies.
   SearchCollectionForRandom iid source matcher -> do
-    investigatorClass <- field Investigator.InvestigatorClass iid
-    playerCount <- getPlayerCount
-    let
-      multiplayerFilter =
-        if playerCount < 2
-          then notElem MultiplayerOnly . cdDeckRestrictions . toCardDef
-          else const True
-      notForClass = \case
-        OnlyClass c -> c /= investigatorClass
-        _ -> True
-      classOnlyFilter = not . any notForClass . cdDeckRestrictions . toCardDef
-      cardFilter = and . sequence [multiplayerFilter, classOnlyFilter, (`cardMatch` matcher)]
+    ctx <-
+      RandomBasicWeaknessContext
+        <$> field Investigator.InvestigatorClass iid
+        <*> getPlayerCount
+        <*> field Investigator.InvestigatorTaboo iid
+        <*> field Investigator.InvestigatorCardPool iid
+        <*> getIsStandalone
+        <*> pure []
+    pid <- getPlayer iid
+    ctxWithCustom <- withCustomRandomWeaknessPool pid ctx
     mcard <-
-      case filter
-        (cardFilter . (`lookupPlayerCard` nullCardId))
-        (toList allPlayerCards) of
-        [] -> pure Nothing
-        (x : xs) -> Just <$> (genPlayerCard =<< sample (x :| xs))
+      traverse genPlayerCard
+        =<< sampleRandomBasicWeaknessMatching
+          ((`cardMatch` matcher) . (`lookupPlayerCard` nullCardId))
+          []
+          ctxWithCustom
     g <$ push (RequestedPlayerCard iid source mcard [])
   CancelSurge _ -> do
     ems <- effectModifiers GameSource [NoSurge]
@@ -3285,7 +4010,10 @@ runGameMessage msg g = case msg of
         (effectId, surgeEffect) <- createSurgeEffect source cardId
         pure $ g & entitiesL . effectsL . at effectId ?~ surgeEffect
       Nothing -> pure g
-  Surge iid source -> g <$ push (drawEncounterCard iid source)
+  Surge iid source -> do
+    whenWindow <- checkWhen $ Window.GainedSurge iid source
+    pushAll [whenWindow, drawEncounterCard iid source]
+    pure g
   ReplaceCard cardId card -> do
     replaceCard cardId card -- We must update the IORef
     pure $ g & cardsL %~ insertMap cardId card
@@ -3391,12 +4119,19 @@ runGameMessage msg g = case msg of
           && (AddKeyword Keyword.Surge `elem` modifiers' || Keyword.Surge `elem` cdKeywords (toCardDef card))
       )
       $ push
-      $ Surge iid GameSource
+      {- The surging CARD, not @GameSource@: the log named the investigator as
+      the surger ("Daisy Walker surges") because nothing else said who did. -}
+      $ Surge iid (CardIdSource $ toCardId card)
     let
       unsetActiveCard = \case
         Just c | c == card -> Nothing
         other -> other
-    pure $ g & resolvingCardL .~ Nothing & activeCardL %~ unsetActiveCard
+    -- Closes the block an encounter draw opened; see 'gameCardPlayStack'.
+    pure
+      $ g
+      & (resolvingCardL .~ Nothing)
+      & (activeCardL %~ unsetActiveCard)
+      & (cardPlayStackL %~ filter (/= toCardId card))
   InvestigatorDrewEncounterCard iid card -> do
     runMessage (InvestigatorDrewEncounterCardFrom iid card Nothing) g
   InvestigatorDrewEncounterCardFrom iid card mdeck -> runQueueT do
@@ -3458,6 +4193,8 @@ runGameMessage msg g = case msg of
       g' =
         g
           & (resolvingCardL ?~ toCard card)
+          -- Opens a log block spanning the whole resolution; popped by 'ResolvedCard'.
+          & (cardPlayStackL %~ (<> [toCardId card]))
           & (focusedCardsL %~ map deleteCard)
           & (foundCardsL %~ Map.map deleteCard)
 
@@ -3493,16 +4230,28 @@ runGameMessage msg g = case msg of
           assetId <- getRandom
           let asset = createAsset card assetId
           -- Story assets can be drawn from encounter decks while still having AssetType.
-          pushAll $ afterDraw
+          -- Active while the revelation resolves, so the card is visible in the
+          -- play area the way a resolving treachery or a spawning enemy is.
+          pushAll
+            $ afterDraw
             : (guard (not ignoreRevelation) *> resolve (Revelation iid $ AssetSource assetId))
-          pure $ g' & (entitiesL . assetsL . at assetId ?~ asset)
+              <> [UnsetActiveCard]
+          pure
+            $ g'
+            & (entitiesL . assetsL . at assetId ?~ asset)
+            & (activeCardL ?~ toCard card)
         EncounterAssetType -> do
           assetId <- getRandom
           let asset = createAsset card assetId
           -- Asset is assumed to have a revelation ability if drawn from encounter deck
-          pushAll $ afterDraw
+          pushAll
+            $ afterDraw
             : (guard (not ignoreRevelation) *> resolve (Revelation iid $ AssetSource assetId))
-          pure $ g' & (entitiesL . assetsL . at assetId ?~ asset)
+              <> [UnsetActiveCard]
+          pure
+            $ g'
+            & (entitiesL . assetsL . at assetId ?~ asset)
+            & (activeCardL ?~ toCard card)
         EncounterEventType -> do
           eventId <- getRandom
           let owner = fromMaybe iid (toCardOwner card)
@@ -3517,7 +4266,7 @@ runGameMessage msg g = case msg of
 
           pushAll
             $ afterDraw
-            : PlacedLocation (toName location) (toCardCode card) locationId
+            : PlacedLocation (toName location) (toCardCode card) locationId (Just iid)
             : (guard (not ignoreRevelation) *> resolve (Revelation iid (LocationSource locationId)))
           pure $ g' & (entitiesL . locationsL . at locationId ?~ location)
         _ ->
@@ -3526,6 +4275,45 @@ runGameMessage msg g = case msg of
             <> show (toCardType card)
             <> ": "
             <> show card
+  {- The deferred block FAQ 2.25 parks behind 'EndSkillTestWindow'.
+
+  Two rules meet here. A weakness or encounter card resolves before a /Dilemma/, so
+  those go first, in draw order, with no choice. The Dilemmas are simultaneous, so the
+  investigator who drew them picks the order -- and that choice matters, because
+  @Max 2 Dilemma per round@ decides which of them resolve at all.
+
+  The limit has to be read HERE, one resolution at a time: 'recordLimit' only fires
+  inside the 'Revelation' handler, so the draw-time 'passesLimits' of every Dilemma
+  deferred out of one test sees zero uses and passes. Re-filtering on each re-entry is
+  what makes the third one stop (#6006); it is left in hand, exactly as an over-limit
+  draw outside a test already is.
+  -}
+  ResolveDeferredRevelations pending -> do
+    let (dilemmas, others) = partition (\(_, c) -> Trait.Dilemma `member` Trait.toTraits c) pending
+    if notNull others
+      then
+        pushAll
+          $ concatMap (uncurry revelationResolution) others
+          <> [ResolveDeferredRevelations dilemmas]
+      else do
+        resolvable <- filterM (uncurry passesLimits) dilemmas
+        case resolvable of
+          [] -> pure ()
+          [(iid, card)] -> pushAll $ revelationResolution iid card
+          xs -> do
+            let askerId = case nub (map fst xs) of
+                  [iid] -> iid
+                  _ -> gameLeadInvestigatorId g
+            player <- getPlayer askerId
+            push
+              $ questionLabel "$label.chooseDilemmaToResolve" player
+              $ ChooseOne
+                [ targetLabel (toCardId card)
+                    $ revelationResolution iid card
+                    <> [ResolveDeferredRevelations (filter ((/= toCardId card) . toCardId . snd) xs)]
+                | (iid, card) <- xs
+                ]
+    pure g
   ResolveRevelation iid card -> do
     getPlayer iid >>= (`sendRevelation` (toJSON $ toCard card))
     let
@@ -3579,7 +4367,7 @@ runGameMessage msg g = case msg of
 
         pushAll
           $ ObtainCard card.id
-          : PlacedLocation (toName location) (toCardCode card) locationId
+          : PlacedLocation (toName location) (toCardCode card) locationId (Just iid)
           : (guard (not ignoreRevelation) *> resolve (Revelation iid (LocationSource locationId)))
         pure $ g' & (entitiesL . locationsL . at locationId ?~ location)
       _ ->
@@ -3607,6 +4395,7 @@ runGameMessage msg g = case msg of
       & (entitiesL . treacheriesL . at treacheryId ?~ treachery)
       & (activeCardL ?~ EncounterCard card)
       & (resolvingCardL ?~ EncounterCard card)
+      & (cardPlayStackL %~ (<> [toCardId card]))
       & (phaseHistoryL %~ insertHistory iid historyItem)
       & setTurnHistory
   ResolveTreachery iid treacheryId -> do
@@ -3664,6 +4453,7 @@ runGameMessage msg g = case msg of
       $ g
       & (entitiesL . treacheriesL %~ insertMap treacheryId treachery)
       & (resolvingCardL ?~ PlayerCard card)
+      & (cardPlayStackL %~ (<> [toCardId card]))
       & (phaseHistoryL %~ insertHistory iid historyItem)
       & setTurnHistory
   SetActiveCard c -> pure $ g & activeCardL ?~ c
@@ -3685,10 +4475,24 @@ runGameMessage msg g = case msg of
     case toCardType card of
       AssetType -> runMessage (RemoveAsset (coerce uuid)) g
       _ -> error "Unhandle remove card entity type"
+  -- Log only; see 'gameLogBlockStack'.
+  OpenLogBlock gid -> pure $ g & logBlockStackL %~ (<> [gid])
+  CloseLogBlock gid -> pure $ g & logBlockStackL %~ filter (/= gid)
   UseAbility _ a _ -> pure $ g & activeAbilitiesL %~ (a :)
   ResolvedAbility ab -> do
-    let remainingEvents = Map.filter (attr eventWaiting) $ entitiesEvents (gameActionRemovedEntities g)
-    let remainingTreacheries = Map.filter (attr treacheryWaiting) $ entitiesTreacheries (gameActionRemovedEntities g)
+    -- a queued ResolveWindowInitiations is a set of in-flight abilities: their sources
+    -- must survive this sweep to claim UseAbility, even after leaving play (Caught in
+    -- the Crossfire discards itself on its first resolution). #5743
+    pendingSources <- queuedInitiationSources
+    let
+      stillInitiating :: Sourceable a => a -> Bool
+      stillInitiating source = toSource source `elem` pendingSources
+    let remainingEvents =
+          Map.filter (\e -> attr eventWaiting e || stillInitiating e)
+            $ entitiesEvents (gameActionRemovedEntities g)
+    let remainingTreacheries =
+          Map.filter (\t -> attr treacheryWaiting t || stillInitiating t)
+            $ entitiesTreacheries (gameActionRemovedEntities g)
     let removedEntitiesF =
           if length (gameActiveAbilities g) <= 1
             then
@@ -3752,14 +4556,25 @@ runGameMessage msg g = case msg of
             VengeanceCard _ -> error "Vengeance card"
     pure g
   Discard miid source (TreacheryTarget tid) -> do
-    mcard <- fieldMay TreacheryCard tid
+    {- "Cannot be discarded from play, except by abilities printed on it." The
+    same rule the asset runner applies for 'CannotLeavePlay', and for the same
+    reason: a card that prints its own way off the table is the one thing
+    allowed to take it, so a discard the treachery sources itself goes through
+    and everything else is refused. -}
+    cannotLeavePlay <-
+      if source.treachery == Just tid
+        then pure False
+        else elem CannotLeavePlay <$> getModifiers (TreacheryTarget tid)
+    mcard <- if cannotLeavePlay then pure Nothing else fieldMay TreacheryCard tid
     for_ mcard \card -> do
-      miid' <- maybeSomeInvestigator miid
-      let windows'' = windows [Window.EntityDiscarded source (toTarget tid)]
-      wouldDo
-        (Run $ windows'' <> [Discarded (TreacheryTarget tid) source card])
-        (Window.WouldBeDiscarded (TreacheryTarget tid))
-        (Window.Discarded miid' source card)
+      inVictory <- selectAny $ VictoryDisplayCardMatch $ basic $ CardWithId $ toCardId card
+      unless inVictory do
+        miid' <- maybeSomeInvestigator miid
+        let windows'' = windows [Window.EntityDiscarded source (toTarget tid)]
+        wouldDo
+          (Run $ windows'' <> [Discarded (TreacheryTarget tid) source card])
+          (Window.WouldBeDiscarded (TreacheryTarget tid))
+          (Window.Discarded miid' source card)
 
     pure g
   UpdateHistory iid historyItem@(HistoryItem HistoryCardsDrawn n) -> do
@@ -3813,6 +4628,13 @@ preloadEntities g = do
       | Just Refl <- eqT @a @Event = overAttrs (\attrs -> attrs {eventPlacement = p}) a
       | Just Refl <- eqT @a @Treachery = overAttrs (\attrs -> attrs {treacheryPlacement = p}) a
       | otherwise = a
+    -- Matches the committed skill the engine builds itself: InvestigatorCommittedSkill
+    -- parks it in Limbo, and the committing investigator controls it.
+    setCommitted :: forall a. Typeable a => InvestigatorId -> a -> a
+    setCommitted iid a
+      | Just Refl <- eqT @a @Asset =
+          overAttrs (\attrs -> attrs {assetPlacement = Limbo, assetController = Just iid}) a
+      | otherwise = setPlacement Limbo a
     preloadHandEntities entities investigator' = do
       let iid = toId investigator'
       asIfInHandCards <- getAsIfInHandEffectCards iid
@@ -3828,7 +4650,11 @@ preloadEntities g = do
         forPlayHosts =
           mapFromList
             [ (cid, aid)
-            | Modifier {modifierType = AsIfInHandFor ForPlay cid, modifierSource = AssetSource aid} <- forPlayMods
+            | Modifier {modifierType = mType, modifierSource = AssetSource aid} <- forPlayMods
+            , cid <- case mType of
+                AsIfInHandFor ForPlay cid' -> [cid']
+                AsIfInHandForEffects cid' -> [cid']
+                _ -> []
             ]
         placementFor c = maybe (StillInHand iid) (`AttachedToAsset` Nothing) (lookup c.id forPlayHosts)
         handEffectCards =
@@ -3891,6 +4717,36 @@ preloadEntities g = do
                   discardEffectCards
              in
               insertMap (toId investigator') discardEntities entities
+    -- A committed card keeps no entity of its own: SkillTestCommitCard files it under
+    -- skillTestCommittedCards and CommitCard then ObtainCards it out of whatever zone
+    -- it came from. Only a committed *skill* is spared, because
+    -- InvestigatorCommittedSkill builds a real Skill entity, parked in Limbo.
+    --
+    -- Anything else that wants to act from the skill test asks for it with
+    -- CommittedEffect and gets an entity here, keyed by the card's own UUID so
+    -- Criteria.IsCommitted can tell it apart from an in-play copy. Cards already
+    -- loaded elsewhere are skipped for the reason given above pendingCommitEntities:
+    -- a second live entity resolves the same ability twice (#5555 / #4764).
+    preloadCommittedEntities skillTest entities investigator' = do
+      let iid = toId investigator'
+      let loadedElsewhere = loadedCardIds (gameEntities g) <> foldMap loadedCardIds (gameInHandEntities g)
+      let
+        committedEffectCards =
+          filter
+            (\c -> cdCardCommittedEffects (toCardDef c) && c.id `notMember` loadedElsewhere)
+            (findWithDefault [] iid $ skillTestCommittedCards skillTest)
+      pure
+        $ if null committedEffectCards
+          then entities
+          else
+            insertMap
+              iid
+              ( foldl'
+                  (\e c -> addCardEntityWith iid (setCommitted iid) (unsafeCardIdToUUID c.id) e c)
+                  defaultEntities
+                  committedEffectCards
+              )
+              entities
     preloadTopOfDeckEntities entities investigator' = do
       topRevealed <- hasModifier (toId investigator') TopCardOfDeckIsRevealed
       let
@@ -3932,6 +4788,9 @@ preloadEntities g = do
 
   let isInScenario = isJust $ modeScenario $ g ^. modeL
   handEntities <- if isInScenario then foldM preloadHandEntities mempty investigators else pure mempty
+  committedEntities <- case guard isInScenario *> gameSkillTest g of
+    Nothing -> pure mempty
+    Just skillTest -> foldM (preloadCommittedEntities skillTest) mempty investigators
   discardEntities <-
     if isInScenario then foldM preloadDiscardEntities mempty investigators else pure mempty
   topOfDeckEntities <-
@@ -3940,10 +4799,72 @@ preloadEntities g = do
   pure
     $ g
       { gameInHandEntities = handEntities
+      , gameCommittedEntities = committedEntities
       , gameInSearchEntities = searchEntities
       , gameInDiscardEntities = discardEntities
       , gameEntities = gameEntities g <> topOfDeckEntities
       }
+
+-- NOTE: preloadEntities rebuilds the in-hand/in-search/in-discard entities from the card's current
+-- zone before every message, so a card whose parked copy is still here (kept so an in-flight
+-- ability can finish, see ResolvedAbility) can end up loaded twice at once. UseAbility is the one
+-- message both copies act on -- the parked copy from the bare handler and the live copy from the
+-- InSearch/InHand one -- and each pushes `Do msg`, so the ability resolves, and pays its cost,
+-- twice. Astounding Revelation hit this when a later search found it again (#5555), the same shape
+-- as the in-discard double resolve noted in Arkham.Event.Runner (#4764). Every other message keeps
+-- the plain dispatch.
+runActionRemovedEntities :: Runner Game
+runActionRemovedEntities msg g = case msg of
+  UseAbility {} -> do
+    let
+      live =
+        gameInSearchEntities g
+          <> fold (gameInHandEntities g)
+          <> fold (gameCommittedEntities g)
+          <> fold (gameInDiscardEntities g)
+      removed = gameActionRemovedEntities g
+      (parkedEvents, ownEvents) =
+        Map.partitionWithKey (\k _ -> k `Map.member` entitiesEvents live) (entitiesEvents removed)
+      (parkedAssets, ownAssets) =
+        Map.partitionWithKey (\k _ -> k `Map.member` entitiesAssets live) (entitiesAssets removed)
+    removed' <- runMessage msg removed {entitiesEvents = ownEvents, entitiesAssets = ownAssets}
+    pure
+      $ g
+        { gameActionRemovedEntities =
+            removed'
+              { entitiesEvents = entitiesEvents removed' <> parkedEvents
+              , entitiesAssets = entitiesAssets removed' <> parkedAssets
+              }
+        }
+  -- A parked copy is never the entity entering play: a card that re-enters play gets a fresh
+  -- entity, so the `card.id == attrs.cardId` guard every "I entered play" handler uses fires on
+  -- the corpse as well. The King in Yellow, discarded by its own reaction and then redrawn after
+  -- a reshuffle in the same action, placed a second, dead copy into the threat area that way and
+  -- forced an unrelated hand asset to be discarded (#5899).
+  CardIsEnteringPlay _ card -> withoutCardId card.id
+  CardEnteredPlay _ card -> withoutCardId card.id
+  _ -> actionRemovedEntitiesL (runMessage msg) g
+ where
+  withoutCardId cid = do
+    let
+      removed = gameActionRemovedEntities g
+      -- assets, events and skills are the card-backed entity kinds (cf. `loadedCardIds`)
+      (parkedAssets, ownAssets) = Map.partition (\x -> (toAttrs x).cardId == cid) (entitiesAssets removed)
+      (parkedEvents, ownEvents) = Map.partition (\x -> (toAttrs x).cardId == cid) (entitiesEvents removed)
+      (parkedSkills, ownSkills) = Map.partition (\x -> (toAttrs x).cardId == cid) (entitiesSkills removed)
+    removed' <-
+      runMessage
+        msg
+        removed {entitiesAssets = ownAssets, entitiesEvents = ownEvents, entitiesSkills = ownSkills}
+    pure
+      $ g
+        { gameActionRemovedEntities =
+            removed'
+              { entitiesAssets = entitiesAssets removed' <> parkedAssets
+              , entitiesEvents = entitiesEvents removed' <> parkedEvents
+              , entitiesSkills = entitiesSkills removed' <> parkedSkills
+              }
+        }
 
 -- NOTE: We need preloadEntities to be a the end because the game state is not
 -- "saved" between steps here. For example if we discard a card with in discard
@@ -3954,8 +4875,9 @@ instance RunMessage Game where
     ( (modeL . here) (runMessage msg) g
         >>= (modeL . there) (runMessage msg)
         >>= entitiesL (runMessage msg)
-        >>= actionRemovedEntitiesL (runMessage msg)
+        >>= runActionRemovedEntities msg
         >>= itraverseOf (inHandEntitiesL . itraversed) (\i -> runMessage (InHand i msg))
+        >>= itraverseOf (committedEntitiesL . itraversed) (\i -> runMessage (Committed i msg))
         >>= itraverseOf (inDiscardEntitiesL . itraversed) (\i -> runMessage (InDiscard i msg))
         >>= (inDiscardEntitiesL . itraversed) (runMessage msg)
         >>= encounterDiscardEntitiesL (runMessage msg)
@@ -3968,6 +4890,58 @@ instance RunMessage Game where
 
 runPreGameMessage :: Runner Game
 runPreGameMessage msg g = case msg of
+  {- A scenario that hands off to a SECOND scenario inside the same game
+  (Fortune and Folly's checkpoint -> Part II) never goes through StartScenario,
+  so scenarioSteps keeps climbing and every boundary still points into the part
+  just finished. Re-base them, or "restart scenario" in Part II rewinds all the
+  way to the start of Part I (#6019).
+
+  Here rather than in 'runGameMessage' because that runs AFTER the entities, by
+  which point the scenario has already swapped itself for the new part and the
+  guard below cannot tell a real handoff from a step naming the scenario already
+  being played (Fortune and Folly pushes one of those for Part I). For the same
+  reason scenarioSteps is still the pre-handoff value, so +1 is the new part's
+  first step. -}
+  ScenarioCampaignStep (ScenarioStep sid)
+    | Just sid /= (attr scenarioId <$> modeScenario (g ^. modeL)) ->
+        pure
+          $ g
+          & (undoScenarioStepL ?~ (gameScenarioSteps g + 1))
+          & (undoActionStepL .~ Nothing)
+          & (undoTurnStepL .~ Nothing)
+          & (undoPhaseStepL .~ Nothing)
+          & (undoRoundStepL .~ Nothing)
+  {- Opens the log block around a location turning face up: the clues it is
+  stocked with, and anything an "after you reveal" ability does.
+
+  Here rather than in 'runGameMessage' because that runs AFTER the entities, by
+  which point the location has already set @revealed@ and the guard below cannot
+  tell a fresh reveal from a repeat. The closing @After@ is pushed from the same
+  guard, so the two always pair; it lands behind the reveal's own sub-messages
+  because the location prepends those while running. -}
+  Do (RevealLocation _ lid) -> do
+    revealed <- fromMaybe True <$> fieldMay LocationRevealed lid
+    mCard <- fieldMay LocationCard lid
+    case (revealed, mCard) of
+      (False, Just card) -> do
+        push (After msg)
+        pure $ g & cardPlayStackL %~ (<> [toCardId card])
+      _ -> pure g
+  After (Do (RevealLocation miid lid)) -> do
+    mCard <- fieldMay LocationCard lid
+    {- Whose reveal it was. A location revealed by moving into it, or by an
+    investigation, names the investigator; one the scenario turned over by
+    itself names nobody, and is credited to whoever's turn it is -- "if you
+    revealed or put a location into play this round" is said by a card in that
+    investigator's hand. -}
+    lead <- getLead
+    let
+      iid = fromMaybe (fromMaybe lead (view turnPlayerInvestigatorIdL g)) miid
+      historyItem = HistoryItem HistoryLocationsRevealed [lid]
+      turn = isJust $ view turnPlayerInvestigatorIdL g
+      setTurnHistory = if turn then turnHistoryL %~ insertHistory iid historyItem else id
+      recorded = g & (phaseHistoryL %~ insertHistory iid historyItem) & setTurnHistory
+    pure $ maybe recorded (\card -> recorded & cardPlayStackL %~ filter (/= toCardId card)) mCard
   ForInvestigator iid _ -> do
     player <- getPlayer iid
     pure $ g & activeInvestigatorIdL .~ iid & activePlayerIdL .~ player
@@ -3984,7 +4958,16 @@ runPreGameMessage msg g = case msg of
   CheckWindows ws | notNull ws -> do
     if isJust $ modeScenario $ g ^. modeL
       then do
-        pushAll [Do (CheckWindows ws), EndCheckWindow]
+        {- Say so when this window matched an ability someone is forbidden to
+        trigger. Here rather than in @Do (CheckWindows ws)@ because only the
+        @Do@ is re-pushed on a re-check, so this fires once per window and needs
+        no dedupe state. The tick this handler is about to set is not visible to
+        'getPreventedActions' yet, which can only make its entry-tick test
+        stricter -- it under-reports rather than inventing a line. #5821 -}
+        iids <- select UneliminatedInvestigator
+        prevented <- concatForM iids \iid ->
+          map (uncurry $ AbilityPrevented iid) <$> getPreventedActions iid ws
+        pushAll $ prevented <> [Do (CheckWindows ws), EndCheckWindow]
         let tick' = gameWindowTick g + 1
         pure
           $ g
@@ -4005,7 +4988,10 @@ runPreGameMessage msg g = case msg of
             _ -> Just xs
           Just (x : xs) -> Just (x : xs)
     pure $ g & windowDepthL -~ 1 & windowStackL .~ windowStack & (windowTickStackL %~ drop 1)
-  ScenarioResolution _ -> do
+  ScenarioResolution r -> do
+    -- Remember which resolution this was, so the game can name its ending once
+    -- it is over; see 'gameLastResolution'.
+    let ending = (\s -> Ending (attr scenarioId s) r) <$> modeScenario (g ^. modeL)
     pure
       $ g
       & (skillTestL .~ Nothing)
@@ -4013,6 +4999,7 @@ runPreGameMessage msg g = case msg of
       & (windowStackL .~ mempty)
       & (windowDepthL .~ 0)
       & (windowTickStackL .~ [])
+      & (lastResolutionL %~ \old -> ending <|> old)
   ResetInvestigators -> do
     -- if we reset and there is no player order, set it to the current investigator keys
     pure
@@ -4026,12 +5013,28 @@ runPreGameMessage msg g = case msg of
       $ g
       & (inSetupL .~ True)
       & (scenarioStepsL .~ 0)
+      -- Rounds are counted per scenario, not per game.
+      & (roundCountL .~ 0)
       & (undoActionStepL .~ Nothing)
       & (undoTurnStepL .~ Nothing)
       & (undoPhaseStepL .~ Nothing)
       & (undoRoundStepL .~ Nothing)
-  EndSetup -> pure $ g & inSetupL .~ False
-  BeginRound -> pure $ g & undoRoundStepL ?~ (gameScenarioSteps g + 1)
+      -- scenarioSteps restarts at 0 above, so step 1 is this scenario's start.
+      & (undoScenarioStepL ?~ 1)
+  EndSetup -> do
+    -- setup is not a round/turn, so a card limit spent there must not carry into round 1
+    let setupUses = cardUsesMatching (\l -> isPerRoundLimit l || isPerTurnLimit l) g
+    pure
+      $ g
+      & (inSetupL .~ False)
+      & cardUsesL
+      %~ Map.filterWithKey (\k _ -> k `notElem` setupUses)
+  BeginRound ->
+    pure
+      $ g
+      & (undoRoundStepL ?~ (gameScenarioSteps g + 1))
+      -- The round counter the log reads; see Arkham.Game.Base.
+      & (roundCountL +~ 1)
   -- Entry-tick capture: record the window-tick at which each card entered play
   -- so a card that enters during an open window cannot respond to a triggering
   -- condition that already occurred (see Arkham.Helpers.Action). These run
@@ -4050,6 +5053,17 @@ runPreGameMessage msg g = case msg of
     card <- field EnemyCard details.enemy
     pure $ g & entryTicksL %~ insertMap card.id (gameWindowTick g)
   _ -> pure g
+
+{- | Fold a phase's history into the round's.
+
+@Map@'s own @<>@ is a left-biased union, so folding with it kept the round's
+existing entry for an investigator and dropped everything the phase recorded for
+them -- a 'RoundHistory' read saw only the first phase that recorded anything.
+'History' knows how to merge two of itself; this is the only thing that asks it
+to.
+-}
+foldPhaseHistory :: Game -> Map InvestigatorId History -> Map InvestigatorId History
+foldPhaseHistory g roundH = Map.unionWith (<>) roundH (view phaseHistoryL g)
 
 {- | Maintain the revert information for the in-flight action.
 

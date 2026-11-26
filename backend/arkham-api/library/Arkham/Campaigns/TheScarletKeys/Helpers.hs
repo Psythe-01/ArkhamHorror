@@ -25,11 +25,12 @@ import Arkham.Classes.Query
 import Arkham.Criteria
 import Arkham.Difficulty qualified as Difficulty
 import Arkham.Effect.Window
-import Arkham.Enemy.Cards qualified as Enemies
+import Arkham.Enemy.CardDefs.TheScarletKeys.RedCoterie qualified as Enemies
 import Arkham.Helpers.Campaign (getCampaignMeta, getCampaignStoryCards)
 import Arkham.Helpers.Modifiers (getModifiers)
 import Arkham.Helpers.Query (allInvestigators)
 import Arkham.Helpers.Scenario (getGrid, unlessStandalone)
+import Arkham.Helpers.Source (sourceMatches)
 import Arkham.Helpers.Xp
 import Arkham.I18n
 import Arkham.Id
@@ -143,19 +144,27 @@ exposed iid enemy c body = do
   checkAfter $ Window.CampaignEvent idkey (Just iid) Null
   checkAfter $ Window.CampaignEvent "exposed[enemy]" (Just iid) Null
 
-getCanExpose :: HasGame m => InvestigatorId -> ConcealedCard -> m Bool
-getCanExpose iid card = runValidT do
+getCanExpose
+  :: (HasGame m, Sourceable source) => InvestigatorId -> source -> ConcealedCard -> m Bool
+getCanExpose iid (toSource -> source) card = runValidT do
   imods <- lift $ getModifiers iid
   guard $ CannotExpose `notElem` imods
   case card.placement of
     AtLocation location -> do
       guard $ noExposeAt location `notElem` imods
-      liftGuardM $ matches location $ LocationWithoutModifier NoExposeAt
+      -- Coterie Envoy only blocks exposure "via player card effects"
+      isPlayerSource <- lift $ sourceMatches source SourceIsPlayerCard
+      when isPlayerSource
+        $ liftGuardM
+        $ matches location
+        $ LocationWithoutModifier NoExposeAt
     _ -> pure ()
 
-exposedDecoy :: ReverseQueue m => InvestigatorId -> ConcealedCard -> Maybe Text -> m ()
-exposedDecoy iid card@(toTarget -> c) mtext = do
-  whenM (getCanExpose iid card) do
+exposedDecoy
+  :: (ReverseQueue m, Sourceable source)
+  => InvestigatorId -> source -> ConcealedCard -> Maybe Text -> m ()
+exposedDecoy iid source card@(toTarget -> c) mtext = do
+  whenM (getCanExpose iid source card) do
     let ekey = "exposed[decoy]"
     mods <- getModifiers c
     batched \_ -> do
@@ -186,6 +195,10 @@ placeConcealedCard iid c placement = push $ Msg.PlaceConcealedCard iid c placeme
 
 hollow :: ReverseQueue m => InvestigatorId -> Card -> m ()
 hollow iid card = do
+  -- "Set it aside in the hollow" has to take the card out of play, and
+  -- 'setCardAside' only pulls an enemy: an in-play asset stayed in the play area
+  -- while its card also landed in the hollow pile (#6041).
+  selectEach (AssetWithCardId card.id) removeFromGame
   setCardAside card
   createWindowModifierEffect_ (EffectHollowWindow card.id) ScenarioSource iid [Hollow card.id]
   createWindowModifierEffect_
@@ -249,7 +262,7 @@ chooseBearer :: ReverseQueue m => CardDef -> m ()
 chooseBearer def = do
   investigators <- allInvestigators
   leadChooseOneM $ campaignI18n do
-    questionLabeled' "chooseBearer"
+    questionLabeled "chooseBearer"
     questionLabeledCard def
     portraits investigators $ setBearer def . KeyWithInvestigator
 

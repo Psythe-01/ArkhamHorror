@@ -1,11 +1,12 @@
 <script lang="ts" setup>
 import { computed, inject, type Ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { localizedInvestigatorName } from '@/arkham/investigatorName'
 import { handleEmbeddedI18n } from '@/arkham/i18n';
 import type { Game } from '@/arkham/types/Game';
 import { QuestionType, type Question } from '@/arkham/types/Question';
 import { Done, CardLabel, ChaosTokenLabel, Label, MessageType, PortraitLabel, TooltipLabel, ScenarioLabel, Info, type Message } from '@/arkham/types/Message';
-import { imgsrc, formatContent } from '@/arkham/helpers';
+import { imgsrc, formatContent, scenarioBox } from '@/arkham/helpers';
 import { cardArt, cardImage, investigatorPortrait } from '@/arkham/cardImages';
 import { chaosTokenImage } from '@/arkham/types/ChaosToken';
 import StoryEntry from '@/arkham/components/StoryEntry.vue';
@@ -16,6 +17,8 @@ import FormattedEntry from '@/arkham/components/FormattedEntry.vue';
 import * as ArkhamGame from '@/arkham/types/Game';
 import WorldMap, { type MapData } from '@/arkham/components/TheScarletKeys/WorldMap.vue';
 import BuildSpiritDeck from '@/arkham/components/BuildSpiritDeck.vue';
+import CardImage from '@/arkham/components/CardImage.vue';
+import type { CardDef } from '@/arkham/types/CardDef';
 
 export interface Props {
   game: Game
@@ -44,7 +47,7 @@ const viewerInvestigatorName = computed(() => {
   if (!viewOnly.value) return ''
   const targetPlayerId = effectivePlayerId.value
   const inv = Object.values(props.game.investigators).find(i => i.playerId === targetPlayerId)
-  return inv?.name.title ?? ''
+  return inv ? localizedInvestigatorName(inv.name.title) : ''
 })
 
 const choiceInvestigator = computed(() => {
@@ -110,10 +113,20 @@ const labelChoices = computed<[StoryLabelChoice, number][]>(() => {
   return []
 })
 
-const questionImage = computed(() => {
+/* Both of these were inline `labelChoices.some(...)` calls, written twice each.
+ * Hoisted so the scan is cached and the branches read as what they ask. */
+const hasCardLabels = computed(() =>
+  labelChoices.value.some(([choice]) => choice.tag === MessageType.CARD_LABEL),
+)
+
+const hasChaosTokenLabels = computed(() =>
+  labelChoices.value.some(([choice]) => choice.tag === MessageType.CHAOS_TOKEN_LABEL),
+)
+
+const questionImages = computed(() => {
   const q = question.value
-  if (!q || q.tag !== QuestionType.QUESTION_LABEL) return null
-  return q.card ? cardLabelImage(q.card) : null
+  if (!q || q.tag !== QuestionType.QUESTION_LABEL) return []
+  return q.cards.map(cardLabelImage)
 })
 
 const choose = (idx: number) => {
@@ -121,7 +134,9 @@ const choose = (idx: number) => {
   emit('choose', idx)
 }
 
-const flippableCard = (cardCode: string) => {
+// A card the story offers face-down: we have no def for it, only enough of one
+// for CardImage to show both sides.
+const flippableCard = (cardCode: string): CardDef => {
   return {
     cardCode,
     doubleSided: true,
@@ -129,11 +144,13 @@ const flippableCard = (cardCode: string) => {
     cardType: 'UnknownType',
     art: cardArt(cardCode),
     level: 0,
-    traits: [],
-    name: "",
+    cardTraits: [],
+    name: { title: "", subtitle: null },
     skills: [],
     cost: null,
-    otherSide: `${cardCode}b`
+    otherSide: `${cardCode}b`,
+    meta: {},
+    errata: null
   }
 }
 
@@ -155,7 +172,7 @@ const scenarioChoices = computed<[ScenarioLabel, number][]>(() => {
 })
 
 const scenarioBoxImage = (scenarioId: string) => {
-  return imgsrc(`boxes/${scenarioId}.jpg`)
+  return scenarioBox(scenarioId)
 }
 
 const isEmbarkQuestion = (q: Question): q is Question & { tag: QuestionType.PICK_CAMPAIGN_SPECIFIC; contents: ['embark', MapData] } =>
@@ -174,15 +191,14 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
     <div v-if="viewOnly" class="waiting-banner">
       {{ t('waitingForPlayer', { name: viewerInvestigatorName }) }}
     </div>
-    <template v-else>
     <template v-if="question && question.tag === QuestionType.READ">
       <div v-if="choiceInvestigator" class="choice-investigator">
         <img
           v-if="choiceInvestigatorPortrait"
           :src="choiceInvestigatorPortrait"
-          :alt="choiceInvestigator.name.title"
+          :alt="localizedInvestigatorName(choiceInvestigator.name.title)"
         />
-        <span>{{ choiceInvestigator.name.title }}</span>
+        <span>{{ localizedInvestigatorName(choiceInvestigator.name.title) }}</span>
       </div>
       <StoryEntry
         :game="game"
@@ -192,8 +208,8 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
       />
     </template>
     <div class="question-label" v-else-if="question && question.tag === QuestionType.QUESTION_LABEL">
-      <div v-if="questionImage" class="question-image">
-        <img :src="questionImage" class="card" />
+      <div v-if="questionImages.length > 0" class="question-image">
+        <img v-for="src in questionImages" :key="src" :src="src" class="card" />
       </div>
       <div class="question-content">
         <h2 v-html="label(question.label)"></h2>
@@ -218,7 +234,7 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
         </div>
 
         <div class="label-choices" v-if="labelChoices.length > 0">
-          <div class="card-labels" v-if="labelChoices.some(([choice, _]) => choice.tag === MessageType.CARD_LABEL)">
+          <div class="card-labels" v-if="hasCardLabels">
             <template v-for="[choice, index] in labelChoices" :key="index">
               <template v-if="choice.tag === MessageType.CARD_LABEL">
                 <a href='#' @click.prevent="choose(index)">
@@ -228,7 +244,7 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
               </template>
             </template>
           </div>
-          <div class="token-labels" v-if="labelChoices.some(([choice, _]) => choice.tag === MessageType.CHAOS_TOKEN_LABEL)">
+          <div class="token-labels" v-if="hasChaosTokenLabels">
             <template v-for="[choice, index] in labelChoices" :key="index">
               <div v-if="choice.tag === MessageType.CHAOS_TOKEN_LABEL">
                 <img class="token front" :src="chaosTokenImage(choice.face)" @click="choose(index)">
@@ -253,8 +269,8 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
       </div>
     </div>
 
-    <div class="question-label" v-else-if="question && isEmbarkQuestion(question)">
-      <WorldMap :game="game" :playerId="effectivePlayerId" :mapData="question.contents[1]" @choose="choose" :embark="true" />
+    <div class="question-label embark-map" v-else-if="question && isEmbarkQuestion(question)">
+      <WorldMap :game="game" :playerId="effectivePlayerId" :mapData="question.contents[1]" @choose="choose" :embark="true" :viewOnly="viewOnly" />
     </div>
 
     <div class="question-label spirit-deck-question" v-else-if="question && isBuildSpiritDeckQuestion(question)">
@@ -269,7 +285,7 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
     </div>
     <template v-else-if="choices.length > 0">
       <div class="choices box">
-        <div class="card-labels" v-if="labelChoices.some(([choice, _]) => choice.tag === MessageType.CARD_LABEL)">
+        <div class="card-labels" v-if="hasCardLabels">
           <template v-for="[choice, index] in labelChoices" :key="index">
             <template v-if="choice.tag === MessageType.CARD_LABEL">
               <a href='#' @click.prevent="choose(index)">
@@ -279,7 +295,7 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
             </template>
           </template>
         </div>
-        <div class="token-labels" v-if="labelChoices.some(([choice, _]) => choice.tag === MessageType.CHAOS_TOKEN_LABEL)">
+        <div class="token-labels" v-if="hasChaosTokenLabels">
           <template v-for="[choice, index] in labelChoices" :key="index">
             <div v-if="choice.tag === MessageType.CHAOS_TOKEN_LABEL">
               <img class="token front" :src="chaosTokenImage(choice.face)" @click="choose(index)">
@@ -312,10 +328,9 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
       :game="game"
       :playerId="effectivePlayerId"
       :noStory="true"
-      v-else
+      v-else-if="!viewOnly"
       @choose="choose"
     />
-    </template>
   </div>
 </template>
 
@@ -341,6 +356,12 @@ const isBuildSpiritDeckQuestion = (q: Question): q is Question & { tag: Question
 
 .story-question-root.view-only .scenario-tile {
   outline-color: transparent;
+}
+
+/* The map is the one view-only exception: its travel buttons are gated by the
+ * prop instead, and panning/selecting a city is how its information is read. */
+.story-question-root.view-only .embark-map {
+  pointer-events: auto;
 }
 
 .waiting-banner {

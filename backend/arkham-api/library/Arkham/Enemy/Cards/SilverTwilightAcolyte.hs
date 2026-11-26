@@ -1,7 +1,7 @@
 module Arkham.Enemy.Cards.SilverTwilightAcolyte (silverTwilightAcolyte) where
 
 import Arkham.Ability
-import Arkham.Enemy.Cards qualified as Cards
+import Arkham.Enemy.CardDefs.NightOfTheZealot qualified as Cards
 import Arkham.Enemy.Import.Lifted hiding (EnemyAttacks)
 import Arkham.Matcher
 
@@ -21,6 +21,6 @@ instance HasAbilities SilverTwilightAcolyte where
 instance RunMessage SilverTwilightAcolyte where
   runMessage msg e@(SilverTwilightAcolyte attrs) = runQueueT $ case msg of
     UseThisAbility _ (isSource attrs -> True) 1 -> do
-      placeDoomOnAgenda 1
+      placeDoomOnAgenda attrs 1
       pure e
     _ -> SilverTwilightAcolyte <$> liftRunMessage msg attrs

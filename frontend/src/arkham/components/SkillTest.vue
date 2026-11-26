@@ -1,16 +1,19 @@
 <script lang="ts" setup>
+import ModifierChip from '@/arkham/components/ModifierChip.vue'
+import { describeModifier } from '@/arkham/modifierDisplay'
 import AbilityButton from '@/arkham/components/AbilityButton.vue'
 import Question from '@/arkham/components/Question.vue';
 import { useDebug } from '@/arkham/debug'
 import { computed } from 'vue';
+import { isCollectionSearch } from '@/arkham/collectionSearch';
 import { ChaosBag } from '@/arkham/types/ChaosBag';
 import * as Cards from '@/arkham/types/Card';
-import { chaosTokenImage, type TokenFace } from '@/arkham/types/ChaosToken';
-import { scenarioToI18n } from '@/arkham/types/Scenario';
+import { chaosTokenImage, customTokenKey, type TokenFace } from '@/arkham/types/ChaosToken';
+import { chaosTokenEffectKey, symbolChaosTokenFaces } from '@/arkham/types/Scenario';
 import { Game } from '@/arkham/types/Game';
 import { Enemy } from '@/arkham/types/Enemy';
 import { Modifier, cannotCommitCardsToWords } from '@/arkham/types/Modifier';
-import { SkillTest } from '@/arkham/types/SkillTest';
+import { ChaosTokenFaceEffect, SkillTest, chaosTokenEffectParts } from '@/arkham/types/SkillTest';
 import { AbilityLabel, AbilityMessage, Message } from '@/arkham/types/Message'
 import Draggable from '@/components/Draggable.vue';
 import Card from '@/arkham/components/Card.vue'
@@ -87,11 +90,22 @@ const yourModifiers = computed(() => {
   return (investigator.modifiers ?? []).filter(shouldRenderYourModifiers)
 })
 
+const shouldRenderSkillTestModifier = (mod: Modifier) => {
+  // Chaos token values are listed per token in the token-effects bars, attributed
+  // to the card that added them, so a pill would duplicate them. The decoder has
+  // no case for this tag, so it arrives through the OtherModifier catch-all and
+  // rendered as a textless pill anyway.
+  if (mod.type.tag === 'OtherModifier' && mod.type.contents === 'AddChaosTokenValue') return false
+  return mod.type.tag !== 'MetaModifier' || mod.type.contents === 'ThreeAces1'
+}
+
 const modifiers = computed(() =>
   [...(props.game.investigators[props.skillTest.investigator]?.modifiers ?? []).
-    filter(shouldRender), ...yourModifiers.value, ...(props.skillTest.modifiers ?? [])]) 
+    filter(shouldRender), ...yourModifiers.value, ...(props.skillTest.modifiers ?? []).filter(shouldRenderSkillTestModifier)]) 
 const committedCards = computed(() => props.skillTest.committedCards)
 const choices = computed(() => ArkhamGame.choices(props.game, props.playerId))
+const collectionSearch = computed(() => isCollectionSearch(props.game, props.playerId))
+
 const skipTriggersAction = computed(() => choices.value.findIndex((c) => c.tag === MessageType.SKIP_TRIGGERS_BUTTON))
 
 const currentInvestigator = computed(() =>
@@ -163,7 +177,24 @@ function modifierSource(mod: Modifier) {
   return sourceCardCode(mod.source, props.game)
 }
 
-const targetCardId = computed(() => props.skillTest.targetCard ?? props.skillTest.sourceCard)
+const concealedTarget = computed(() => {
+  // ConcealedCardTarget carries the mini-card's id, and targetDecoder flattens a
+  // ProxyTarget down to the proxied target's contents, so both land here as a string
+  const contents = props.skillTest.target?.contents
+  if (typeof contents !== 'string') return null
+  return props.game.concealed[contents] ?? null
+})
+
+const isConcealed = computed(() => {
+  if (concealedTarget.value) return true
+  return props.skillTest.source.tag === 'AbilitySource' && props.skillTest.source.contents[0].tag === 'ConcealedCardSource'
+})
+
+// a concealed mini-card has no card to show, and falling back to the source would
+// put the attacking asset in the target slot
+const targetCardId = computed(() =>
+  props.skillTest.targetCard ?? (isConcealed.value ? null : props.skillTest.sourceCard)
+)
 
 const targetCard = computed(() => {
   if (!targetCardId.value) return null
@@ -179,10 +210,6 @@ const cardIsRevealed = (cardId: string | null | undefined) => {
 }
 
 const targetCardRevealed = computed(() => cardIsRevealed(targetCardId.value))
-
-const isConcealed = computed(() => {
-  return props.skillTest.source.tag === 'AbilitySource' && props.skillTest.source.contents[0].tag === 'ConcealedCardSource'
-})
 
 type SwarmEnemy = Omit<Enemy, "placement"> & {
   placement: { tag: "AsSwarm"; swarmHost: string; swarmCard: Cards.Card };
@@ -200,6 +227,33 @@ const swarmEnemy = computed<SwarmEnemy | null>(() => {
 const swarmHost = computed(() => {
   if (!swarmEnemy.value) return null
   return props.game.cards[props.game.enemies[swarmEnemy.value.placement.swarmHost].cardId]
+})
+
+/* The enemy being tested stands on a card from someone's deck (The Myriad
+ * Gentleman's copies), so its entity id is that deck card's and `targetCard`
+ * resolves to the deck card rather than to the enemy. Read it off the entity
+ * instead and draw it the way a swarm card is drawn: a player back beside the
+ * enemy's own card. A weakness enemy IS its player card, so its codes match and
+ * this leaves it alone. */
+const deckCardEnemy = computed(() => {
+  if (!targetCardId.value || swarmEnemy.value) return null
+  const physical = targetCard.value
+  if (!physical || physical.tag !== 'PlayerCard') return null
+  const code = Cards.toCardContents(physical).cardCode
+  return (
+    Object.values(props.game.enemies).find(
+      (e) => e.cardId === targetCardId.value && e.cardCode !== code,
+    ) ?? null
+  )
+})
+
+const deckCardEnemyCard = computed<Cards.Card | null>(() => {
+  const enemy = deckCardEnemy.value
+  if (!enemy || !targetCard.value) return null
+  return {
+    tag: 'EncounterCard',
+    contents: { ...Cards.toCardContents(targetCard.value), cardCode: enemy.cardCode },
+  }
 })
 
 const sourceCard = computed(() => {
@@ -230,6 +284,10 @@ const skillValue = computed(() => {
 const testResult = computed(() => {
   const result = skillTestResults.value
   if (result !== null) {
+    // A forced result (Scrape By (1), Lab Coat (1)) overrides the tested values,
+    // so it can't be derived from them -- take the engine's own answer.
+    const forced = props.skillTest.resultForced ? props.skillTest.result?.contents?.[1] : undefined
+    if (forced !== undefined) return forced
     const {skillTestResultsDifficulty} = result
     return skillValue.value - skillTestResultsDifficulty
   } else {
@@ -244,7 +302,6 @@ const focusedChaosTokens = computed(() => {
 
 const tokenEffects = computed(() => {
   const scenario = props.game.scenario
-  if(!scenario) return []
   const tokens = props.skillTest.resolvedChaosTokens.length > 0
     ? props.skillTest.resolvedChaosTokens
     : props.skillTest.revealedChaosTokens
@@ -254,42 +311,50 @@ const tokenEffects = computed(() => {
     return displayedToken.modifiedFaces?.length ? displayedToken.modifiedFaces : [token.face]
   })
 
-  const difficulty = ['Easy', 'Standard'].includes(scenario.difficulty) ? 'easyStandard' : 'hardExpert'
+  // Cards that registered an effect on a face, from the engine's own breakdown.
+  const cardEffects = new Map<TokenFace, ChaosTokenFaceEffect[]>()
+  for (const entry of props.skillTest.valueBreakdown?.tokens ?? []) {
+    if (entry.effects.length > 0) cardEffects.set(entry.face, entry.effects)
+  }
 
-  // lowercase the first letter
-  const lowerFirst = (str: string) => str.charAt(0).toLowerCase() + str.slice(1)
+  // The printed symbols first, in their canonical order, then any homebrew token
+  // that came out, in the order it was revealed, then any other revealed face a
+  // card is acting on — a card effect can land on a numeric token too.
+  const effectFaces = [
+    ...(symbolChaosTokenFaces as readonly TokenFace[]).filter((face) => faces.includes(face)),
+    ...new Set(faces.filter((face) => customTokenKey(face) !== null)),
+  ]
+  for (const face of new Set(faces)) {
+    if (!effectFaces.includes(face) && cardEffects.has(face)) effectFaces.push(face)
+  }
 
-  const baseRef = scenario.reference.replace(/b$/, '')
+  return effectFaces
+    .flatMap((face) => {
+      // Scenarios without a `tokens` block in their locale (every homebrew one
+      // so far) get the key back from `t`; showing it would leak the raw path.
+      const key = scenario ? chaosTokenEffectKey(scenario, face) : null
+      const text = key ? t(key) : null
+      const html = text && text !== key ? formatContent(text) : null
 
-  const tokenScope =
-    baseRef === 'c10501' || baseRef === 'c10502'
-      ? (scenario.reference.endsWith('b') ? '.act2' : '.act1')
-      : ''
+      // Card effects sit beneath the scenario's printed effect rather than
+      // replacing it, so a drawn token shows both. Each becomes its own bar.
+      const cards = (cardEffects.get(face) ?? []).map((effect) => {
+        const { value, text } = chaosTokenEffectParts(effect, t)
+        return {
+          name: effect.name,
+          value,
+          text: text === null ? null : formatContent(text),
+          applied: effect.applied,
+        }
+      })
 
-
-  return (["Skull", "Cultist", "Tablet", "ElderThing"] as TokenFace[]).filter((face) => faces.includes(face)).map((face) => 
-    `<img src='${chaosTokenImage(face)}' /><span>`
-          + formatContent(t(`${scenarioToI18n(scenario)}${tokenScope}.tokens.${difficulty}.${lowerFirst(face)}`)) + `</span>`
-          )
+      if (!html && cards.length === 0) return []
+      return [{ face, image: chaosTokenImage(face), html, cards }]
+    })
 })
 
-const createModifier = (target: {tag: string, contents: string}, modifier: {tag: string, contents: unknown}) => 
-  debug.send(props.game.id,
-    { tag: 'CreateWindowModifierEffect'
-    , contents:
-      [ {tag: 'EffectSkillTestWindow', contents: props.skillTest.id}
-      , { tag: 'EffectModifiers'
-        , contents:
-          [ { source: {tag: 'GameSource'}
-            , type: modifier
-            , activeDuringSetup: false
-            , card: null}
-          ]
-        }
-      , {tag: 'GameSource'}
-      , target
-      ]
-    })
+const createModifier = (target: {tag: string, contents: string}, modifier: {tag: string, contents: unknown}) =>
+  debug.skillTestModifier(props.game.id, props.skillTest.id, target, modifier)
 
 const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
   const amount = event.shiftKey ? 5 : 1
@@ -298,6 +363,18 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
     { tag: 'AnySkillValue', contents: direction * amount },
   )
 }
+
+/* The tags the band draws with its own wording above. Anything else falls
+ * through to the shared chip, which is total, rather than to an empty pill. */
+const BESPOKE_TAGS = new Set<string>(["ActionSkillModifier", "AddSkillValue", "AnySkillValue", "AutomaticallyFailIfSucceedByAtLeast", "CancelEffects", "CannotCommitCards", "CannotPerformSkillTest", "DamageDealt", "Difficulty", "DiscoveredClues", "DoubleDifficulty", "DoubleSuccess", "SkillModifier", "SkillTestResultValueModifier"])
+const BESPOKE_NAMED = new Set<string>(["CancelAnyChaosToken", "CancelAnyChaosTokenAndDrawAnother", "MayIgnoreLocationEffectsAndKeywords", "ReturnBlessedToChaosBag", "RevealAnotherChaosToken", "SkillIconsSubtract", "SkillTestAutomaticallySucceeds", "ThreeAces1"])
+
+const hasBespokePill = (mod: Modifier) => {
+  const type = mod.type as { tag: string; contents?: unknown }
+  if (BESPOKE_TAGS.has(type.tag)) return true
+  return typeof type.contents === 'string' && BESPOKE_NAMED.has(type.contents)
+}
+
 </script>
 
 <template>
@@ -325,12 +402,12 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
         <button type="button" class="skip-triggers-notice__button" @click="openSettings">{{ $t('skillTest.skipTriggersAdjust') }}</button>
       </div>
       <div class="skill-test-contents">
-        <div v-if="swarmEnemy" class="target-card swarming">
+        <div v-if="swarmEnemy || deckCardEnemy" class="target-card swarming">
           <div class="swarm">
             <img :src="imgsrc('backs/back_player.jpg')" class="card" />
           </div>
-          <div v-if="swarmHost" class="host">
-            <Card :game="game" :card="swarmHost" :revealed="true" playerId="" />
+          <div v-if="swarmHost ?? deckCardEnemyCard" class="host">
+            <Card :game="game" :card="(swarmHost ?? deckCardEnemyCard)!" :revealed="true" playerId="" />
           </div>
         </div>
         <Card
@@ -351,11 +428,15 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
           <div class="test-difficulty">
             <button
                 v-if="debug.active"
+                type="button"
+                class="debug-stepper-button"
                 @click="createModifier({tag: 'SkillTestTarget', contents: skillTest.id}, {tag: 'Difficulty', contents: -1})"
             >-</button>
             <span class="difficulty">{{skillTest.modifiedDifficulty}}</span>
             <button
                 v-if="debug.active"
+                type="button"
+                class="debug-stepper-button"
                 @click="createModifier({tag: 'SkillTestTarget', contents: skillTest.id}, {tag: 'Difficulty', contents: 1})"
             >+</button>
           </div>
@@ -373,11 +454,15 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
           <div class="modified-skill">
             <button
                 v-if="debug.active"
+                type="button"
+                class="debug-stepper-button"
                 @click="adjustDebugSkillValue($event, -1)"
             >-</button>
             <span class="skill">{{skillValue}}</span>
             <button
                 v-if="debug.active"
+                type="button"
+                class="debug-stepper-button"
                 @click="adjustDebugSkillValue($event, 1)"
             >+</button>
           </div>
@@ -408,7 +493,24 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
         <Token v-for="focusedToken in focusedChaosTokens" :key="focusedToken.id" :token="focusedToken" :playerId="playerId" :game="game" @choose="choose" />
       </div>
       <div v-if="tokenEffects.length > 0" class="token-effects">
-        <div class="token-effect" v-for="effect in tokenEffects" :key="effect" v-html="effect"></div>
+        <template v-for="effect in tokenEffects" :key="effect.face">
+          <div class="token-effect">
+            <div class="token-effect__token"><img :src="effect.image" /></div>
+            <div class="token-effect__text"><span v-if="effect.html" v-html="effect.html"></span></div>
+          </div>
+          <div
+            v-for="(card, i) in effect.cards"
+            :key="`${effect.face}-${i}`"
+            class="token-addon"
+            :class="{ 'token-addon--pending': !card.applied }"
+          >
+            <div class="token-addon__body">
+              <span v-if="card.name" class="token-addon__name">{{ card.name }}</span>
+              <span v-if="card.text" class="token-addon__text" v-html="card.text"></span>
+            </div>
+            <div v-if="card.value" class="token-addon__value">{{ card.value }}</div>
+          </div>
+        </template>
       </div>
       <div v-if="debug.active && skillTest.result?.tag == 'Unrun' && !['SkillTestFastWindow1', 'SkillTestFastWindow2'].includes(skillTest.step)">
         <button @click="debug.send(game.id, {tag: 'SkillTestMessage', contents: {tag: 'PassSkillTest_'}})">{{ $t('skillTestActions.passSkillTest') }}</button>
@@ -417,7 +519,6 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
       <div v-if="committedCards.length > 0" class="committed-skills" key="committed-skills">
         <template v-if="skillTest.step === 'CommitCardsFromHandToSkillTestStep'">
           <h2>{{t('toBeCommitted')}}</h2>
-          <p class='note'>{{t('toBeCommittedNote')}}</p>
         </template>
         <template v-else>
           <h2>{{t('committedCards')}}</h2>
@@ -497,10 +598,16 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
           <template v-if="modifier.type.tag === 'OtherModifier' && modifier.type.contents === 'MayIgnoreLocationEffectsAndKeywords'">
             <span class="text">{{ $t('modifier.mayIgnoreLocationEffects') }}</span>
           </template>
+          <template v-if="modifier.type.tag === 'OtherModifier' && modifier.type.contents === 'ReturnBlessedToChaosBag'">
+            <span class="text" v-html="formatContent($t('modifier.returnBlessedToChaosBag'))"></span>
+          </template>
           <template v-if="modifier.type.tag === 'OtherModifier' && modifier.type.contents === 'SkillIconsSubtract'">
             <span class="text">{{ $t('modifier.skillIconsSubtract') }}</span>
           </template>
           <template v-if="modifier.type.tag === 'OtherModifier' && modifier.type.contents === 'SkillTestAutomaticallySucceeds'">
+            <span class="text">{{ $t('modifier.skillTestAutomaticallySucceeds') }}</span>
+          </template>
+          <template v-if="modifier.type.tag === 'MetaModifier' && modifier.type.contents === 'ThreeAces1'">
             <span class="text">{{ $t('modifier.skillTestAutomaticallySucceeds') }}</span>
           </template>
           <template v-if="modifier.type.tag === 'OtherModifier' && modifier.type.contents === 'RevealAnotherChaosToken'">
@@ -509,6 +616,10 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
           <template v-if="modifier.type.tag === 'OtherModifier' && modifier.type.contents === 'CancelAnyChaosTokenAndDrawAnother'">
             <span class="text">{{ $t('modifier.cancelMatchingChaosTokens') }}</span>
           </template>
+          <!-- Anything with no hand-written pill above. `skillTest.modifiers`
+               is filtered by a denylist, so a modifier the band never had a
+               case for used to arrive as an empty pill. -->
+          <ModifierChip v-if="!hasBespokePill(modifier)" :display="describeModifier(modifier)" variant="rail" />
         </div>
       </div>
       <AbilityButton
@@ -535,7 +646,7 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
         @click="$emit('choose', skipTriggersAction)"
         class="skip-triggers-button"
       >{{ $t('investigator.skipTriggers') }}</button>
-      <Question :game="game" :playerId="playerId" @choose="choose" :isSkillTest="true" />
+      <Question v-if="!collectionSearch" :game="game" :playerId="playerId" @choose="choose" :isSkillTest="true" />
       <button
         class="apply-results"
         v-if="applyResultsAction !== -1"
@@ -545,12 +656,15 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
   </Draggable>
 </template>
 
+<style scoped src="./debug/stepper.css"></style>
+
 <style lang="scss" scoped>
 .skill-test {
   backdrop-filter: blur(0px);
   -webkit-backdrop-filter: blur(0px); /* Safari support */
   background: #75968600;
-  min-width: fit-content;
+  min-width: 0;
+  max-width: 100%;
   text-align: center;
   z-index: var(--z-index-10);
   overflow: auto;
@@ -561,6 +675,7 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
 
   .question-choices, :deep(.question-choices) {
     gap: 0px;
+    padding: 0;
   }
 }
 
@@ -592,19 +707,10 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
   flex-direction: row;
   gap: 5px;
   align-items: center;
-  button {
-    width: fit-content;
-    height: auto;
-    display: inline-block;
-    aspect-ratio: 2;
-    padding: 2px 4px;
-    box-sizing: border-box;
-    border-radius: 2px;
-    min-width: 1.5em;
-  }
 }
 
 .difficulty {
+  flex-shrink: 0;
   background-color: darkred;
   color: white;
   font-weight: bold;
@@ -617,6 +723,7 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
 }
 
 .skill {
+  flex-shrink: 0;
   background-color: darkgreen;
   color: white;
   font-weight: bold;
@@ -633,16 +740,6 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
   flex-direction: row;
   align-items: center;
   gap: 5px;
-  button {
-    width: fit-content;
-    height: auto;
-    display: inline-block;
-    aspect-ratio: 2;
-    padding: 2px 4px;
-    box-sizing: border-box;
-    border-radius: 2px;
-    min-width: 1.5em;
-  }
 }
 
 .portrait {
@@ -703,7 +800,7 @@ const adjustDebugSkillValue = (event: MouseEvent, direction: 1 | -1) => {
   color: #EEE;
 }
 
-button {
+button:where(:not(.debug-stepper-button)) {
   width: 100%;
   border: 0;
   text-align: center;
@@ -1019,18 +1116,98 @@ i.iconSkillAgility {
 }
 
 .token-effect {
-  background: transparent;
-  display: flex;
-  gap: 10px;
-  padding: 10px;
-  align-items: start;
-  color: var(--title);
-  justify-content: start;
-  text-align: left;
-  :deep(img) {
-    width: 25px;
-    flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 58px 1fr;
+  align-items: stretch;
+  background: rgba(10, 11, 15, 0.66);
+
+  & + .token-effect {
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
   }
+}
+
+.token-effect__token {
+  display: grid;
+  place-items: center;
+  padding: 8px 0;
+  background: rgba(0, 0, 0, 0.42);
+  border-right: 1px solid rgba(255, 255, 255, 0.09);
+
+  img {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.35);
+  }
+}
+
+.token-effect__text {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  padding: 9px 14px;
+  text-align: left;
+  color: #dbe0e7;
+  font-family: 'Noto Sans', Avenir, Helvetica, Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+
+  :deep(img) {
+    height: 1.1em;
+    vertical-align: -0.15em;
+  }
+}
+
+/* One card's effect on the drawn token: its own full-width bar under the
+   token's, so the effects read as add-ons stacked on it. A separate class
+   rather than a .token-effect modifier, so the grid columns don't collide. */
+.token-addon {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  background: rgba(10, 11, 15, 0.66);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  color: #dbe0e7;
+  font-family: 'Noto Sans', Avenir, Helvetica, Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.token-addon__body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  border-left: 3px solid var(--title);
+  padding-left: 12px;
+}
+
+/* Declared but not yet resolved: the stripe is dimmed, the row is not. */
+.token-addon--pending .token-addon__body {
+  border-left-color: rgba(255, 255, 255, 0.22);
+}
+
+.token-addon__name {
+  color: #f4ecf8;
+  font-weight: 600;
+}
+
+.token-addon__text :deep(img) {
+  height: 1.1em;
+  vertical-align: -0.15em;
+}
+
+.token-addon__value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 15px;
+  color: #f4ecf8;
+  min-width: 2.2em;
+  text-align: right;
 }
 
 .test-source {
@@ -1051,12 +1228,6 @@ i.iconSkillAgility {
 .test-source {
   width: 100%;
   align-items: flex-start;
-}
-
-.note {
-  background: var(--neutral-extra-dark);
-  color: #888;
-  padding: 5px;
 }
 
 .skip-triggers-notice {

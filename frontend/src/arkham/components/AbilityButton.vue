@@ -5,22 +5,27 @@ import type { Cost } from '@/arkham/types/Cost';
 import type { AbilityLabel, FightLabel, FightLabelWithSkill, EvadeLabel, EvadeLabelWithSkill, EngageLabel } from '@/arkham/types/Message';
 import { SkillType } from '@/arkham/types/SkillType';
 import type { Ability, AbilitySkills, AbilityType } from '@/arkham/types/Ability';
-import { sourceKey, type Source } from '@/arkham/types/Source';
+import { proxyOriginId, sourceKey, type Source } from '@/arkham/types/Source';
 import type { Action } from '@/arkham/types/Action';
 import { actionsToList } from '@/arkham/types/Action';
 import { MessageType } from '@/arkham/types/Message';
 import { replaceIcons, formatContent } from '@/arkham/helpers';
+import { homebrewActionScope } from '@/arkham/homebrewData';
 import { handleI18n } from '@/arkham/i18n';
+import { localizeEngineText } from '@/arkham/engineText';
 import { useI18n } from 'vue-i18n';
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const props = withDefaults(defineProps<{
  game: Game
  ability: AbilityLabel | FightLabel | FightLabelWithSkill | EvadeLabel | EvadeLabelWithSkill | EngageLabel
  tooltipIsButtonText?: boolean
  showMove?: boolean
  hostHasSwarm?: boolean
-}>(), { tooltipIsButtonText: false, showMove: true, hostHasSwarm: false })
+ // Boon buttons anchored to a narrow spot (the discard column) drop the boon's
+ // name for the boon star; the name still reads from the tooltip.
+ iconOnly?: boolean
+}>(), { tooltipIsButtonText: false, showMove: true, hostHasSwarm: false, iconOnly: false })
 
 const ability = computed<Ability | null>(() => "ability" in props.ability ? props.ability.ability : null)
 
@@ -29,13 +34,16 @@ const attributes = computed(() => {
     return { 'data-highlight-id': ability.value.target.contents }
   }
 
+  const origin = ability.value && proxyOriginId(ability.value.source)
+  if (origin) return { 'data-source-highlight-id': origin }
+
   return {}
 })
 
 const tooltip = computed(() => {
   var body = ability.value && ability.value.tooltip
   if (body) {
-    body = body.startsWith("$") ? handleI18n(body, t) : body
+    body = body.startsWith("$") ? handleI18n(body, t) : localizeEngineText(body)
     const content = replaceIcons(body).replace(/_([^_]*)_/g, '<b>$1</b>')
     return { content, html: true }
   }
@@ -91,14 +99,24 @@ const boonName = computed(() => {
   return t(`ultimatumsAndBoons.entries.${boonTag.value}.name`)
 })
 
+// The same star the campaign log marks boons with (CampaignLogUltimatumsAndBoons).
+const boonIcon = '✦'
+const showBoonIcon = computed(() => props.iconOnly && boonTag.value !== null)
+
 const isObjective = computed(() => ability.value && ability.value.type.tag === "Objective")
 const isFastActionAbility = computed(() => ability.value && ability.value.type.tag === "FastAbility")
 const isReactionAbility = computed(() => ability.value && ability.value.type.tag === "ReactionAbility")
-const isForcedAbility = computed(() => ability.value && ability.value.type.tag === "ForcedAbility")
+const isForcedAbility = computed(() =>
+  ability.value && (ability.value.type.tag === "ForcedAbility" || ability.value.type.tag === "ForcedAbilityWithCost"))
 const isDelayedAbility = computed(() => ability.value && ability.value.type.tag === "DelayedAbility")
-const isHaunted = computed(() => ability.value && ability.value.type.tag === "Haunted")
+const isHaunted = computed(() =>
+  ability.value && (ability.value.type.tag === "Haunted" || ability.value.type.tag === "CustomKeywordAbility"))
 
 const isNeutralAbility = computed(() => !(isInvestigate.value || isFight.value || isEvade.value || isEngage.value))
+
+// A basic action offered by a location/enemy rather than a card ability.
+const isBasicAbility = computed(() => ability.value?.basic === true)
+const basicIcon = replaceIcons("{perPlayer}")
 
 const isButtonText = computed(() => {
   return (props.tooltipIsButtonText && tooltip.value) || (tooltip.value && tooltip.value.content == "Use True Magick")
@@ -180,7 +198,14 @@ const isEngage = computed(() => isAction("Engage"))
 
 const tformat = (t:string) => t.startsWith("$") ? t.slice(1) : t
 const maybeFormat = function(body: string) {
-  return body.startsWith("$") ? handleI18n(tformat(body), t) : body
+  return body.startsWith("$") ? handleI18n(tformat(body), t) : localizeEngineText(body)
+}
+
+/* A homebrew campaign names its own actions in its own locale scope, so that
+text can live with the rest of the campaign rather than in the core locale. */
+const actionLabel = (action: Action) => {
+  const key = homebrewActionScope(ability.value?.cardCode ?? null, action)
+  return key && te(key) ? t(key) : t(action)
 }
 
 const abilityLabel = computed(() => {
@@ -192,7 +217,12 @@ const abilityLabel = computed(() => {
   if (props.ability.tag === MessageType.ABILITY_LABEL) {
     if (props.ability.ability.displayAs === 'DisplayAsAction') {
       const cost = ability.value ? abilityTypeCost(ability.value.type) : null
-      return cost ? replaceIcons("{action}".repeat(totalActionCost(cost))) : ''
+      const actionIcons = cost ? replaceIcons("{action}".repeat(totalActionCost(cost))) : ''
+      const labelled = labelType.value
+      if (labelled?.tag === "ConstantReaction" || labelled?.tag === "CustomizationReaction") {
+        return `${actionIcons}${labelled.label}`
+      }
+      return actionIcons
     }
     if (props.ability.ability.displayAs === 'DisplayAsCard') {
       return props.ability.ability.tooltip ? formatContent(maybeFormat(props.ability.ability.tooltip)) : ''
@@ -223,12 +253,23 @@ const abilityLabel = computed(() => {
     return t('Delayed')
   }
 
+  if (showBoonIcon.value) {
+    return boonIcon
+  }
+
   if (boonName.value) {
     return boonName.value
   }
 
-  if (labelType.value?.tag === "ForcedAbility") {
+  if (labelType.value?.tag === "ForcedAbility" || labelType.value?.tag === "ForcedAbilityWithCost") {
     return t('Forced')
+  }
+
+  // "Anytime" abilities (SilentForcedAbility AnyWindow) are the only silent
+  // forced abilities the engine offers as a choice rather than auto-triggering,
+  // and they carry no window text of their own.
+  if (labelType.value?.tag === "SilentForcedAbility") {
+    return t('Use')
   }
 
   if (labelType.value?.tag === "Objective") {
@@ -257,13 +298,13 @@ const abilityLabel = computed(() => {
     const actionPrefix = total > 0 ? `<span>${replaceIcons("{action}".repeat(total))}</span>` : ""
 
     if (actions.tag === "OrActions") {
-      const labels = actions.contents.map(a => actionsToList(a).map(n => t(n)).join(" "))
+      const labels = actions.contents.map(a => actionsToList(a).map(actionLabel).join(" "))
       return `${actionPrefix}<span>${t('slashOr', labels)}</span>`
     }
 
     const asList = actionsToList(actions)
     if (asList.length === 1) {
-      return `${actionPrefix}<span>${t(asList[0])}</span>`
+      return `${actionPrefix}<span>${actionLabel(asList[0])}</span>`
     }
 
     return replaceIcons("{action}".repeat(totalActionCost(cost)))
@@ -273,12 +314,16 @@ const abilityLabel = computed(() => {
     return t('Haunted')
   }
 
+  if (labelType.value?.tag === "CustomKeywordAbility") {
+    return t(labelType.value.keyword)
+  }
+
   return ""
 })
 const abilitySkillSection = computed(() => isButtonText.value ? null : abilityString.value)
 const display = computed(() => !(isAction("Move") && ability.value?.index === 104) || props.showMove)
 const showSwarmHostWarning = computed(() => props.hostHasSwarm && isFight.value)
-const swarmHostWarningTooltip = 'This host cannot be defeated while it has swarm cards attached.'
+const swarmHostWarningTooltip = computed(() => t('gameUi.swarmHostWarning'))
 
 const isZeroedActionAbility = computed(() => {
   if (!ability.value) {
@@ -413,6 +458,7 @@ const classObject = computed(() => {
 
   return {
     'boon-button': boonTag.value !== null,
+    'boon-button--icon': showBoonIcon.value,
     'zeroed-ability-button': isZeroedActionAbility.value && isNeutralAbility.value,
     'fast-ability-button': isFastActionAbility.value,
     'reaction-ability-button': isReactionAbility.value,
@@ -446,6 +492,7 @@ const classObject = computed(() => {
     @click="$emit('choose', ability)"
     v-bind="attributes"
     v-tooltip="!isButtonText && tooltip"
+    :aria-label="(showBoonIcon && boonName) || undefined"
   >
     <span
       v-if="showSwarmHostWarning"
@@ -455,6 +502,12 @@ const classObject = computed(() => {
     >
       <font-awesome-icon icon="triangle-exclamation" aria-hidden="true" />
     </span>
+    <span
+      v-if="isBasicAbility"
+      class="button-basic-section"
+      v-html="basicIcon"
+      v-tooltip="t('basicAbility')"
+    />
     <span class="button-label" v-html="abilityLabel" />
     <span v-if="abilitySkillSection" class="button-skill-section" v-html="abilitySkillSection" />
   </button>
@@ -504,6 +557,17 @@ const classObject = computed(() => {
 .button.reaction-ability-button::before {
   padding: 3px 6px;
   margin-right: 0;
+}
+
+.button-basic-section {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  padding: 3px 6px;
+  background: rgba(0, 0, 0, 0.14);
+  border-right: 1px solid rgba(255, 255, 255, 0.18);
+  white-space: nowrap;
 }
 
 .button-skill-section {
@@ -693,6 +757,18 @@ const classObject = computed(() => {
   color: #fff;
   &:before {
     content: none;
+  }
+}
+
+/* Star-only boon button: sized to the glyph so it can sit in a card-width
+   column without stretching it. The name lives in the tooltip. */
+.boon-button--icon, button.boon-button--icon {
+  width: auto;
+  min-width: 0;
+  .button-label {
+    padding: 2px 8px;
+    font-size: 1.1em;
+    line-height: 1.2;
   }
 }
 

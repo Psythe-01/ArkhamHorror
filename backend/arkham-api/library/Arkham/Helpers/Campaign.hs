@@ -23,6 +23,11 @@ import Arkham.Scenario.Types (Field (..))
 import Data.Aeson (Result (..))
 import Data.Map.Strict qualified as Map
 
+-- | Whether a step is current or completed, ignoring campaign-step wrappers.
+hasPlayed :: CampaignAttrs -> CampaignStep -> Bool
+hasPlayed attrs step =
+  attrs.normalizedStep == step || any ((== step) . normalizedCampaignStep) attrs.completedSteps
+
 completedScenario :: HasGame m => ScenarioId -> m Bool
 completedScenario cCode = elem cCode <$> getCompletedScenarios
 
@@ -47,12 +52,17 @@ getCompletedScenariosList = do
           ScenarioStep scenarioId -> Just scenarioId
           _ -> Nothing
 
+{- | Story-card ownership is asked by 'CardDef', but the card in the map may be a
+different printing of it -- a reprint, or the stand-in a campaign overlay swapped
+in. 'isPrintingOf' answers "same card?" where a structural 'CardDef' comparison
+would say no (and would also go stale the moment the def gains a field).
+-}
 getOwner :: HasGame m => CardDef -> m (Maybe InvestigatorId)
 getOwner cardDef = do
   iids <- select $ IncludeEliminated Anyone
   cardMap <- getCampaignStoryCards
   let inGame = Map.filterWithKey (\k _ -> k `elem` iids) cardMap
-  pure $ findKey (any ((== cardDef) . toCardDef)) inGame
+  pure $ findKey (any $ isPrintingOf cardDef.cardCode) inGame
 
 withOwner :: HasGame m => CardDef -> (InvestigatorId -> m ()) -> m ()
 withOwner cardDef f =
@@ -73,10 +83,10 @@ getCampaignStoryCard def = fromJustNote "missing card" <$> getMaybeCampaignStory
 getMaybeCampaignStoryCard :: (HasGame m, HasCardCode def) => def -> m (Maybe Card)
 getMaybeCampaignStoryCard (toCardCode -> cardCode) = do
   cards <- concat . Map.elems <$> getCampaignStoryCards
-  pure $ find ((== toCardCode cardCode) . toCardCode) cards
+  pure $ find (isPrintingOf cardCode) cards
 
 getIsAlreadyOwned :: HasGame m => CardDef -> m Bool
-getIsAlreadyOwned cDef = any (any ((== cDef) . toCardDef)) . toList <$> getCampaignStoryCards
+getIsAlreadyOwned cDef = any (any $ isPrintingOf cDef.cardCode) . toList <$> getCampaignStoryCards
 
 campaignField :: (HasCallStack, HasGame m) => Field Campaign a -> m a
 campaignField fld = selectJust TheCampaign >>= field fld
@@ -207,6 +217,22 @@ addCampaignCardToDeckChoiceWith
 addCampaignCardToDeckChoiceWith leadPlayer investigators shouldShuffleIn card f =
   addCampaignCardToDeckChoiceWhenDeclined leadPlayer investigators shouldShuffleIn card f []
 
+{- | Like 'addCampaignCardToDeckChoiceWith', but the prompt also shows
+@alsoShow@. A card that drags another along -- Aforgomon's Blade, which may only
+be taken together with the Gaze of Aforgomon -- is not a choice the player can
+make from the offered card's image alone.
+-}
+addCampaignCardToDeckChoiceAlsoShowing
+  :: PlayerId
+  -> [InvestigatorId]
+  -> ShuffleIn
+  -> Card
+  -> [Card]
+  -> (InvestigatorId -> [Message])
+  -> Message
+addCampaignCardToDeckChoiceAlsoShowing leadPlayer investigators shouldShuffleIn card alsoShow f =
+  addCampaignCardToDeckChoiceFull leadPlayer investigators shouldShuffleIn card alsoShow f []
+
 {- | Like 'addCampaignCardToDeckChoiceWith', but with messages to run when the
 players decline the card (e.g. the "I Don't Trust Her" achievement).
 -}
@@ -218,8 +244,23 @@ addCampaignCardToDeckChoiceWhenDeclined
   -> (InvestigatorId -> [Message])
   -> [Message]
   -> Message
-addCampaignCardToDeckChoiceWhenDeclined leadPlayer investigators shouldShuffleIn card f declined = withI18n do
-  questionLabelWithCard (cardNameVar card $ ikey' "label.addCardToDeck") card.cardCode leadPlayer
+addCampaignCardToDeckChoiceWhenDeclined leadPlayer investigators shouldShuffleIn card f declined =
+  addCampaignCardToDeckChoiceFull leadPlayer investigators shouldShuffleIn card [] f declined
+
+addCampaignCardToDeckChoiceFull
+  :: PlayerId
+  -> [InvestigatorId]
+  -> ShuffleIn
+  -> Card
+  -> [Card]
+  -> (InvestigatorId -> [Message])
+  -> [Message]
+  -> Message
+addCampaignCardToDeckChoiceFull leadPlayer investigators shouldShuffleIn card alsoShow f declined = withI18n do
+  questionLabelWithCards
+    (cardNameVar card $ ikey' "label.addCardToDeck")
+    (card.cardCode : map (.cardCode) alsoShow)
+    leadPlayer
     $ ChooseOne
     $ [ PortraitLabel investigator $ AddCampaignCardToDeck investigator shouldShuffleIn card
           : f investigator

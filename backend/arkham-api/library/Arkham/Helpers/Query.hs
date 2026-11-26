@@ -9,7 +9,7 @@ import Arkham.Classes.Query
 import Arkham.EncounterSet (EncounterSet)
 import Arkham.Event.Types (Field (..))
 import {-# SOURCE #-} Arkham.Game ()
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Scenario
 import Arkham.Id
 import Arkham.Investigator.Types (Field (..))
@@ -21,18 +21,31 @@ import Arkham.Projection
 import Arkham.Scenario.Types (Field (..))
 import Arkham.Skill.Types (Field (..))
 
--- TODO: IncludeEliminated is bit of a hack, if all investigators are defeated
--- there is no lead investigator so we just get someone from the eliminated. It
--- should just be the last person who was eliminated but we don't really track
--- that
+{- | The investigator the game records as lead, whether or not they are still in
+play. @LeadInvestigator@ matches against @gameLeadInvestigatorId@, but
+'getInvestigatorsMatching' drops eliminated investigators before the matcher
+runs, so the plain matcher goes blank the moment the lead is eliminated.
+-}
+getRecordedLead :: (HasCallStack, HasGame m) => m (Maybe InvestigatorId)
+getRecordedLead = selectOne $ IncludeEliminated LeadInvestigator
+
+-- Once every investigator is eliminated there is no live lead, but the game
+-- still records the most recently appointed one: ChooseLeadInvestigator runs
+-- whenever the current lead is eliminated, and no-ops when nobody is left. Per
+-- FFG, "the most recently appointed lead investigator" resolves instructions
+-- addressed to the lead, so prefer them over an arbitrary eliminated
+-- investigator (which was whoever sorted first by id). See issue #5420. The
+-- final fallback only matters if the recorded lead is no longer an entity at
+-- all.
 getLead :: (HasCallStack, HasGame m) => m InvestigatorId
-getLead = do
-  mLead <- selectOne LeadInvestigator
-  mOthers <- selectOne $ IncludeEliminated Anyone
-  pure $ fromJustNote "No lead found" (mLead <|> mOthers)
+getLead = fromJustNote "No lead found" <$> getLeadMay
 
 getLeadMay :: (HasCallStack, HasGame m) => m (Maybe InvestigatorId)
-getLeadMay = runMaybeT $ MaybeT (selectOne LeadInvestigator) <|> MaybeT (selectOne $ IncludeEliminated Anyone)
+getLeadMay =
+  runMaybeT
+    $ MaybeT (selectOne LeadInvestigator)
+    <|> MaybeT getRecordedLead
+    <|> MaybeT (selectOne $ IncludeEliminated Anyone)
 
 getCurrentMythosPhaseStep :: HasGame m => m (Maybe MythosPhaseStep)
 getCurrentMythosPhaseStep = getMythosPhaseStep
@@ -60,6 +73,16 @@ getInvestigators = inTurnOrder =<< select UneliminatedInvestigator
 
 allInvestigators :: HasGame m => m [InvestigatorId]
 allInvestigators = inTurnOrder =<< select Anyone
+
+{- | Every investigator still in the campaign, ignoring the elimination flags.
+
+For use between scenarios, where @defeated@ and @resigned@ say what happened in
+the scenario that just ended rather than anything about now. Killed and driven
+insane are the lasting exclusion: those investigators leave the campaign.
+-}
+campaignInvestigators :: HasGame m => m [InvestigatorId]
+campaignInvestigators =
+  inTurnOrder =<< select (IncludeEliminated $ not_ KilledInvestigator <> not_ InsaneInvestigator)
 
 allPlayers :: HasGame m => m [PlayerId]
 allPlayers = getAllPlayers
@@ -90,14 +113,26 @@ This logic is a bit too generous and we may want to specify
 on double sided cards which card code is on the other side.
 -}
 getSetAsideCard :: (HasCallStack, HasGame m) => CardDef -> m Card
-getSetAsideCard def = do
-  card <- selectJust . SetAsideCardMatch $ cardIs def
-  pure $ if exactCardCode card == exactCardCode def then card else lookupCard def.cardCode card.id
+getSetAsideCard def = selectJust (SetAsideCardMatch $ cardIs def) >>= asSideOf def
 
 getSetAsideCardMaybe :: (HasCallStack, HasGame m) => CardDef -> m (Maybe Card)
-getSetAsideCardMaybe def = do
-  (\card -> if exactCardCode card == exactCardCode def then card else lookupCard def.cardCode card.id)
-    <$$> selectOne (SetAsideCardMatch $ cardIs def)
+getSetAsideCardMaybe def = selectOne (SetAsideCardMatch $ cardIs def) >>= traverse (asSideOf def)
+
+{- | Flip a double-sided card to the side @def@ names. A card the setup substituted in for
+@def@ is left alone: it is standing in for that card, not another side of it.
+-}
+asSideOf :: HasGame m => CardDef -> Card -> m Card
+asSideOf def card
+  | exactCardCode card == exactCardCode def = pure card
+  | otherwise = do
+      aliases <- getCardCodeAliases
+      pure
+        $ if lookup (toCardCode card) aliases == Just def.cardCode
+          then card
+          else lookupCard def.cardCode card.id
+
+withSetAsideCard :: (HasCallStack, HasGame m) => CardDef -> (Card -> m ()) -> m ()
+withSetAsideCard def body = getSetAsideCardMaybe def >>= traverse_ body
 
 getSetAsideEncounterSet :: HasGame m => EncounterSet -> m [Card]
 getSetAsideEncounterSet encounterSet =
@@ -107,15 +142,13 @@ maybeGetSetAsideCard :: (HasCallStack, HasGame m) => CardDef -> m (Maybe Card)
 maybeGetSetAsideCard def = runMaybeT do
   guardInScenario
   card <- selectMaybeT $ SetAsideCardMatch $ cardIs def
-  pure $ if exactCardCode card == exactCardCode def then card else lookupCard def.cardCode card.id
+  lift $ asSideOf def card
 
 maybeGetSetAsideEncounterCard :: HasGame m => CardDef -> m (Maybe EncounterCard)
 maybeGetSetAsideEncounterCard def = runMaybeT do
   guardInScenario
   card <- selectMaybeT $ SetAsideCardMatch $ cardIs def
-  hoistMaybe
-    $ preview _EncounterCard
-    $ if exactCardCode card == exactCardCode def then card else lookupCard def.cardCode card.id
+  hoistMaybe . preview _EncounterCard =<< lift (asSideOf def card)
 
 getSetAsideCardsMatching :: (HasCallStack, HasGame m) => CardMatcher -> m [Card]
 getSetAsideCardsMatching = select . SetAsideCardMatch

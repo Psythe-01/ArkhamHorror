@@ -2,6 +2,7 @@ module Arkham.Helpers.Cost where
 
 import Arkham.Ability
 import Arkham.Action (Action)
+import Arkham.ActiveCost.Base
 import Arkham.Asset.Types (Field (..))
 import Arkham.Asset.Uses
 import Arkham.Campaigns.TheScarletKeys.Concealed.Kind
@@ -16,7 +17,7 @@ import Arkham.Cost.FieldCost
 import Arkham.Distance
 import Arkham.Enemy.Types (Field (EnemySealedChaosTokens, EnemyTokens))
 import Arkham.Event.Types (Field (..))
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Action (additionalActionCovers)
 import {-# SOURCE #-} Arkham.Helpers.Calculation
 import Arkham.Helpers.Card (extendedCardMatch, getModifiedCardCost)
@@ -24,9 +25,10 @@ import Arkham.Helpers.ChaosBag
 import Arkham.Helpers.ChaosToken (matchChaosToken)
 import {-# SOURCE #-} Arkham.Helpers.Criteria (passesCriteria)
 import Arkham.Helpers.Customization
+import Arkham.Helpers.Dreaming (canCreateDreamingCard)
 import Arkham.Helpers.GameValue
-import {-# SOURCE #-} Arkham.Helpers.Investigator ()
-import {-# SOURCE #-} Arkham.Helpers.Investigator qualified as Investigator (
+import Arkham.Helpers.Investigator ()
+import Arkham.Helpers.Investigator qualified as Investigator (
   getSpendableClueCount,
  )
 import Arkham.Helpers.Location (getLocationOf)
@@ -57,18 +59,32 @@ import Arkham.Window (Window (..), mkWhen)
 import Arkham.Window qualified as Window
 import Control.Lens (non)
 import Control.Monad.State.Strict (evalStateT, get, put)
-import Data.List qualified as List
 import Data.List.Extra (nubOrd)
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 
+{- | The additional costs that attach to performing @action@ in particular, for a card
+that deferred them until the action was known ('delayAdditionalCosts').
+
+The surcharge half goes through the shared 'Matcher.matchTarget' rather than spelling
+out 'IsAction': an ability whose designated actions are an 'OrActions' is charged at
+activation against the UNION of its branches, so Summoned Hound (1) paid Frozen in
+Fear's first-fight surcharge for an investigate (#5990). Asking per action here is what
+lets the chosen branch pay for itself -- and only 'matchTarget' sees
+'FirstOneOfPerformed'.
+-}
 getAdditionalActionCosts :: HasGame m => InvestigatorId -> Target -> Action -> m [Cost]
 getAdditionalActionCosts iid target action = do
   investigatorModifiers <- getModifiers iid
   targetModifiers <- getModifiers target
+  takenActions <- field InvestigatorActionsTaken iid
+  performedActions <- field InvestigatorActionsPerformed iid
   pure
     $ mapMaybe
       ( \case
-          AdditionalActionCostOf (IsAction action') n | action == action' -> Just (ActionCost n)
+          AdditionalActionCostOf match n
+            | Matcher.matchTarget takenActions performedActions match action ->
+                Just (ActionCost n)
           _ -> Nothing
       )
       investigatorModifiers
@@ -105,6 +121,7 @@ hasSkillTestCost = \case
   CostWhenTreachery _ x -> hasSkillTestCost x
   CostWhenTreacheryElse _ a b -> hasSkillTestCost a || hasSkillTestCost b
   CostOnlyWhen _ x -> hasSkillTestCost x
+  CostWhen _ x -> hasSkillTestCost x
   CostIfEnemy _ a b -> hasSkillTestCost a || hasSkillTestCost b
   CostIfLocation _ a b -> hasSkillTestCost a || hasSkillTestCost b
   CostIfCustomization _ a b -> hasSkillTestCost a || hasSkillTestCost b
@@ -114,6 +131,7 @@ hasSkillTestCost = \case
   AsIfAtLocationCost _ x -> hasSkillTestCost x
   NonBlankedCost x -> hasSkillTestCost x
   LabeledCost _ x -> hasSkillTestCost x
+  SourcedCost _ x -> hasSkillTestCost x
   XCost x -> hasSkillTestCost x
   OneOfDistanceCost _ x -> hasSkillTestCost x
   _ -> False
@@ -132,6 +150,27 @@ getCanAffordCost iid source actions windows' cost =
 {- | Total uses of @uType@ spendable from @assets@, including uses granted by
 other assets/events via @ProvidesUses@/@ProvidesProxyUses@ modifiers.
 -}
+
+{- | Does this cost tree carry a condition that only the game can settle?
+
+Pure, so it can gate the game-context walk in 'resolveConditionalCosts':
+practically every ability answers 'False' after a constructor match or two and never
+touches game state. Only the spine is inspected -- top level and inside 'Costs' -- because
+that is the only part the resolver rewrites. See 'hasSkillTestCost' for the same shape.
+-}
+hasConditionalCost :: Cost -> Bool
+hasConditionalCost = \case
+  CostOnlyWhen {} -> True
+  CostWhen {} -> True
+  CostWhenEnemy {} -> True
+  CostWhenTreachery {} -> True
+  CostWhenTreacheryElse {} -> True
+  CostIfEnemy {} -> True
+  CostIfLocation {} -> True
+  CostIfRemembered {} -> True
+  Costs xs -> any hasConditionalCost xs
+  _ -> False
+
 getSpendableUseCount :: HasGame m => [AssetId] -> UseType -> m Int
 getSpendableUseCount assets uType =
   flip evalStateT assets $ do
@@ -190,6 +229,8 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
                 then pure True
                 else getCanAffordCost_ iid source actions windows' canModify $ fold @[Cost] (replicate dist c)
       LabeledCost _ inner -> getCanAffordCost_ iid source actions windows' canModify inner
+      SourcedCost costSource inner ->
+        getCanAffordCost_ iid costSource actions windows' canModify inner
       ShuffleTopOfScenarioDeckIntoYourDeck n deckKey -> do
         cs <- take n <$> getScenarioDeck deckKey
         andM [pure (length cs >= n), getCanShuffleIn iid cs]
@@ -233,6 +274,13 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
           clueCount <- field fld enemy
           pure $ maybe False (clues >=) clueCount
       ChooseExtendedCardCost mtcr -> selectAny mtcr
+      -- Revealing is something the investigator does, and a card can forbid it.
+      RevealChosenCardCost mtcr -> andM [can.reveal.cards iid, selectAny mtcr]
+      {- Which card's traits these will be is not known until the cost that chooses
+         it has been paid, so there is nothing to check here. The card matcher of
+         that earlier cost is where the requirement belongs. -}
+      ChooseTraitOfChosenCardCost -> pure True
+      ChosenTraitCost _ -> pure True
       ChosenEnemyCost eid -> selectAny (Matcher.EnemyWithId eid)
       ChosenCardCost cid -> selectAny (Matcher.basic $ Matcher.CardWithId cid)
       Free -> pure True
@@ -256,6 +304,7 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
       AddFrostTokenCost n -> do
         x <- getRemainingFrostTokens
         pure $ x >= n
+      AddTokenCost n face -> canAddChaosTokenFaces n face
       AddCurseTokenCost n -> do
         x <- getRemainingCurseTokens
         if x >= n
@@ -304,6 +353,8 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
       EnemyAttackCost eid -> selectAny $ Matcher.EnemyWithId eid <> Matcher.EnemyCanAttack (Matcher.InvestigatorWithId iid)
       DrawEncounterCardsCost _n -> can.target.encounterDeck iid
       DiscardEncounterUntilFirstCost _requester _matcher -> can.target.encounterDeck iid
+      CrossOffRecordCost key n ->
+        fieldMap InvestigatorLog ((>= n) . findWithDefault 0 key . (.recordedCounts)) iid
       CostWhenEnemy mtchr c -> do
         hasEnemy <- selectAny mtchr
         if hasEnemy then getCanAffordCost_ iid source actions windows' canModify c else pure True
@@ -318,6 +369,11 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
       CostOnlyWhen cr c -> do
         ok <- passesCriteria iid Nothing source source windows' cr
         if ok then getCanAffordCost_ iid source actions windows' canModify c else pure False
+      -- Additive, unlike 'CostOnlyWhen': an unmet criterion costs nothing rather than
+      -- making the ability unpayable.
+      CostWhen cr c -> do
+        ok <- passesCriteria iid Nothing source source windows' cr
+        if ok then getCanAffordCost_ iid source actions windows' canModify c else pure True
       CostIfRemembered skey c1 c2 -> do
         ok <- remembered skey
         getCanAffordCost_ iid source actions windows' canModify $ if ok then c1 else c2
@@ -376,8 +432,9 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
       AdditionalActionsCost {} -> pure True
       AdditionalActionsCostThatReducesResourceCostBy n cost -> do
         spendableActions <- field InvestigatorRemainingActions iid
+        blockedActions <- getUnspendableActionCount iid
         let totalActions = totalActionCost cost
-        let reduction = max 0 ((spendableActions - totalActions) * n)
+        let reduction = max 0 ((spendableActions - blockedActions - totalActions) * n)
         withModifiers iid (toModifiers source [ExtraResources reduction]) do
           getCanAffordCost_ iid source actions windows' canModify cost
       RevealCost {} -> pure True
@@ -385,9 +442,11 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
         -- We need to check and make sure the costs don't try to exhaust the same thing twice
         let targets = mapMaybe (preview _ExhaustCost) xs
         let ok = length targets == length (Set.fromList targets)
-        if ok
-          then and <$> traverse (getCanAffordCost_ iid source actions windows' canModify) xs
-          else pure False
+        andM
+          [ pure ok
+          , and <$> traverse (getCanAffordCost_ iid source actions windows' canModify) xs
+          , canAffordCombinedClueCosts iid source xs
+          ]
       OrCost xs ->
         or <$> traverse (getCanAffordCost_ iid source actions windows' canModify) xs
       ExhaustCost target -> case target of
@@ -395,13 +454,30 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
           elem aid <$> select Matcher.AssetReady
         EventTarget eid ->
           elem eid <$> select Matcher.EventReady
-        _ -> error $ "Not handled " <> show target
+        EnemyTarget eid ->
+          elem eid <$> select Matcher.ReadyEnemy
+        -- "this card" is authored as a 'CardIdTarget': the one target that matches
+        -- the card in every zone. 'isTarget' already honours it, so the exhaust that
+        -- gets pushed lands -- which leaves affordability as the only half that has
+        -- to learn it.
+        CardIdTarget cid ->
+          orM
+            [ selectAny $ Matcher.AssetWithCardId cid <> Matcher.AssetReady
+            , selectAny $ Matcher.EventWithCardId cid <> Matcher.EventReady
+            , selectAny $ Matcher.EnemyWithCardId cid <> Matcher.ReadyEnemy
+            ]
+        -- A target with nothing to exhaust is an unpayable cost, not a crash: the
+        -- card builder lets an author pick any 'Target' here.
+        _ -> pure False
       ExhaustAssetCost matcher ->
         selectAny $ Matcher.replaceYouMatcher iid matcher <> Matcher.AssetReady
       ExhaustXAssetCost matcher ->
         selectAny $ Matcher.replaceYouMatcher iid matcher <> Matcher.AssetReady
       DiscardAssetCost matcher ->
         selectAny $ Matcher.replaceYouMatcher iid matcher <> Matcher.DiscardableAsset
+      -- No 'DiscardableAsset' counterpart: exiling is not leaving play by
+      -- discard, so what the matcher names is the whole of what can be paid.
+      ExileAssetCost matcher -> selectAny $ Matcher.replaceYouMatcher iid matcher
       UseCost assetMatcher uType n -> do
         assets <- select (Matcher.replaceYouMatcher iid assetMatcher)
         uses <- getSpendableUseCount assets uType
@@ -446,7 +522,8 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
             additionalActions <- field InvestigatorAdditionalActions iid
             additionalActionCount <- countM (additionalActionCovers source actions) additionalActions
             actionCount <- field InvestigatorRemainingActions iid
-            pure $ actionCount + additionalActionCount >= modifiedActionCost
+            blockedActions <- getUnspendableActionCount iid
+            pure $ max 0 (actionCount + additionalActionCount - blockedActions) >= modifiedActionCost
       AdditionalActionCost -> getCanAffordCost_ iid source actions windows' canModify (ActionCost 1)
       AssetClueCost _ aMatcher gv -> do
         totalClueCost <- getPlayerCountValue gv
@@ -471,13 +548,28 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
       DiscoveredCluesCost -> pure True
       PlaceClueOnLocationCost gv -> do
         n <- getPlayerCountValue gv
-        canParallelRex <- iid <=~> Matcher.InvestigatorIs "90078"
-        z <-
-          if canParallelRex
-            then (`div` 2) <$> getRemainingCurseTokens
-            else pure 0
-        clues <- field InvestigatorClues iid
-        pure $ (clues + z) >= n
+        placeable <- getPlaceableClueCount iid
+        pure $ placeable >= n
+      -- A hard cap, like a slot limit: at the cap the dreaming card is unplayable.
+      DreamCost _ -> canCreateDreamingCard iid
+      -- Dreams come from the token pool, which has no supply, so the only way
+      -- this is unpayable is having nowhere to put them.
+      PlaceDreamCost _ ->
+        selectAny $ Matcher.DreamingCardControlledBy (Matcher.InvestigatorWithId iid)
+      -- The same hard cap as 'DreamCost', plus the asset actually being able to
+      -- leave play: a forced flip at the cap does nothing, so it must not be
+      -- offered as something to pay.
+      FlipAssetFacedownCost assetMatcher _ ->
+        andM
+          [ canCreateDreamingCard iid
+          , selectAny $ Matcher.AssetCanLeavePlayByNormalMeans <> assetMatcher
+          ]
+      GroupPlaceClueOnLocationCost gv locationMatcher -> do
+        n <- getPlayerCountValue gv
+        let lm = Matcher.replaceYouMatcher iid locationMatcher
+        iids <- select $ Matcher.InvestigatorAt lm
+        totalPlaceable <- sum <$> traverse getPlaceableClueCount iids
+        pure $ totalPlaceable >= n
       InvestigatorPlaceClueOnLocationCost investigatorMatcher gv -> do
         n <- getPlayerCountValue gv
         -- Unaffordable when the matcher resolves to nobody, so an ability whose
@@ -585,6 +677,7 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
       DoomCost _ (AgendaMatcherTarget agendaMatcher) _ -> selectAny agendaMatcher
       DoomCost {} -> pure True -- TODO: Make better
       EnemyDoomCost _ enemyMatcher -> selectAny enemyMatcher
+      AssetDoomCost _ assetMatcher -> selectAny (Matcher.replaceYouMatcher iid assetMatcher)
       SkillIconCostMatching n skillTypes matcher -> do
         cards <- mapMaybe (preview _PlayerCard) <$> select matcher
         let countF = if null skillTypes then const True else (`member` insertSet WildIcon skillTypes)
@@ -614,6 +707,9 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
         let total = unionsWith (+) $ map (frequencies . cdSkills . toCardDef) cards
         let wildCount = total ^. at #wild . non 0
         pure $ foldr (\x y -> y || x + wildCount >= n) False $ toList $ deleteMap #wild total
+      CalculatedDiscardCombinedCost calc -> do
+        n <- calculate (Matcher.replaceYouMatcher iid calc)
+        getCanAffordCost_ iid source actions windows' canModify (DiscardCombinedCost n)
       DiscardCombinedCost n -> do
         handCards <-
           mapMaybe (preview _PlayerCard)
@@ -654,6 +750,12 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
         tokens <- scenarioFieldMap ScenarioChaosBag chaosBagChaosTokens
         (>= n) <$> countM (\token -> matchChaosToken iid token tokenMatcher) tokens
       SealChaosTokenCost _ -> pure True
+      SealOnInvestigatorCost tokenMatcher -> do
+        tokens <- scenarioFieldMap ScenarioChaosBag chaosBagChaosTokens
+        anyM (\token -> matchChaosToken iid token tokenMatcher) tokens
+      SealChaosTokenOnInvestigatorCost _ -> pure True
+      RevealChaosTokensCost _ _ -> pure True
+      FindEncounterCardCost {} -> can.target.encounterDeck iid
       ReleaseChaosTokensCost n tokenMatcher -> do
         case tokenMatcher of
           Matcher.SealedOnAsset assetMatcher tokenMatcher' -> do
@@ -688,6 +790,7 @@ getCanAffordCost_ !iid !(toSource -> source) !actions !windows' !canModify cost_
       ReturnChaosTokensToPoolCost n matcher -> do
         (>= n) <$> selectCount matcher
       ReturnChaosTokenToPoolCost _ -> pure True
+      ReturnChosenChaosTokensToPoolCost -> pure True
       FieldResourceCost (FieldCost mtchr fld) -> do
         ns <- selectFields fld mtchr
         resources <- getSpendableResources iid
@@ -718,21 +821,85 @@ getSpendableResources iid = do
   pooledResources <- sum <$> traverse (field AssetResources) [aid | AsIfResourcePool aid <- mods]
   fieldMap InvestigatorResources (+ (pooledResources + extraResources)) iid
 
+-- Separate clue costs must not count the same clues twice. Payer pools may
+-- overlap without being identical (Rear Corridors restricts its printed cost
+-- to Side Building, while The Boundary's surcharge can be paid anywhere).
+-- Each subset of demands must fit within the union of its eligible payers;
+-- checking only the grand total would miss a shortage in a restricted pool.
+canAffordCombinedClueCosts :: HasGame m => InvestigatorId -> Source -> [Cost] -> m Bool
+canAffordCombinedClueCosts iid source costs
+  | sum (map clueCostCount costs) < 2 = pure True
+  | otherwise = do
+      demands <- concat <$> traverse (clueDemands source) costs
+      let pools = Map.toList $ Map.fromListWith (+) demands
+      allM canPay $ filter (not . null) $ subsequences pools
+ where
+  clueCostCount :: Cost -> Int
+  clueCostCount = \case
+    Costs xs -> sum $ map clueCostCount xs
+    CostToEnterUnrevealed c -> clueCostCount c
+    NonBlankedCost c -> clueCostCount c
+    LabeledCost _ c -> clueCostCount c
+    SourcedCost _ c -> clueCostCount c
+    ClueCost {} -> 1
+    GroupClueCost {} -> 1
+    _ -> 0
+
+  canPay demands = do
+    available <- getSpendableClueCount $ Set.toList $ foldMap fst demands
+    pure $ available >= sum (map snd demands)
+
+  clueDemands s = \case
+    Costs xs -> concat <$> traverse (clueDemands s) xs
+    CostToEnterUnrevealed c -> clueDemands s c
+    NonBlankedCost c -> do
+      blank <- hasModifier (sourceToTarget s) Blank
+      if blank then pure [] else clueDemands s c
+    LabeledCost _ c -> clueDemands s c
+    SourcedCost s' c -> clueDemands s' c
+    ClueCost value -> do
+      n <- getPlayerCountValue value
+      pure [(Set.singleton iid, n)]
+    GroupClueCost value matcher -> do
+      n <- getPlayerCountValue value
+      payers <- select $ Matcher.InvestigatorAt $ Matcher.replaceYouMatcher iid matcher
+      pure [(Set.fromList payers, n)]
+    _ -> pure []
+
 getSpendableClueCount :: HasGame m => [InvestigatorId] -> m Int
 getSpendableClueCount investigatorIds =
   getSum <$> foldMapM (fmap Sum . Investigator.getSpendableClueCount) investigatorIds
 
+getSpendableClueCountOf :: HasGame m => Matcher.InvestigatorMatcher -> m Int
+getSpendableClueCountOf = select >=> getSpendableClueCount
+
+{- | How many clues this investigator can put on a location to pay a cost.
+
+Placing is not spending, so this is the clue pool itself rather than
+'getSpendableClueCount'. Parallel Rex turns 2 curse tokens into 1 placed clue at
+the @WouldPlaceClueOnLocation@ window, so he can pay past his pool.
+
+Shared by 'PlaceClueOnLocationCost' and 'GroupPlaceClueOnLocationCost' so the
+group cost counts a contributor exactly as the single cost counts a payer.
+-}
+getPlaceableClueCount :: HasGame m => InvestigatorId -> m Int
+getPlaceableClueCount iid = do
+  canParallelRex <- iid <=~> Matcher.InvestigatorIs "90078"
+  z <- if canParallelRex then (`div` 2) <$> getRemainingCurseTokens else pure 0
+  fieldMap InvestigatorClues (+ z) iid
+
+{- | The same 'Matcher.matchTarget' payment uses in
+'Arkham.ActiveCost.getActionCostSurcharges', so what is charged and what is checked
+for affordability cannot drift. Spelling out only 'IsAction' and
+'FirstOneOfPerformed' here left 'AnyActionTarget' unmatched, so Artificial Gravity
+Malfunction's surcharge was invisible until payment and a move was offered with one
+action left (#5895).
+-}
 applyActionCostModifier :: [[Action]] -> [[Action]] -> [Action] -> ModifierType -> Int -> Int
-applyActionCostModifier _ _ actions (ActionCostOf (IsAction action') m) n
-  | action' `elem` actions = n + m
-applyActionCostModifier _ performedActions actions (ActionCostOf (FirstOneOfPerformed as) m) n
-  | notNull (actions `List.intersect` as) && all (\a -> all (notElem a) performedActions) as =
-      n + m
-applyActionCostModifier _ _ actions (AdditionalActionCostOf (IsAction action') m) n
-  | action' `elem` actions = n + m
-applyActionCostModifier _ performedActions actions (AdditionalActionCostOf (FirstOneOfPerformed as) m) n
-  | notNull (actions `List.intersect` as) && all (\a -> all (notElem a) performedActions) as =
-      n + m
+applyActionCostModifier takenActions performedActions actions (ActionCostOf match m) n
+  | any (Matcher.matchTarget takenActions performedActions match) actions = n + m
+applyActionCostModifier takenActions performedActions actions (AdditionalActionCostOf match m) n
+  | any (Matcher.matchTarget takenActions performedActions match) actions = n + m
 applyActionCostModifier _ _ _ (ActionCostModifier m) n = n + m
 applyActionCostModifier _ _ _ _ n = n
 
@@ -740,3 +907,61 @@ payEffectCost
   :: (Sourceable source, HasCardCode source, ReverseQueue m)
   => InvestigatorId -> source -> Cost -> m ()
 payEffectCost _iid source cost = push $ Msg.PayForAbility (abilityEffect source [] cost) []
+
+{- | Cancelling or ignoring any part of a cost means the cost was not paid, so
+the ability whose cost it was does not resolve its effect. What was already paid
+stays paid -- Idle Hands is still discarded when Deny Existence takes away the 2
+damage, you just do not get the additional action.
+
+Cost payments run under a 'PaymentSource' wrapper naming the active cost that is
+paying (see 'Arkham.ActiveCost.payCost'), which is what lets a "would take
+damage" window be traced back to the cost it belongs to. Anything else is not a
+cost payment and is left alone.
+-}
+cancelCostPaymentFrom :: (HasGame m, HasQueue Msg.Message m) => Source -> m ()
+cancelCostPaymentFrom = \case
+  PaymentSource s -> do
+    costs <- getActiveCosts
+    for_ (find ((== s) . activeCostSource) costs) $ push . Msg.CancelCostPayment . activeCostId
+  _ -> pure ()
+
+{- | Settle the conditions in a cost tree so the client is shown the cost that will
+actually be paid.
+
+The client cannot evaluate a 'Criterion' or a matcher, so a conditional cost is invisible
+to it: Call of the Sea's @ActionCost 1 <> CostOnlyWhen youAreADeepOne (ActionCost 1)@ drew
+one action arrow for a Deep One investigator who owes two. Rebuilding each branch with
+'<>' melds what survives -- @ActionCost 1 <> ActionCost 1@ is @ActionCost 2@ via 'Cost''s
+own 'Semigroup' -- so the arrows come out right with no client change.
+
+Only the spine is walked. 'OrCost', 'OptionalCost', 'UpTo' and friends stand for a choice
+or an amount the player makes at payment time, and collapsing one here would decide it for
+them (Tommy Muldoon (2) offers a conditional resource cost *or* discarding a Firearm).
+'CostIfCustomization' is left alone too: it needs the source's customizations, which this
+walk does not carry.
+
+Gate every call on the pure 'hasConditionalCost' -- see its note.
+-}
+resolveConditionalCosts
+  :: (HasGame m, Sourceable source) => InvestigatorId -> source -> [Window] -> Cost -> m Cost
+resolveConditionalCosts iid (toSource -> source) ws = go
+ where
+  go = \case
+    Costs xs -> mconcat <$> traverse go xs
+    -- An unmet 'CostOnlyWhen' makes the ability unaffordable rather than free
+    -- ('getCanAffordCost_'), so on an ability the player has been offered this is
+    -- always met. Asked rather than assumed, because this helper does not know
+    -- whether the caller filtered first.
+    CostOnlyWhen cr c -> do
+      ok <- passesCriteria iid Nothing source source ws cr
+      if ok then go c else pure Free
+    CostWhen cr c -> do
+      ok <- passesCriteria iid Nothing source source ws cr
+      if ok then go c else pure Free
+    CostWhenEnemy m c -> selectAny m >>= \ok -> if ok then go c else pure Free
+    CostWhenTreachery m c -> selectAny m >>= \ok -> if ok then go c else pure Free
+    CostWhenTreacheryElse m c1 c2 -> selectAny m >>= \ok -> go (if ok then c1 else c2)
+    CostIfEnemy m c1 c2 -> selectAny m >>= \ok -> go (if ok then c1 else c2)
+    CostIfLocation m c1 c2 -> selectAny m >>= \ok -> go (if ok then c1 else c2)
+    CostIfRemembered k c1 c2 -> remembered k >>= \ok -> go (if ok then c1 else c2)
+    c -> pure c

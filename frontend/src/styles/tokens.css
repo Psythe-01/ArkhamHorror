@@ -3,10 +3,38 @@
 
   --nav-height: 36px;
 
+  /* The modifier pip's hit area. It is centred ON a card's corner, so half of
+     it hangs outside the card -- any clipping ancestor has to reserve
+     --modifier-pip-overhang or the top row of a board loses its pips.
+     Sized for a thumb by default; a precise pointer gets a smaller target. */
+  /* A stat digit that is not its printed value. Gold rather than the skill's
+     own white, chosen to clear 3:1 on ALL FOUR stat pills (worst is willpower
+     at 3.22) while staying obviously distinct from an unmodified digit. */
+  --stat-modified: #ffdd6b;
+
+  --modifier-pip-size: 30px;
+  --modifier-pip-overhang: calc(var(--modifier-pip-size) / 2);
+
+  @media (pointer: fine) {
+    --modifier-pip-size: 20px;
+  }
+
+  @media (max-width: 800px) {
+    --modifier-pip-size: 32px;
+  }
+
   --willpower: #2c7fc0;
   --intellect: #7c3c85;
   --combat: #ae4236;
   --agility: #14854d;
+
+  /* Dark fills for a button that IS a skill: the base token is too bright to
+     sit behind the light button text. The first three are what the skill-test
+     buttons already used; the intellect is its base token at the same depth. */
+  --willpower-dark: #00008b;
+  --intellect-dark: #3e1e43;
+  --combat-dark: #8b0000;
+  --agility-dark: #004d00;
 
   --willpower-light: #C5DEF2;
   --intellect-light: #EAD5EC;
@@ -14,6 +42,12 @@
   --agility-light: #8CEEBD;
 
   --important: rgba(212, 165, 10, 0.9);
+
+  /* The dropdown marker. Drawn here rather than left to the browser so that a
+     native select and a custom picker button show the same shape: the browser's
+     own is a chevron on some platforms and a triangle on others. */
+  --select-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M0 0h10L5 6z' fill='%239ca3af'/%3E%3C/svg%3E");
+  --select-caret-size: 9px 6px;
 
   --wild: #8a7d5a;
   --guardian: #5cb4fd;
@@ -45,6 +79,8 @@
 
   --blessed: #6a5720;
   --cursed: #270F31;
+  --blood: #2d2d2d;
+  --blood-red: #B53330;
   --frost: #39394C;
   --auto-fail: #4A1216;
   --elder-sign: #4A6973;
@@ -61,6 +97,16 @@
   --box-background: #353b49;
   --box-border: #434c5e;
 
+  /* How a finished game reads. The -finished pair is the grey a finished row
+     settles to; the outcome pair tints it by verdict, and the -dark variants are
+     the solid fills behind the game-over headline. */
+  --box-background-finished: #3b3b3b;
+  --box-border-finished: #4c4c4c;
+  --outcome-won: #4ade80;
+  --outcome-lost: #f87171;
+  --outcome-won-dark: #1c522c;
+  --outcome-lost-dark: #5e1818;
+
   --title: #cecece;
   --green-title: #38615F;
   --text: white;
@@ -72,6 +118,11 @@
 
   --button-1: #6E8640;
   --button-1-highlight: #5a6e34;
+
+  /* The same green stepped back toward the background, for chrome that should
+     read as selected without competing with a primary button next to it. */
+  --button-1-muted: color-mix(in srgb, var(--button-1) 45%, var(--background-dark));
+  --button-1-muted-highlight: color-mix(in srgb, var(--button-1) 60%, var(--background-dark));
 
   --button-2: #532e61;
   --button-2-highlight: #4d2b61;
@@ -104,6 +155,18 @@
   --card-token-width: 25px;
 
   --teal: #66C8D6;
+}
+
+/* Auto-scaled cards, off unless `arkhamAutoScaleCards` is set. The caps above
+   stop a card growing past a ~1600px-wide viewport, which leaves a large
+   monitor mostly empty; this lets the same formula keep going. Upward only --
+   below that crossover the uncapped formula IS the default. The vh term is the
+   vw one restated for 16:9 (2.5 * 16/9 = 4.444), so a 16:9 screen gets the
+   full width-driven size while a short or ultrawide one is held back by its
+   height instead of growing cards taller than the board. */
+:root.arkham-auto-scale-cards {
+  --card-width: min(calc(2.5vw + 20px), max(60px, calc(4.444vh + 20px)));
+  --card-height: min(calc(3.545vw + 28.36px), max(85.08px, calc(6.302vh + 28.36px)));
 }
 
 @property --glow-rotation {

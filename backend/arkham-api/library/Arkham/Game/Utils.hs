@@ -14,27 +14,36 @@ import Arkham.Classes.Query (select, (<=~>))
 import Arkham.Cost qualified as Cost
 import Arkham.Effect.Types (Effect)
 import Arkham.Enemy.Types (Enemy, Field (EnemyRemainingHealth))
+import Arkham.EnemyLocation.EnemyProxy (toEnemyLocationEnemyProxy)
+import Arkham.EnemyLocation.Proxy (toEnemyLocationProxy)
 import Arkham.Entities
 import Arkham.Event.Types (Event)
 import Arkham.Game.Base
+import Arkham.Game.Outcome
+import Arkham.Game.State
 import Arkham.Helpers.Action (getActionCost)
 import Arkham.Helpers.Calculation
 import Arkham.Helpers.Card
+import Arkham.Helpers.Dreaming (dreamingValueWith)
 import Arkham.Helpers.Investigator (getMaybeLocation)
 import Arkham.Helpers.Modifiers
 import Arkham.Id
 import Arkham.Investigator (promoInvestigators)
-import Arkham.Investigator.Types (Field (..), Investigator, investigatorResources)
+import Arkham.Investigator.Types (
+  Field (..),
+  Investigator,
+  InvestigatorAttrs,
+  investigatorResources,
+ )
 import Arkham.Keyword (Sealing (..))
 import Arkham.Keyword qualified as Keyword
-import Arkham.EnemyLocation.EnemyProxy (toEnemyLocationEnemyProxy)
-import Arkham.EnemyLocation.Proxy (toEnemyLocationProxy)
 import Arkham.Location.Types (Location)
 import Arkham.Matcher.Target (matchTarget)
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.Scenario.Types hiding (scenario)
 import Arkham.Skill.Types (Skill)
+import Arkham.Source
 import Arkham.Story.Types (Story)
 import Arkham.Target
 import Arkham.Treachery.Types (Treachery)
@@ -42,6 +51,16 @@ import Arkham.Window (Window)
 import Control.Lens (each)
 import Data.List.Extra (nubOrd)
 import Data.Text qualified as T
+
+{- | Card ids that already have an entity somewhere in @e@, so a preload does not
+load a second copy of the same card.
+-}
+loadedCardIds :: Entities -> Set CardId
+loadedCardIds e =
+  setFromList
+    $ [(toAttrs s).cardId | s <- toList (e ^. skillsL)]
+    <> [(toAttrs x).cardId | x <- toList (e ^. eventsL)]
+    <> [(toAttrs x).cardId | x <- toList (e ^. assetsL)]
 
 newtype MissingEntity = MissingEntity Text
   deriving stock Show
@@ -74,6 +93,7 @@ getEventMaybe eid = do
     $ preview (entitiesL . eventsL . ix eid) g
     <|> preview (inSearchEntitiesL . eventsL . ix eid) g
     <|> preview (inHandEntitiesL . each . eventsL . ix eid) g
+    <|> preview (committedEntitiesL . each . eventsL . ix eid) g
     <|> getInDiscardEntity eventsL eid g
     <|> getRemovedEntity eventsL eid g
 
@@ -122,6 +142,7 @@ maybeTreachery tid = do
   pure
     $ preview (entitiesL . treacheriesL . ix tid) g
     <|> preview (inHandEntitiesL . each . treacheriesL . ix tid) g
+    <|> preview (committedEntitiesL . each . treacheriesL . ix tid) g
     <|> preview (inSearchEntitiesL . treacheriesL . ix tid) g
     <|> getInDiscardEntity treacheriesL tid g
     <|> getRemovedEntity treacheriesL tid g
@@ -143,8 +164,14 @@ maybeAsset aid = do
   pure
     $ preview (entitiesL . assetsL . ix aid) g
     <|> preview (inHandEntitiesL . each . assetsL . ix aid) g
+    <|> preview (committedEntitiesL . each . assetsL . ix aid) g
     <|> getInDiscardEntity assetsL aid g
     <|> getRemovedEntity assetsL aid g
+    -- Last resort: a leave-play window can surface an asset that has already been
+    -- swept out of every live map (see `getAssetsMatching`). Anything that then
+    -- projects a field off that id -- `selectAgg` totalling doom, say -- has to
+    -- find something rather than throw MissingEntity. #5518
+    <|> preview (tombstonesL . assetsL . ix aid) g
 
 getEffect :: (HasCallStack, HasGame m) => EffectId -> m Effect
 getEffect effectId = fromMaybe (throw missingEffect) <$> maybeEffect effectId
@@ -166,6 +193,7 @@ createActiveCostForAdditionalCardCosts
   -> m (Maybe ActiveCost)
 createActiveCostForAdditionalCardCosts iid card = do
   acId <- getRandom
+  initiationTick <- gameWindowTick <$> getGame
   mods <- getModifiers (CardIdTarget $ toCardId card)
   let
     additionalCosts = flip mapMaybe mods $ \case
@@ -193,6 +221,7 @@ createActiveCostForAdditionalCardCosts iid card = do
             , activeCostPayments = Cost.NoPayment
             , activeCostTarget = ForCost card
             , activeCostWindows = []
+            , activeCostInitiationTick = Just initiationTick
             , activeCostInvestigator = iid
             , activeCostSealedChaosTokens = []
             , activeCostCancelled = False
@@ -230,6 +259,7 @@ maybeSkill sid = do
     <|> getInDiscardEntity skillsL sid g
     <|> getRemovedEntity skillsL sid g
     <|> preview (inHandEntitiesL . each . skillsL . ix sid) g
+    <|> preview (committedEntitiesL . each . skillsL . ix sid) g
     <|> preview (inSearchEntitiesL . skillsL . ix sid) g
 
 getStory :: (HasCallStack, HasGame m) => StoryId -> m Story
@@ -281,34 +311,51 @@ getCostForCard iid card isPlayAction = do
             Keyword.Seal sealing -> sealingToCost sealing
             _ -> Nothing
 
-      resourceCost <- case mResources of
-        Nothing -> pure Cost.UnpayableCost
-        Just resources -> case cdCost (toCardDef card) of
-          Just (AnyMatchingCardCost ecMatcher) -> do
-            cards <- select ecMatcher
-            pure $ case nubOrd (map (Cost.ResourceCost . getCost) cards) of
-              [x] -> x
-              xs -> Cost.OrCost xs
-          Just (MatchingEnemyFieldCost enemyMatcher enemyCostField) -> do
-            enemies <- select enemyMatcher
-            let enemyField = case enemyCostField of
-                  EnemyRemainingHealthField -> EnemyRemainingHealth
-            values <- mapMaybeM (field enemyField) enemies
-            pure $ Cost.OrCost $ map Cost.ResourceCost $ nubOrd values
-          _ ->
-            pure
-              $ if isDynamic card
-                then
+      {- A dreaming card REPLACES its resource cost, never appends to it: a
+      dreaming card has @cdCost = Nothing@, whose resource cost is
+      'UnpayableCost', and 'getCanAffordCost_'s 'Costs' branch is a conjunction,
+      so appending would make it unaffordable forever. -}
+      resourceCost <- case dreamingValueWith cardMods card of
+        Just dreams -> pure $ Cost.DreamCost dreams
+        Nothing -> case mResources of
+          Nothing -> pure Cost.UnpayableCost
+          Just resources -> case cdCost (toCardDef card) of
+            Just (AnyMatchingCardCost ecMatcher) -> do
+              cards <- select ecMatcher
+              pure $ case nubOrd (map (Cost.ResourceCost . getCost) cards) of
+                [x] -> x
+                xs -> Cost.OrCost xs
+            Just (MatchingEnemyFieldCost enemyMatcher enemyCostField) -> do
+              enemies <- select enemyMatcher
+              let enemyField = case enemyCostField of
+                    EnemyRemainingHealthField -> EnemyRemainingHealth
+              values <- mapMaybeM (field enemyField) enemies
+              pure $ Cost.OrCost $ map Cost.ResourceCost $ nubOrd values
+            _
+              | isDynamic card -> do
+                  -- a reduction past zero is credited to X when the cost is paid, so the player
+                  -- should not be offered resources to spend on it as well
+                  ucost <- fromMaybe 0 <$> getUnboundedModifiedCardCost iid card
+                  let discount = max 0 (negate ucost)
+                  let availableForX = max 0 (investigatorResources (toAttrs investigator') - resources)
                   let
-                    availableForX = max 0 (investigatorResources (toAttrs investigator') - resources)
                     dynamicPart = case maxDynamic card of
                       Nothing -> Cost.UpTo (Fixed availableForX) (Cost.ResourceCost 1)
-                      Just c -> Cost.UpTo (MaxCalculation c (Fixed availableForX)) (Cost.ResourceCost 1)
-                  in
-                    if resources == 0
+                      -- NB. MaxCalculation is min and MinCalculation is max, so this is
+                      -- min (max 0 (cap - discount)) availableForX
+                      Just c ->
+                        Cost.UpTo
+                          ( MaxCalculation
+                              (MinCalculation (Fixed 0) (SubtractCalculation c (Fixed discount)))
+                              (Fixed availableForX)
+                          )
+                          (Cost.ResourceCost 1)
+                  -- keep a resource cost around when discounted so the discount still gets credited
+                  pure
+                    $ if resources == 0 && discount == 0
                       then dynamicPart
                       else Cost.ResourceCost resources <> dynamicPart
-                else if resources == 0 then Cost.Free else Cost.ResourceCost resources
+            _ -> pure $ if resources == 0 then Cost.Free else Cost.ResourceCost resources
 
       investigateCosts <- runDefaultMaybeT [] do
         guard isInvestigate
@@ -366,6 +413,7 @@ createActiveCostForCard
   -> m ActiveCost
 createActiveCostForCard iid card isPlayAction windows' = do
   acId <- getRandom
+  initiationTick <- gameWindowTick <$> getGame
   cost <- getCostForCard iid card isPlayAction
   pure
     ActiveCost
@@ -374,6 +422,7 @@ createActiveCostForCard iid card isPlayAction windows' = do
       , activeCostPayments = Cost.NoPayment
       , activeCostTarget = ForCard isPlayAction card
       , activeCostWindows = windows'
+      , activeCostInitiationTick = Just initiationTick
       , activeCostInvestigator = iid
       , activeCostSealedChaosTokens = []
       , activeCostCancelled = False
@@ -406,6 +455,52 @@ maybeEnemyLocation lid = do
   g <- getGame
   pure $ EnemyLocationId . toId <$> preview (entitiesL . enemyLocationsL . ix lid) g
 
+{- | Will any entity still claim a 'UseAbility' for this source? Each entity runner's
+@UseAbility _ ab _ | isSource a ab.source@ arm is the ONLY converter to
+@Do (UseAbility ...)@, so an ability whose source has left every map the dispatch reaches
+is silently swallowed -- and a materialised initiation holding it is then re-offered
+forever, because neither the recorded use nor 'releaseInitiationEffects' can mark it done
+(#5761). Anything not entity-backed answers True, so nothing else changes.
+
+The kinds the ResolvedAbility sweep parks (events, treacheries -- Caught in the Crossfire
+discards itself on its first resolution, #5743) go through the @maybe*@ lookups, which
+already consult 'actionRemovedEntitiesL' and the in-hand/in-discard/in-search maps, so
+they keep answering True. Acts, agendas, stories, concealed cards and scarlet keys have no
+such lookup -- theirs are @entitiesL@-only even though 'Arkham.Entities' does fan the
+message over the removed map -- so they are checked against both here.
+-}
+sourceCanClaimUseAbility :: HasGame m => Source -> m Bool
+sourceCanClaimUseAbility = \case
+  AbilitySource s _ -> sourceCanClaimUseAbility s
+  UseAbilitySource _ s _ -> sourceCanClaimUseAbility s
+  PaymentSource s -> sourceCanClaimUseAbility s
+  IndexedSource _ s -> sourceCanClaimUseAbility s
+  -- the runners compare against ProxySource's ORIGINAL source (`isProxySource`)
+  ProxySource _ s -> sourceCanClaimUseAbility s
+  BothSource s1 s2 -> orM [sourceCanClaimUseAbility s1, sourceCanClaimUseAbility s2]
+  AssetSource aid -> isJust <$> maybeAsset aid
+  EventSource eid -> isJust <$> getEventMaybe eid
+  TreacherySource tid -> isJust <$> maybeTreachery tid
+  SkillSource sid -> isJust <$> maybeSkill sid
+  EnemySource eid -> isJust <$> maybeEnemy eid
+  LocationSource lid -> isJust <$> maybeLocation lid
+  EffectSource eid -> isJust <$> maybeEffect eid
+  InvestigatorSource iid -> isJust <$> getInvestigatorMaybe iid
+  ActSource aid -> livesIn actsL aid
+  AgendaSource aid ->
+    orM [livesIn agendasL aid, livesIn actsL (coerce aid :: ActId)]
+  StorySource sid -> livesIn storiesL sid
+  ConcealedCardSource cid -> livesIn concealedL cid
+  ScarletKeySource kid -> livesIn scarletKeysL kid
+  _ -> pure True
+ where
+  livesIn
+    :: (HasGame m, entityId ~ EntityId entity, Ord entityId)
+    => Lens' Entities (EntityMap entity) -> entityId -> m Bool
+  livesIn l eid = do
+    g <- getGame
+    pure $ isJust (preview (entitiesL . l . ix eid) g) || isJust (getRemovedEntity l eid g)
+
 modeScenario :: GameMode -> Maybe Scenario
 modeScenario = \case
   That s -> Just s
@@ -423,6 +518,32 @@ getScenario = modeScenario . view modeL <$> getGame
 
 getCampaign :: HasGame m => m (Maybe Campaign)
 getCampaign = modeCampaign . view modeL <$> getGame
+
+{- | A finished game's outcome: the one it recorded, or, failing that, one
+reconstructed from what it left behind.
+
+Games that finished before outcomes were recorded have nothing stored, and there
+are a lot of them, so rather than rewrite the hottest column of the largest table
+to backfill a heuristic, the heuristic runs on read. An inferred outcome says so
+('Arkham.Game.Outcome.Inferred'), and a recorded one always wins.
+-}
+gameOutcomeOf :: Game -> Maybe GameOutcome
+gameOutcomeOf g
+  | gameGameState g /= IsOver = Nothing
+  | otherwise = gameOutcome g <|> inferred
+ where
+  ending = gameLastResolution g
+  withEnding o = o {outcomeEnding = ending <|> outcomeEnding o}
+  inferred = case modeCampaign (gameMode g) of
+    Just c ->
+      let attrs = toAttrs c
+       in withEnding
+            <$> inferCampaignOutcome
+              (campaignId attrs)
+              (campaignStep attrs)
+              (campaignCompletedSteps attrs)
+              (campaignResolutions attrs)
+    Nothing -> standaloneOutcome <$> ending
 
 setScenario :: Scenario -> GameMode -> GameMode
 setScenario c (This a) = These a c
@@ -460,3 +581,9 @@ gameAssets = entitiesAssets . gameEntities
 
 gameTreacheries :: Game -> EntityMap Treachery
 gameTreacheries = entitiesTreacheries . gameEntities
+
+withInvestigatorEdit
+  :: HasGame m => InvestigatorId -> (InvestigatorAttrs -> InvestigatorAttrs) -> ReaderT Game m a -> m a
+withInvestigatorEdit iid f body = do
+  game <- getGame
+  runReaderT body $ game & entitiesL . investigatorsL . ix iid %~ overAttrs f

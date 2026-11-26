@@ -5,10 +5,11 @@ import Arkham.Action.Additional
 import Arkham.Capability
 import Arkham.Card
 import {-# SOURCE #-} Arkham.Game ()
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers.Cost (getCanAffordCost)
 import Arkham.Helpers.Modifiers (ModifierType (..), modifySelf, withModifiersOf)
 import Arkham.Helpers.Playable (getPlayableCardsMatch)
+import Arkham.History
 import Arkham.Id
 import Arkham.Investigator.Cards qualified as Cards
 import Arkham.Investigator.Import.Lifted
@@ -43,15 +44,26 @@ instance HasModifiersFor BobJenkins where
 
 instance HasAbilities BobJenkins where
   getAbilities (BobJenkins attrs) =
-    [ selfAbility
-        attrs
-        1
-        (PlayableCardExists (UnpaidCost NoAction) matchCards)
-        (ActionAbility mempty Nothing mempty)
+    -- The action Bob takes is the *play*, not an activation, so the card chosen below
+    -- decides the attack of opportunity (see PlayProvokesAttacksOfOpportunity).
+    [ noAOO
+        $ selfAbility
+          attrs
+          1
+          (PlayableCardExists (UnpaidCost NoAction) matchCards)
+          (ActionAbility mempty Nothing mempty)
     | BobJenkinsAction `notElem` map additionalActionType attrs.usedAdditionalActions
     ]
    where
-    matchCards = basic (#asset <> #item) <> InHandOf ForPlay (affectsColocatedMatch You)
+    matchCards =
+      basic ((#asset <> #item) <> notOthersSignature attrs.id)
+        <> InHandOf ForPlay (affectsColocatedMatch You)
+
+-- An investigator cannot play another investigator's signature cards (FAQ
+-- "Definitions and Terms"), even playing it under their control. Same guard as
+-- Wooden Sledge and Black Market (2).
+notOthersSignature :: InvestigatorId -> CardMatcher
+notOthersSignature iid = oneOf [NotCard SignatureCard, CardOwnedBy iid]
 
 bobJenkinsAction :: Sourceable source => source -> AdditionalAction
 bobJenkinsAction source = AdditionalAction "Bob Jenkins" (toSource source) BobJenkinsAction
@@ -65,13 +77,23 @@ instance HasChaosTokenValue BobJenkins where
 instance RunMessage BobJenkins where
   runMessage msg i@(BobJenkins attrs) = runQueueT $ case msg of
     UseThisAbility iid (isSource attrs -> True) 1 -> do
+      -- Bob's additional action is consumed here instead of through
+      -- SpendActions (BobJenkinsAction is excluded from
+      -- additionalActionCovers), so the spend is recorded by hand or
+      -- HistoryActionsSpent under-counts the turn.
+      updateHistory iid (HistoryItem HistoryActionsSpent 1)
       let windows' = defaultWindows iid
+      -- The ability source, not plain `attrs`: enumerating a teammate's hand
+      -- asks about them, so Playable needs to know Bob is the one playing to
+      -- read the play prohibitions off him and not off them (#5957).
+      let bobSource = attrs.ability 1
+      let items = card_ $ (#asset <> #item) <> notOthersSignature iid
       investigators <- select (affectsColocated iid)
       playableCards <- concatForM investigators \iid' -> do
         if iid == iid'
           then getPlayableCardsMatch attrs iid (UnpaidCost NoAction) windows' (card_ $ #asset <> #item)
           else withModifiersOf iid attrs [CanSpendResourcesOnCardFromInvestigator (be iid') (#asset <> #item)] do
-            cards <- getPlayableCardsMatch attrs iid' (UnpaidCost NoAction) windows' (card_ $ #asset <> #item)
+            cards <- getPlayableCardsMatch bobSource iid' (UnpaidCost NoAction) windows' items
             -- Bob may share the *resource* cost of a teammate's Item (his
             -- ability only allows resources), but any additional cost is paid
             -- by Bob, the investigator actually playing the card. Exclude cards
@@ -97,6 +119,7 @@ instance RunMessage BobJenkins where
           $ CanSpendResourcesOnCardFromInvestigator (be iid) AnyCard
         cardResolutionModifier c (attrs.ability 1) attrs (PlayableCardOf owner c)
         cardResolutionModifier c (attrs.ability 1) c.id (PlaySource $ attrs.ability 1)
+        cardResolutionModifier c (attrs.ability 1) c.id PlayProvokesAttacksOfOpportunity
         playCardPayingCost iid c
       pure i
     ForInvestigators _ ResetGame -> BobJenkins <$> liftRunMessage msg (attrs & setMeta Null)
@@ -108,6 +131,11 @@ instance RunMessage BobJenkins where
           handCards <- map toCardId . filterCards (card_ $ #asset <> #item) <$> field InvestigatorHand iid
           pure $ Map.insert iid handCards revealedCards'
 
-      iids <- select $ affectsOthersKnown attrs.id $ colocatedWith attrs.id <> not_ (be attrs.id) <> can.reveal.cards
+      iids <-
+        select
+          $ affectsOthersKnown attrs.id
+          $ colocatedWith attrs.id
+          <> not_ (be attrs.id)
+          <> can.reveal.cards
       revealedCards' <- foldM addCards revealedCards iids
       BobJenkins <$> liftRunMessage msg (attrs & setMeta (object ["revealedCards" .= revealedCards']))

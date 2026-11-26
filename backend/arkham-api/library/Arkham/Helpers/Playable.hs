@@ -19,17 +19,20 @@ import Arkham.Helpers.Card (
  )
 import Arkham.Helpers.Cost (getCanAffordCost, getCanAffordCost_, getSpendableResources)
 import Arkham.Helpers.Criteria (passesCriteria)
+import Arkham.Helpers.Customization (customizedSlots)
+import Arkham.Helpers.Dreaming (canCreateDreamingCard, dreamingValueWith)
 import Arkham.Helpers.Game (withDepthGuard)
 import Arkham.Helpers.Investigator (getAsIfInHandCards)
 import Arkham.Helpers.Location (getLocationOf)
 import Arkham.Helpers.Modifiers (
+  getFullModifiers,
   getModifiers,
   hasModifier,
   toModifiers,
   withModifiers,
   withModifiersOf,
  )
-import Arkham.Helpers.Query (getInvestigators)
+import Arkham.Helpers.Query (getActiveInvestigatorId, getInvestigators)
 import Arkham.Helpers.Slot
 import Arkham.Id
 import Arkham.Investigator.Types (Field (..), Investigator, InvestigatorAttrs (..))
@@ -208,19 +211,39 @@ getIsPlayableWithResources'
   costStatus
   windows'
   c@(PlayerCard _) = do
-    if c.kind `elem` [PlayerTreacheryType, PlayerEnemyType]
-      then pure False
-      else do
-        ignoreContexts <- hasModifier iid IgnorePlayableModifierContexts
-        contexts :: [(CardMatcher, [ModifierType])] <-
-          concat . mapMaybe (preview _PlayableModifierContexts) <$> getModifiers iid
-        base <- go
-        others <-
-          traverse
-            (\(matcher, ctx) -> (cardMatch c matcher &&) <$> withModifiers iid (toModifiers iid ctx) go)
-            (if ignoreContexts then [] else contexts)
-        pure $ or (base : others)
+    -- This asks "can iid play c", but the matcher language answers relative to
+    -- the game's active investigator: You/NotYou (Game.hs) and the
+    -- {Asset,Card,}PerformableAbility arms all read activeInvestigatorIdL rather
+    -- than the investigator we were handed. Evaluating another seat's hand while
+    -- they are not active therefore answers about the wrong investigator, and
+    -- their cards silently vanish from their own player window (#5612: Knowledge
+    -- is Power dropped because its criteria were checked against the other
+    -- investigator, who controls neither Tome). Establish the scope here, once
+    -- per card, so every caller of getIsPlayable/filterPlayable/getPlayableCards
+    -- is covered.
+    --
+    -- Skip re-entry when iid is already active (the overwhelming common case:
+    -- solo, and your own turn): asActive adds a ReaderT layer whose HasGame cache
+    -- is a no-op, and cache keys are not namespaced by active investigator, so
+    -- delegating the live cache across the swap would be unsound. Same trade-off
+    -- as getCanPerformAbility (Helpers/Ability.hs).
+    active <- getActiveInvestigatorId
+    if active == iid then run else asActive iid run
    where
+    run :: forall n. HasGame n => n Bool
+    run =
+      if c.kind `elem` [PlayerTreacheryType, PlayerEnemyType]
+        then pure False
+        else do
+          ignoreContexts <- hasModifier iid IgnorePlayableModifierContexts
+          contexts :: [(CardMatcher, [ModifierType])] <-
+            concat . mapMaybe (preview _PlayableModifierContexts) <$> getModifiers iid
+          base <- go
+          others <-
+            traverse
+              (\(matcher, ctx) -> (cardMatch c matcher &&) <$> withModifiers iid (toModifiers iid ctx) go)
+              (if ignoreContexts then [] else contexts)
+          pure $ or (base : others)
     go :: forall n. HasGame n => n Bool
     go =
       all (isNothing . snd)
@@ -248,6 +271,49 @@ getOtherPlayersPlayableCards iid costStatus windows' = do
       pure $ guard playable $> c
     _ -> pure Nothing
 
+{- | Whether a modifier forbids playing a card outright, leaving cost, timing,
+criteria and limits alone.
+
+This is the "Play restrictions" check, and the only part of playability that is
+a flat prohibition rather than a thing that changes from moment to moment --
+which is why 'getPlayProhibitions' can hand it to the client as "you cannot play
+this, and here is what is stopping you". One predicate for both, so the badge in
+hand cannot disagree with whether the engine offers the card.
+-}
+preventsPlay :: Card -> ModifierType -> Bool
+preventsPlay c = \case
+  -- Weaknesses do not interact with the class system (FAQ 1.35)
+  CanOnlyUseCardsInRole role ->
+    isNothing (cdCardSubType def)
+      && null (cdClassSymbols def `intersect` setFromList [Mythos, Neutral, role])
+  CannotPlay matcher -> cardMatch c matcher
+  CannotPutIntoPlay matcher -> cardMatch c matcher
+  _ -> False
+ where
+  def = toCardDef c
+
+{- | For each card the investigator could be asked to play -- their hand, plus
+whatever an effect lets them play from elsewhere -- the modifiers that forbid
+playing it, in full, so a caller can say which effect is responsible.
+
+A whole zone at a time, because the modifiers are read once rather than per
+card. The zone is the one 'getPlayableCards' draws from, so a hunch deck's top
+card or a discard an effect opened up is explained like anything in hand.
+
+Player cards only: an encounter card in hand is unplayable by its type, not by
+anything an effect did, and reporting it as forbidden would be a lie.
+-}
+getPlayProhibitions :: HasGame m => InvestigatorId -> m [(Card, [Modifier])]
+getPlayProhibitions iid = do
+  hand <- field InvestigatorHand iid
+  asIfInHand <- getAsIfInHandCards iid
+  mods <- getFullModifiers iid
+  pure [(c, prohibiting mods c) | c <- nub (hand <> asIfInHand)]
+ where
+  prohibiting mods = \case
+    c@(PlayerCard _) -> filter (preventsPlay c . modifierType) mods
+    _ -> []
+
 getPlayabilityChecks
   :: ( HasCallStack
      , HasGame m
@@ -260,6 +326,25 @@ getPlayabilityChecks (asId -> iid) source costStatus windows' c = do
   availableResources <- getSpendableResources iid
   -- Diagnostic path: compute every check so the UI can report all reasons.
   getPlayabilityChecksWithResources False False iid source availableResources costStatus windows' c
+
+{- | Uniqueness restricts a card from ENTERING play, not from being played, so
+this is shared by the playability gate and by every other route into play that
+is not a play -- see 'FlipDreamingCardFaceup'.
+-}
+cardUniquenessOk :: HasGame m => CardDef -> m Bool
+cardUniquenessOk def = case (cdUnique def, cdCardType def) of
+  (True, AssetType) ->
+    not <$> case nameSubtitle (cdName def) of
+      Nothing -> selectAny (InPlayAsset $ AssetWithTitle title)
+      Just subtitle -> selectAny (InPlayAsset $ AssetWithFullTitle title subtitle)
+  -- unique events that remain in play: The Raven Quill, Shrine of the Moirai
+  (True, EventType) ->
+    not <$> case nameSubtitle (cdName def) of
+      Nothing -> selectAny (EventWithTitle title)
+      Just subtitle -> selectAny (EventWithFullTitle title subtitle)
+  _ -> pure True
+ where
+  title = nameTitle (cdName def)
 
 getPlayabilityChecksWithResources
   :: forall m source
@@ -303,49 +388,44 @@ getPlayabilityChecksWithResources
       cardTypeDetail = if cardTypeOk then Nothing else Just $ tshow (cdCardType pcDef) <> " cards cannot be played"
 
     -- Uniqueness check
-    let title = nameTitle (cdName pcDef)
-    uniquenessOk <- case (cdUnique pcDef, cdCardType pcDef) of
-      (True, AssetType) ->
-        not <$> case nameSubtitle (cdName pcDef) of
-          Nothing -> selectAny (InPlayAsset $ AssetWithTitle title)
-          Just subtitle -> selectAny (InPlayAsset $ AssetWithFullTitle title subtitle)
-      _ -> pure True
-    let uniquenessDetail = if uniquenessOk then Nothing else Just $ "A copy of \"" <> title <> "\" is already in play"
-
-    -- Play restrictions check
-    modifiers <- getModifiers iid
+    uniquenessOk <- cardUniquenessOk pcDef
     let
-      -- Weaknesses do not interact with the class system (FAQ 1.35)
-      prevents (CanOnlyUseCardsInRole role) =
-        isNothing (cdCardSubType pcDef)
-          && null (intersect (cdClassSymbols pcDef) (setFromList [Mythos, Neutral, role]))
-      prevents (CannotPlay matcher) = cardMatch c matcher
-      prevents (CannotPutIntoPlay matcher) = cardMatch c matcher
-      prevents _ = False
-    let
-      playRestrictionsOk = none prevents modifiers
-      playRestrictionsDetail =
-        if playRestrictionsOk then Nothing else Just "A modifier is preventing this card from being played"
+      uniquenessDetail =
+        if uniquenessOk
+          then Nothing
+          else Just $ "A copy of \"" <> nameTitle (cdName pcDef) <> "\" is already in play"
 
     -- Bob Jenkins check
-    isBobJenkins <- case source of
-      AbilitySource (InvestigatorSource "08016") 1 -> do
-        case toCardOwner c of
-          Just owner ->
+    let
+      bobJenkinsPlay = case toCardOwner c of
+        Just owner -> do
+          isBobCard <-
             andM
               [ pure $ c `cardMatch` card_ (#asset <> #item)
               , owner <=~> affectsOthers (colocatedWith @InvestigatorId "08016")
               ]
-          Nothing -> pure False
-      UseAbilitySource _ (InvestigatorSource "08016") 1 -> do
-        case toCardOwner c of
-          Just owner ->
-            andM
-              [ pure $ c `cardMatch` card_ (#asset <> #item)
-              , owner <=~> affectsOthers (colocatedWith @InvestigatorId "08016")
-              ]
-          Nothing -> pure False
-      _ -> pure False
+          pure $ guard isBobCard $> ("08016" :: InvestigatorId)
+        Nothing -> pure Nothing
+    mPlayedBy <- case source of
+      AbilitySource (InvestigatorSource "08016") 1 -> bobJenkinsPlay
+      UseAbilitySource _ (InvestigatorSource "08016") 1 -> bobJenkinsPlay
+      _ -> pure Nothing
+    let isBobJenkins = isJust mPlayedBy
+
+    -- Play restrictions check
+    --
+    -- A "you cannot play" prohibition belongs to the investigator doing the
+    -- playing, which is not always the hand the card is in: Bob Jenkins plays
+    -- an Item out of a colocated teammate's hand, under *their* control, so it
+    -- is Bob who has to be allowed to play it. The teammate's Dissonant Voices
+    -- does not stop him and his own does (#5957). Matches PlayableCardExists
+    -- and PlayCard, which both ask this of Bob.
+    modifiers <- getModifiers iid
+    restrictionModifiers <- maybe (pure modifiers) getModifiers mPlayedBy
+    let
+      playRestrictionsOk = none (preventsPlay c) restrictionModifiers
+      playRestrictionsDetail =
+        if playRestrictionsOk then Nothing else Just "A modifier is preventing this card from being played"
 
     mTaboo <- field InvestigatorTaboo iid
 
@@ -458,6 +538,14 @@ getPlayabilityChecksWithResources
         canAffordAlternateResourceCost <- case alternateResourceCosts of
           [] -> pure False
           _ -> anyM (getCanAffordCost iid source (pcDef.actions) windows') alternateResourceCosts
+        {- A dreaming card is never paid for with resources. This path gates
+        playability WITHOUT calling 'getCostForCard', and 'getModifiedCardCost'
+        answers Nothing for `cdCost = Nothing` -- which lands on the Nothing branch
+        of 'canAffordCost'' below and then on the 'cheapFail' short-circuit. So
+        adding 'DreamCost' to 'getCostForCard' is not enough: without this disjunct
+        EVERY dreaming card is unconditionally unplayable. -}
+        let mDreamingValue = dreamingValueWith cardModifiers c
+        canDream <- maybe (pure False) (const $ canCreateDreamingCard iid) mDreamingValue
         mBaseModifiedCardCost <- getModifiedCardCost iid c
         mModifiedCardCost <-
           maybe (pure Nothing) (fmap Just . getPotentiallyModifiedCardCost iid c True) mBaseModifiedCardCost
@@ -481,11 +569,13 @@ getPlayabilityChecksWithResources
           canAffordCost = canAffordCost' || canAffordWithChuck
           needsChuckFergus = not canAffordCost' && canAffordWithChuck
           resourceCostDetail =
-            if costStatus == PaidCost || canAffordCost || canAffordAlternateResourceCost
+            if costStatus == PaidCost || canAffordCost || canAffordAlternateResourceCost || canDream
               then Nothing
-              else
-                let need = maybe 0 (+ auxiliaryResourceCosts) mModifiedCardCost
-                 in Just $ "Need " <> tshow need <> " resources, have " <> tshow totalAvailable
+              else case mDreamingValue of
+                Just _ -> Just "Already controlling the maximum number of dreaming cards"
+                Nothing ->
+                  let need = maybe 0 (+ auxiliaryResourceCosts) mModifiedCardCost
+                   in Just $ "Need " <> tshow need <> " resources, have " <> tshow totalAvailable
 
 
         -- Reaction windows only retain the PlayCard/PlayEvent window, not the
@@ -552,14 +642,17 @@ getPlayabilityChecksWithResources
             else passesLimits (if isBobJenkins then fromMaybe iid c.owner else iid) c
         let limitsDetail = if limitsOk then Nothing else Just "Per-round or per-game limit has been reached"
 
-        -- Slots check
+        {- Slots check. A dreaming card is played facedown into the dream zone,
+        which is not in play, so it fills no slot now; it asks for one when its last
+        dream comes off and it enters play. -}
+        let effectiveSlots = if isJust mDreamingValue then [] else customizedSlots c
         slotsOk <-
-          if cheapFail || null (cdSlots pcDef)
+          if cheapFail || null effectiveSlots
             then pure True
             else do
               possibleSlots <- getPotentialSlots c iid
-              pure $ null $ cdSlots pcDef \\ possibleSlots
-        let slotsDetail = if slotsOk then Nothing else Just $ "No available slot of type: " <> tshow (cdSlots pcDef)
+              pure $ null $ effectiveSlots \\ possibleSlots
+        let slotsDetail = if slotsOk then Nothing else Just $ "No available slot of type: " <> tshow effectiveSlots
 
         -- Evade/Fight actions check
         let cardHasOrActions = isOrActions (cdActions pcDef)
@@ -741,7 +834,7 @@ getPlayabilityChecksWithResources
             , ("Play window", playWindowDetail)
             , ("Limits", limitsDetail)
             ]
-              <> [("Slots", slotsDetail) | not (null (cdSlots pcDef))]
+              <> [("Slots", slotsDetail) | not (null effectiveSlots)]
               <> if cardHasOrActions && hasEvade && hasFight
                 then
                   [

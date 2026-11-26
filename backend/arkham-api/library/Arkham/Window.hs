@@ -18,16 +18,16 @@ import Arkham.DefeatedBy
 import Arkham.Id
 import Arkham.Key
 import Arkham.Location.FloodLevel
-import Arkham.Matcher (LocationMatcher, MovesVia)
+import Arkham.Matcher (ExtendedCardMatcher, LocationMatcher, MovesVia)
 import Arkham.Phase (Phase)
 import Arkham.Placement
 import Arkham.ScenarioLogKey
-import {-# SOURCE #-} Arkham.SkillTest.Base
+import Arkham.SkillTest.Base
 import Arkham.SkillTest.Step
 import Arkham.SkillTest.Type
 import Arkham.Source (Source (GameSource))
 import Arkham.Strategy (DamageStrategy)
-import Arkham.Target (Target (EnemyTarget))
+import Arkham.Target (Target (EnemyTarget, InvestigatorTarget))
 import Arkham.Timing (Timing)
 import Arkham.Timing qualified as Timing
 import Arkham.Token qualified as Token
@@ -42,11 +42,35 @@ data Window = Window
   { windowTiming :: Timing
   , windowType :: WindowType
   , windowBatchId :: Maybe BatchId
+  , windowConditionTick :: Maybe Int
+  {- ^ The window tick at which this window's triggering condition initiated,
+  for windows built ahead of the point where they are checked (e.g. the
+  after-window of an attack, built when the attack starts but checked once
+  it resolves). 'Nothing' means the condition initiated when the window
+  opened. See 'Arkham.Helpers.Action.getActionsWith'.
+  -}
   }
-  deriving stock (Show, Eq, Ord, Data)
+  deriving stock (Show, Data)
+
+{- | 'windowConditionTick' is bookkeeping, not identity: two windows that differ
+only by it are the same window. Ability limits compare recorded windows
+against the open ones ('Arkham.Helpers.Ability') and those recordings persist.
+-}
+instance Eq Window where
+  a == b = windowKey a == windowKey b
+
+instance Ord Window where
+  compare = comparing windowKey
+
+windowKey :: Window -> (Timing, WindowType, Maybe BatchId)
+windowKey w = (windowTiming w, windowType w, windowBatchId w)
 
 replaceWindowType :: WindowType -> Window -> Window
 replaceWindowType wType window = window {windowType = wType}
+
+-- | Pin the tick at which this window's triggering condition initiated.
+setWindowConditionTick :: Int -> Window -> Window
+setWindowConditionTick tick window = window {windowConditionTick = Just tick}
 
 instance HasField "timing" Window Timing where
   getField = windowTiming
@@ -55,19 +79,20 @@ instance HasField "kind" Window WindowType where
   getField = windowType
 
 mkWindow :: Timing -> WindowType -> Window
-mkWindow timing windowType = Window timing windowType Nothing
+mkWindow timing windowType = Window timing windowType Nothing Nothing
 
 mkCancel :: WindowType -> Window
-mkCancel windowType = Window #cancel windowType Nothing
+mkCancel windowType = Window #cancel windowType Nothing Nothing
 
 mkWhen :: WindowType -> Window
-mkWhen windowType = Window #when windowType Nothing
+mkWhen windowType = Window #when windowType Nothing Nothing
 
 mkAtIf :: WindowType -> Window
-mkAtIf windowType = Window #at windowType Nothing
+mkAtIf windowType = Window #at windowType Nothing Nothing
 
 mkAfter :: WindowType -> Window
-mkAfter windowType = Window #after windowType Nothing
+mkAfter windowType = Window #after windowType Nothing Nothing
+
 getBatchId :: [Window] -> BatchId
 getBatchId ws = case getMaybeBatchId ws of
   Just batchId -> batchId
@@ -88,9 +113,20 @@ defaultWindows iid =
   , mkWindow Timing.When FastPlayerWindow
   ]
 
-hasEliminatedWindow :: [Window] -> Bool
-hasEliminatedWindow = any $ \case
-  (windowType -> InvestigatorEliminated {}) -> True
+{- | Whether an eliminated seat should still process this window check.
+
+It must see the end of the game and its OWN elimination -- 'defeatedL' is set in
+the same handler that pushes that window -- but another investigator's
+elimination is none of its business: it would pick up every initiation in that
+window with no @You@ affinity, e.g. the resigning investigator's own weakness or
+an act's @Objective $ forced AnyWindow@. #5812
+-}
+hasOwnEliminatedWindow :: InvestigatorId -> [Window] -> Bool
+hasOwnEliminatedWindow iid = any $ \case
+  (windowType -> InvestigatorEliminated iid') -> iid' == iid
+  -- Defeat applies its trauma on the way out, so this window belongs to an
+  -- investigator who is already defeated by the time it resolves.
+  (windowType -> SufferedTrauma iid' _ _) -> iid' == iid
   (windowType -> EndOfGame {}) -> True
   _ -> False
 
@@ -121,6 +157,34 @@ primaryWindowTarget = \case
   DealtHorror _ target _ -> Just target
   DealtDamage _ _ target _ -> Just target
   _ -> Nothing
+
+{- | The timing points a matched window list holds, for splitting a forced ability's
+initiations (@runWindow@ in "Arkham.Investigator.Runner").
+
+A forced ability initiates once per timing point, and one check can carry several
+(@simultaneously@ merges one 'DealtDamage' window per enemy for Storm of Spirits). But the
+damage and the horror one source deals to one target are a __single__ point: "when X is
+dealt damage or horror" is one trigger that sees both halves. Splitting them made Spectral
+Shield offer two identical target buttons, then cancel damage without asking, then trigger
+again for the horror (#5785). Grouping by source and target keeps "damage dealt to __an__
+asset" initiating once per asset.
+
+'DealtExcessDamage' is deliberately not grouped -- it is its own timing point.
+-}
+windowEventGroups :: [Window] -> [[Window]]
+windowEventGroups = go
+ where
+  go [] = []
+  go (w : rest) = case damageEventKey w of
+    Nothing -> [w] : go rest
+    Just k -> let (same, others) = partition ((== Just k) . damageEventKey) rest in (w : same) : go others
+  damageEventKey w =
+    (windowTiming w,) <$> case windowType w of
+      DealtDamage source _ target _ -> Just (source, target)
+      DealtHorror source target _ -> Just (source, target)
+      TakeDamage source _ target _ -> Just (source, target)
+      TakeHorror source target _ -> Just (source, target)
+      _ -> Nothing
 
 revealedChaosTokens :: [Window] -> [ChaosToken]
 revealedChaosTokens [] = []
@@ -174,21 +238,35 @@ data WindowType
   | VehicleLeaves AssetId LocationId
   | VehicleEnters AssetId LocationId
   | VehicleWouldEnter AssetId LocationId
+  | {- | An increase to this location's flood level is about to be applied. Raised
+    whether or not the level can actually change, so an ability that answers "when
+    its flood level would be increased" still gets its chance on a location that is
+    already at its maximum -- 'FloodLevelChanged' only fires when the level moves.
+    -}
+    WouldIncreaseFloodLevel LocationId FloodLevel FloodLevel
   | FloodLevelChanged LocationId FloodLevel FloodLevel
   | FloodLevelIncreased LocationMatcher
   | FirstTimeParleyingThisRound InvestigatorId
   | AttachCard (Maybe InvestigatorId) Card Target
   | ActAdvance ActId
   | ActivateAbility InvestigatorId [Window] Ability
+  | CardRescued InvestigatorId Card
   | AddedToVictory (Maybe InvestigatorId) Card
   | AgendaAdvance AgendaId
   | AgendaWouldAdvance AgendaAdvancementReason AgendaId
   | AllDrawEncounterCard
+  | -- | A card an investigator drew has gained surge, and that surge is resolving.
+    GainedSurge InvestigatorId Source
   | AfterCheckDoomThreshold
   | AllUndefeatedInvestigatorsResigned
   | AmongSearchedCards BatchId InvestigatorId
   | AnyPhaseBegins
   | AssetDefeated AssetId DefeatedBy
+  | {- | An asset an investigator controlled was flipped facedown into their dream
+    zone. Its own window because 'LeavePlay' carries no reason and would fire on
+    every asset discard.
+    -}
+    AssetFlippedFacedown InvestigatorId AssetId
   | AssignedHorror Source InvestigatorId [Target]
   | AtBeginningOfRound
   | AtEndOfRound
@@ -205,6 +283,11 @@ data WindowType
   | EncounterDeckRunsOutOfCards
   | Discarded (Maybe InvestigatorId) Source Card
   | DiscardedFromHand InvestigatorId Source Card
+  | {- | Fired once after a batch of cards has been discarded from hand. Cards that
+    care about discarding "1 or more cards" hang off this rather than the
+    per-card 'DiscardedFromHand' window, which opens once per card.
+    -}
+    DiscardedFromHandBatch InvestigatorId Source [Card]
   | DiscardedFromDeck InvestigatorId Source Card
   | WouldDiscardFromHand InvestigatorId Source
   | WouldDiscardFromDeck InvestigatorId Source
@@ -258,8 +341,11 @@ data WindowType
     EnemyWouldBeEvaded InvestigatorId EnemyId
   | EnemyLeaves EnemyId LocationId
   | EnemyWouldSpawnAt EnemyId LocationId
-  | EnemySpawns EnemyId LocationId
-  | EnemyFlipped EnemyId
+  | EnemySpawns EnemyId Placement
+  | {- | The flipper, when an investigator did it. 'Nothing' when an act or a card
+    flipped the enemy, in which case a @You@ matcher has nothing to bind to.
+    -}
+    EnemyFlipped (Maybe InvestigatorId) EnemyId
   | EnemyPlaced EnemyId Placement
   | EnemyWouldAttack EnemyAttackDetails
   | EnemyWouldBeDefeated EnemyId
@@ -281,6 +367,7 @@ data WindowType
   | FailSkillTest InvestigatorId Int
   | FailSkillTestAtOrLess InvestigatorId Int
   | FastPlayerWindow
+  | GainsActions InvestigatorId Source Int
   | GainsClues InvestigatorId Source Int
   | GainsResources InvestigatorId Source Int
   | SpendsResources InvestigatorId Int
@@ -292,6 +379,8 @@ data WindowType
   | InvestigatorWouldBeDefeated DefeatedBy InvestigatorId
   | InvestigatorEliminated InvestigatorId
   | InvestigatorResigned InvestigatorId
+  | -- | Physical then mental, as 'Arkham.Message.SufferTrauma' carries them.
+    SufferedTrauma InvestigatorId Int Int
   | LastClueRemovedFromAsset AssetId
   | LastClueRemovedFromLocation LocationId
   | LeavePlay Target
@@ -331,6 +420,12 @@ data WindowType
   | WouldAddChaosTokensToChaosBag (Maybe InvestigatorId) [ChaosTokenFace]
   | DeckWouldRunOutOfCards InvestigatorId
   | WouldSearchDeck InvestigatorId DeckSignifier
+  | {- | A search, reveal or discard that digs through the encounter deck for a
+    card is about to resolve: who is doing it, the card that sent it, and the
+    matcher it was given, which is what it is looking for. Raised inside a
+    batch, so an ability worded "instead" can cancel it.
+    -}
+    WouldFindEncounterCard InvestigatorId Target ExtendedCardMatcher
   | WouldLookAtDeck InvestigatorId DeckSignifier
   | SearchedDeck InvestigatorId DeckSignifier
   | LookedAtDeck InvestigatorId DeckSignifier
@@ -367,9 +462,25 @@ data WindowType
   | RevealChaosTokensDuringSkillTest InvestigatorId SkillTest [ChaosToken]
   | TokensWouldBeRemovedFromChaosBag [ChaosToken]
   | ResolvesTreachery InvestigatorId TreacheryId
+  | {- | A story card being resolved by the investigator who read it. Raised at
+    both timings around the story's own resolution: @#when@ before its effects,
+    @#after@ once they have resolved -- and after its skill test, if resolving it
+    started one. Both fire while the story is still in play, so a
+    'Arkham.Matcher.StoryMatcher' can still read its traits. Declining to resolve
+    a story (@DoNotResolveIt@) raises neither.
+    -}
+    ResolvesStory InvestigatorId StoryId
   | ResolvesChaosToken InvestigatorId ChaosToken
   | ChaosTokenSealed InvestigatorId ChaosToken
-  | ChaosTokenReleased InvestigatorId ChaosToken
+  | {- | Raised on the investigator the token is sealed ON, whoever sealed it.
+    'ChaosTokenSealed' instead names the investigator who did the sealing, and
+    fires for seals onto their assets too.
+    -}
+    ChaosTokenSealedOn InvestigatorId ChaosToken
+  | {- | Raised on the card the token was sealed on, whichever card that is: an
+    investigator card, but also an enemy, asset, location, treachery or skill.
+    -}
+    ChaosTokenReleased Target ChaosToken
   | IgnoreChaosToken InvestigatorId ChaosToken
   | CancelChaosToken InvestigatorId ChaosToken
   | RevealChaosTokenEffect InvestigatorId ChaosToken EffectId
@@ -445,6 +556,11 @@ mconcat
               case contents of
                 Left c -> pure $ AddedToVictory Nothing c
                 Right (i, c) -> pure $ AddedToVictory i c
+            "EnemyFlipped" -> do
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              case contents of
+                Left e -> pure $ EnemyFlipped Nothing e
+                Right (i, e) -> pure $ EnemyFlipped i e
             "Moves" -> do
               contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
               case contents of
@@ -496,6 +612,20 @@ mconcat
               case contents of
                 Left cs -> pure $ WouldAddChaosTokensToChaosBag Nothing cs
                 Right (i, cs) -> pure $ WouldAddChaosTokensToChaosBag i cs
+            -- Used to carry the LocationId spawned at; a spawn into the
+            -- shadows has no location, so it carries the placement (#5649).
+            "EnemySpawns" -> do
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              case contents of
+                Right (eid, placement) -> pure $ EnemySpawns eid placement
+                Left (eid, lid) -> pure $ EnemySpawns eid (AtLocation lid)
+            -- Used to carry the investigator whose card held the token; a
+            -- seal lives on any card type, so it carries that card's target.
+            "ChaosTokenReleased" -> do
+              contents <- (Right <$> o .: "contents") <|> (Left <$> o .: "contents")
+              case contents of
+                Right (t, token) -> pure $ ChaosTokenReleased t token
+                Left (iid, token) -> pure $ ChaosTokenReleased (InvestigatorTarget iid) token
             "PerformedDifferentTypesOfActionsInARow" -> do
               -- New shape carries the per-action type groups ([[Action]]); old
               -- saves carry a single flattened SDR ([Action]). Treat each legacy

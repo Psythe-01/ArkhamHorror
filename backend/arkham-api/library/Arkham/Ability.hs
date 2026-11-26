@@ -19,6 +19,7 @@ import Arkham.Ability.Types qualified
 import Arkham.Action
 import Arkham.Actions
 import Arkham.Card.CardCode
+import Arkham.ChaosToken.Types (ChaosTokenFace, ChaosTokenModifier, ChaosTokenValue (..))
 import Arkham.Constants
 import Arkham.I18n
 import Arkham.Matcher
@@ -54,6 +55,15 @@ inDiscardAbility = inDiscardCriteria . abilityCriteria
     InYourDiscard -> True
     Criteria xs -> any inDiscardCriteria xs
     AnyCriterion xs -> any inDiscardCriteria xs
+    _ -> False
+
+committedAbility :: Ability -> Bool
+committedAbility = committedCriteria . abilityCriteria
+ where
+  committedCriteria = \case
+    IsCommitted -> True
+    Criteria xs -> any committedCriteria xs
+    AnyCriterion xs -> any committedCriteria xs
     _ -> False
 
 abilityCost :: Ability -> Cost
@@ -153,11 +163,36 @@ onlyOnce = groupLimit PerGame
 withTooltip :: Text -> Ability -> Ability
 withTooltip t a = a & abilityTooltipL ?~ t
 
+{- | Declare which chaos token faces this ability affects, so the skill test
+window can show it before a token is revealed.
+
+Replaces whatever was declared before rather than appending, so a shared helper
+may publish a face-only declaration ('NoModifier') that an individual card then
+restates with its own value. Purely informational -- see
+'abilityChaosTokenEffects'.
+-}
+affectsChaosTokens :: [ChaosTokenValue] -> Ability -> Ability
+affectsChaosTokens vs a = a & abilityChaosTokenEffectsL .~ vs
+
+-- | 'affectsChaosTokens' for the common one-face case.
+affectsChaosToken :: ChaosTokenFace -> ChaosTokenModifier -> Ability -> Ability
+affectsChaosToken face modifier = affectsChaosTokens [ChaosTokenValue face modifier]
+
 withI18nTooltip :: HasI18n => Text -> Ability -> Ability
 withI18nTooltip t a = a & abilityTooltipL ?~ scope "tooltips" (toI18n t)
 
 tooltip :: HasI18n => Text -> Ability -> Ability
 tooltip = withI18nTooltip
+
+{- | Name what succeeding at this ability actually does, for the choice that resolves it.
+
+The default label for a successful investigation says "Discover Clue at <location>", which
+is wrong for an ability that does something else instead -- Base of the Hill puts a
+Diverging Path into play. The key is taken under the scope in effect here, so the text
+sits in the scenario's locale beside the tooltip it paraphrases.
+-}
+withI18nResultLabel :: HasI18n => Text -> Ability -> Ability
+withI18nResultLabel t a = a & abilityResultLabelL ?~ ("$" <> labelKey t)
 
 selfAbility :: (HasCardCode a, Sourceable a) => a -> Int -> Criterion -> AbilityType -> Ability
 selfAbility a n c = restrictedAbility a n (Self <> c)
@@ -167,11 +202,7 @@ selfAbility_ a n = restrictedAbility a n Self
 
 restrictedAbility
   :: (HasCardCode a, Sourceable a) => a -> Int -> Criterion -> AbilityType -> Ability
-restrictedAbility entity idx restriction type' =
-  (mkAbility entity idx type')
-    { abilityCriteria = restriction
-    , abilityWantsSkillTest = wantsSkillTestFromCriteria restriction
-    }
+restrictedAbility entity idx restriction type' = restrict restriction (mkAbility entity idx type')
 
 wantsSkillTestFromCriteria :: Criterion -> Maybe SkillTestMatcher
 wantsSkillTestFromCriteria c = case toListOf (Lens.cosmos . _DuringSkillTest) c of
@@ -244,17 +275,35 @@ effect (Locked Door) on the location you happen to be standing in. See #5333.
 investigateAbilityAt
   :: (Sourceable a, HasCardCode a) => a -> LocationMatcher -> Int -> Cost -> Criterion -> Ability
 investigateAbilityAt entity matcher idx cost criteria =
-  (mkAbility entity idx (investigateAction cost))
+  investigateAbilityAtWith entity matcher #intellect idx cost criteria
+
+{- | Like 'investigateAbilityAt', but the ability names the skill the location is
+investigated with rather than [intellect], so the button reads with the skill the
+test will actually use (Arkham Woods Cliffside, Stables).
+-}
+investigateAbilityAtWith
+  :: (Sourceable a, HasCardCode a)
+  => a -> LocationMatcher -> SkillType -> Int -> Cost -> Criterion -> Ability
+investigateAbilityAtWith entity matcher stype idx cost criteria =
+  (mkAbility entity idx (investigateActionWith stype cost))
     { abilityCriteria = criteria <> exists (matcher <> InvestigatableLocation)
     }
 
 withInvestigationTargets :: LocationMatcher -> Ability -> Ability
-withInvestigationTargets matcher =
+withInvestigationTargets matcher = withInvestigationTargetsMatching (matcher <> InvestigatableLocation)
+
+{- | Like 'withInvestigationTargets', but the matcher already says which locations
+count as targets. Needed when investigatability differs per target, e.g. Duke,
+which may move you to a location before investigating it, so an unrevealed
+connecting location is a legal target even though it can't be investigated yet.
+-}
+withInvestigationTargetsMatching :: LocationMatcher -> Ability -> Ability
+withInvestigationTargetsMatching matcher =
   delayAdditionalCostsWhen criterion
     . restrict criterion
     . (abilityMetadataL ?~ InvestigateTargets matcher)
  where
-  criterion = exists $ matcher <> InvestigatableLocation
+  criterion = exists matcher
 
 investigateAbilityWith
   :: (Sourceable a, HasCardCode a) => a -> Int -> SkillType -> Cost -> Criterion -> Ability
@@ -314,6 +363,16 @@ basicAbility ab = ab {abilityBasic = True}
 skipForAll :: Ability -> Ability
 skipForAll ab = ab {abilitySkipForAll = True}
 
+{- | Mark a reaction non-blocking: it is offered only alongside whatever else the window
+already stops for, and never on its own. See 'runWindow'.
+-}
+nonBlocking :: Ability -> Ability
+nonBlocking ab = ab {abilityNonBlocking = True}
+
+-- | Non-blocking, except in windows matching this matcher, where it blocks as usual.
+nonBlockingExcept :: WindowMatcher -> Ability -> Ability
+nonBlockingExcept m ab = ab {abilityNonBlocking = True, abilityBlocksIn = Just m}
+
 mkAbility :: (Sourceable a, HasCardCode a) => a -> Int -> AbilityType -> Ability
 mkAbility entity idx type' =
   Ability
@@ -329,6 +388,7 @@ mkAbility entity idx type' =
     , abilityCriteria = NoRestriction
     , abilityDoesNotProvokeAttacksOfOpportunity = Nothing
     , abilityTooltip = Nothing
+    , abilityResultLabel = Nothing
     , abilityCanBeCancelled = True
     , abilityDisplayAs = Nothing
     , abilityDelayAdditionalCosts = Nothing
@@ -341,6 +401,9 @@ mkAbility entity idx type' =
     , abilityHighlightFromWindow = False
     , abilityFightCriteriaOverride = Nothing
     , abilityEvadeCriteriaOverride = Nothing
+    , abilityNonBlocking = False
+    , abilityBlocksIn = Nothing
+    , abilityChaosTokenEffects = []
     }
 
 applyAbilityModifiers :: Ability -> [ModifierType] -> Ability
@@ -397,6 +460,7 @@ abilityTypeActions isBasic = \case
   ForcedAbilityWithCost _ _ -> []
   AbilityEffect actions _ -> actionsToList actions
   Haunted -> []
+  CustomKeywordAbility {} -> []
   ServitorAbility action -> [action]
   Cosmos -> []
   Objective aType -> abilityTypeActions isBasic aType
@@ -416,6 +480,7 @@ abilityTypeCost = \case
   ForcedAbilityWithCost _ cost -> cost
   AbilityEffect _ cost -> cost
   Haunted -> Free
+  CustomKeywordAbility {} -> Free
   Cosmos -> Free
   ServitorAbility _ -> Free
   Objective aType -> abilityTypeCost aType
@@ -439,6 +504,7 @@ modifyCost f = \case
     ForcedAbilityWithCost window $ f cost
   AbilityEffect as cost -> AbilityEffect as cost -- modifiers don't yet apply here
   Haunted -> Haunted
+  CustomKeywordAbility keyword -> CustomKeywordAbility keyword
   ServitorAbility action -> ServitorAbility action
   Cosmos -> Cosmos
   Objective aType' -> Objective $ modifyCost f aType'
@@ -489,6 +555,7 @@ applyCostModifier (ActionCost n) (ActionCostModifier m) =
 applyCostModifier (ActionCost _) (ActionCostSetToModifier m) = ActionCost m
 applyCostModifier (Costs xs) modifier = Costs $ map (`applyCostModifier` modifier) xs
 applyCostModifier (NonBlankedCost x) modifier = NonBlankedCost $ x `applyCostModifier` modifier
+applyCostModifier (SourcedCost s x) modifier = SourcedCost s $ x `applyCostModifier` modifier
 applyCostModifier cost _ = cost
 
 defaultAbilityWindow :: AbilityType -> WindowMatcher
@@ -503,6 +570,7 @@ defaultAbilityWindow = \case
   ConstantReaction _ window _ -> window
   AbilityEffect {} -> AnyWindow
   Haunted -> AnyWindow
+  CustomKeywordAbility {} -> AnyWindow
   ServitorAbility _ -> Matcher.DuringYourAction You
   Cosmos -> AnyWindow
   Objective aType -> defaultAbilityWindow aType
@@ -524,6 +592,7 @@ isReactionAbilityType = \case
   ActionAbility {} -> False
   AbilityEffect {} -> False
   Haunted {} -> False
+  CustomKeywordAbility {} -> False
   ServitorAbility {} -> False
   Cosmos {} -> False
   ForcedWhen _ aType -> isReactionAbilityType aType
@@ -543,21 +612,29 @@ isSilentForcedAbilityType = \case
   ActionAbility {} -> False
   AbilityEffect {} -> False
   Haunted {} -> False
+  CustomKeywordAbility {} -> False
   ServitorAbility {} -> False
   Cosmos {} -> False
   ForcedWhen _ aType -> isSilentForcedAbilityType aType
   ConstantAbility {} -> False
 defaultAbilityLimit :: AbilityType -> AbilityLimit
 defaultAbilityLimit = \case
-  ForcedAbility window' -> case window' of
-    SkillTestResult {} -> PlayerLimit PerTest 1
-    Moves {} -> PlayerLimit PerMove 1
-    Enters timing _ _ | timing /= #after -> PlayerLimit PerMove 1
-    Enters timing _ _ | timing == #after -> PlayerLimit PerWindow 1
-    EnemySpawns {} -> GroupLimit PerSpawn 1
-    _ -> GroupLimit PerWindow 1
-  SilentForcedAbility _ -> GroupLimit PerWindow 1
-  ForcedAbilityWithCost _ _ -> GroupLimit PerWindow 1
+  -- Every Forced default is a GROUP limit: `Do (CheckWindows ws)` fans out to every
+  -- investigator and each queues its own ResolveWindowInitiations, so the group limit is
+  -- the cross-seat dedupe -- the later seats' initiations drop out of the re-filter once
+  -- the first seat's use is recorded (#5756). A `You` window only ever matches one seat,
+  -- so group and player agree there; on a shared source with an `Anyone` window they do
+  -- not, and the act's Objective was offered once per seat (#5761). The period still
+  -- scopes the bucket: PerWindow intersects `usedAbilityWindows`, PerTest is cleared at
+  -- SkillTestEnds, and PerMove is rewritten to PerMovement by `upgradePerMove`.
+  -- The three Forced shapes share one table: which window it is decides the
+  -- period, not which of them was written. A silent forced on a
+  -- `SkillTestResult` window used to take the bare `PerWindow` bucket, and a
+  -- criterion that stays true for the whole test then had nothing to stop it
+  -- firing again -- the message loop runs until the request times out.
+  ForcedAbility window' -> forcedLimit window'
+  SilentForcedAbility window' -> forcedLimit window'
+  ForcedAbilityWithCost window' _ -> forcedLimit window'
   ReactionAbility _ _ _ -> PlayerLimit PerWindow 1
   CustomizationReaction {} -> PlayerLimit PerWindow 1
   ConstantReaction {} -> PlayerLimit PerWindow 1
@@ -567,10 +644,19 @@ defaultAbilityLimit = \case
   Objective aType -> defaultAbilityLimit aType
   DelayedAbility aType -> defaultAbilityLimit aType
   Haunted -> NoLimit
+  CustomKeywordAbility {} -> NoLimit
   ServitorAbility _ -> NoLimit
   Cosmos -> NoLimit
   ForcedWhen _ aType -> defaultAbilityLimit aType
   ConstantAbility -> NoLimit
+ where
+  forcedLimit = \case
+    SkillTestResult {} -> GroupLimit PerTest 1
+    Moves {} -> GroupLimit PerMove 1
+    Enters timing _ _ | timing /= #after -> GroupLimit PerMove 1
+    Enters timing _ _ | timing == #after -> GroupLimit PerWindow 1
+    EnemySpawns {} -> GroupLimit PerSpawn 1
+    _ -> GroupLimit PerWindow 1
 
 decreaseAbilityActionCost :: Ability -> Int -> Ability
 decreaseAbilityActionCost ab n = modifyAbilityCost (`decreaseActionCost` n) ab

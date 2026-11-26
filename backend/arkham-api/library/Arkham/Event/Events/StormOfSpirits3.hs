@@ -27,7 +27,7 @@ instance RunMessage StormOfSpirits3 where
     PlayThisEvent iid eid | eid == toId attrs -> do
       sid <- getRandom
       skillTestModifier sid attrs iid (SkillModifier #willpower 2)
-      createCardEffect Cards.stormOfSpirits3 Nothing attrs iid
+      createSkillTestCardEffect sid Cards.stormOfSpirits3 Nothing attrs iid
       aspect iid attrs (#willpower `InsteadOf` #combat) (setTarget attrs <$> mkChooseFight sid iid attrs)
       pure e
     Successful (Action.Fight, EnemyTarget eid) iid _ target _ | isTarget attrs target -> do
@@ -38,7 +38,7 @@ instance RunMessage StormOfSpirits3 where
             then DealDamage (EnemyTarget eid') $ delayDamage $ attack attrs 3
             else DealDamage (EnemyTarget eid') $ delayDamage $ isDirect $ attack attrs 3
       for_ eids $ checkDefeated attrs
-      chooseExposeConcealed iid attrs
+      chooseExposeConcealedVia ExposedByFight iid attrs
       pure e
     _ -> StormOfSpirits3 <$> liftRunMessage msg attrs
 
@@ -60,5 +60,4 @@ instance RunMessage StormOfSpirits3Effect where
         push $ If (Window.RevealChaosTokenEffect iid token attrs.id) msgs
         disable attrs
       pure e
-    SkillTestEnds {} -> disableReturn e
     _ -> StormOfSpirits3Effect <$> liftRunMessage msg attrs

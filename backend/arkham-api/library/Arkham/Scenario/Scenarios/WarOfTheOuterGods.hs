@@ -1,14 +1,14 @@
 module Arkham.Scenario.Scenarios.WarOfTheOuterGods (warOfTheOuterGods) where
 
-import Arkham.Act.Cards qualified as Acts
-import Arkham.Agenda.Cards qualified as Agendas
+import Arkham.Act.CardDefs.WarOfTheOuterGods qualified as Acts
+import Arkham.Agenda.CardDefs.WarOfTheOuterGods qualified as Agendas
 import Arkham.Asset.Cards qualified as Assets
 import Arkham.Card
 import Arkham.ChaosToken
 import Arkham.Classes.HasGame
 import Arkham.Difficulty
 import Arkham.EncounterSet qualified as Set
-import Arkham.Enemy.Cards qualified as Enemies
+import Arkham.Enemy.CardDefs.WarOfTheOuterGods qualified as Enemies
 import Arkham.Enemy.Types (Field (..))
 import Arkham.Helpers.FlavorText
 import Arkham.Helpers.Location (withLocationOf)
@@ -18,7 +18,7 @@ import Arkham.Helpers.SkillTest (getSkillTest)
 import Arkham.Helpers.Xp
 import Arkham.Id
 import Arkham.Investigator.Types (Field (InvestigatorClues))
-import Arkham.Location.Cards qualified as Locations
+import Arkham.Location.CardDefs.WarOfTheOuterGods qualified as Locations
 import Arkham.Matcher hiding (EnemyAttacks)
 import Arkham.Message (CanAdvance (..), GroupKey (..))
 import Arkham.Message.Lifted.Choose
@@ -184,11 +184,11 @@ instance RunMessage WarOfTheOuterGods where
         , Assets.bladeOfArkat
         , Assets.enchantedSkull
         ]
-    PlaceDoomOnAgenda n canAdvance -> do
+    PlaceDoomOnAgenda source n canAdvance -> do
       -- During the "place doom on the current agenda" step, place 1 doom on
       -- each agenda, in faction order.
       for_ factionOrder \f ->
-        selectForMaybeM (factionAgenda f) \agenda -> placeDoom attrs agenda n
+        selectForMaybeM (factionAgenda f) \agenda -> placeDoom source agenda n
       pushWhen (canAdvance == CanAdvance) AdvanceAgendaIfThresholdSatisfied
       pure s
     AdvanceAgendaIfThresholdSatisfied -> do
@@ -333,7 +333,7 @@ instance RunMessage WarOfTheOuterGods where
         killedAndLost key = do
           resolution key
           eachInvestigator (kill attrs)
-          gameOver
+          gameOverLost
         factionKey = \case
           GreenFaction -> "greenFactionInTheLead"
           BlueFaction -> "blueFactionInTheLead"
@@ -346,7 +346,7 @@ instance RunMessage WarOfTheOuterGods where
             [f] -> push $ ScenarioResolution (resolutionFor f)
             fs -> do
               leadChooseOneM $ for_ fs \f ->
-                labeled' (factionKey f) $ push $ ScenarioResolution (resolutionFor f)
+                labeled (factionKey f) $ push $ ScenarioResolution (resolutionFor f)
         Resolution 1 -> do
           resolutionWithXp "resolution1" $ allGainXpWithBonus' attrs $ toBonus "bonus" 2
           addStoryAssetChoice Assets.cloakOfTheOuterRealm

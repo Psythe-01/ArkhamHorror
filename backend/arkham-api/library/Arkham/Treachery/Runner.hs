@@ -15,10 +15,10 @@ import Arkham.Helpers.Message as X hiding (
   InvestigatorDamage,
   InvestigatorEliminated,
   RevealChaosToken,
+  addToVictory,
   is,
   toDiscard,
   toDiscardBy,
-  addToVictory,
  )
 import Arkham.Helpers.Query as X
 import Arkham.Helpers.SkillTest as X
@@ -61,8 +61,15 @@ instance Be TreacheryAttrs TreacheryMatcher where
 instance RunMessage TreacheryAttrs where
   runMessage msg a@TreacheryAttrs {..} = runQueueT $ case msg of
     Msg.SealedChaosToken token _ (isTarget a -> True) -> do
-      pure $ a & sealedChaosTokensL %~ (token :)
-    Msg.UnsealChaosToken token -> pure $ a & sealedChaosTokensL %~ filter (/= token)
+      pure $ a & sealedChaosTokensL %~ addSealedChaosToken token
+    -- sealed somewhere else: it is no longer on this card
+    Msg.SealedChaosToken token _ _ -> do
+      pure $ a & sealedChaosTokensL %~ filter (/= token)
+    Msg.UnsealChaosToken token -> do
+      when (token `elem` treacherySealedChaosTokens) do
+        checkWhen $ Window.ChaosTokenReleased (toTarget a) token
+        checkAfter $ Window.ChaosTokenReleased (toTarget a) token
+      pure $ a & sealedChaosTokensL %~ filter (/= token)
     Msg.RemoveAllChaosTokens face -> do
       pure $ a & sealedChaosTokensL %~ filter ((/= face) . chaosTokenFace)
     Msg.InvestigatorEliminated iid -> do
@@ -168,6 +175,11 @@ instance RunMessage TreacheryAttrs where
         Just target | isTarget target (sourceToTarget source) -> toDiscard GameSource (toTarget a)
         _ -> pure ()
       pure a
+    -- A treachery attached directly to a location leaves play with it. One
+    -- attached to an enemy or an asset goes when that host does instead, #5426.
+    RemovedLocation lid | isDirectlyAtLocation lid a.placement -> do
+      toDiscard GameSource (toTarget a)
+      pure a
     Exhaust ea | a `isTarget` ea.target -> do
       pure $ a & exhaustedL .~ True
     ReadyExhausted -> pure $ a & exhaustedL .~ False
@@ -180,9 +192,10 @@ instance RunMessage TreacheryAttrs where
     InSearch msg'@(UseAbility _ ab _) | isSource a ab.source || isProxySource a ab.source -> do
       push $ Do msg'
       pure a
-    InDiscard iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
-      push $ Do msg'
-      pure a
+    -- NOTE: No InDiscard UseAbility handler here. In-discard entities also receive the raw
+    -- message (see RunMessage Game in Game/Runner.hs), so the bare handler above already
+    -- fires for them; a second one pushes `Do (UseAbility)` twice and resolves the ability
+    -- (and pays its cost) twice -- see #4764 and Monastic Training's doubled reaction.
     InHand iid msg'@(UseAbility iid' ab _) | iid == iid' && (isSource a ab.source || isProxySource a ab.source) -> do
       push $ Do msg'
       pure a

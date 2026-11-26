@@ -22,6 +22,7 @@
   --z-index-10: 10;
   --z-index-15: 15;
   --z-index-20: 20;
+  --z-index-25: 25;
   --z-index-30: 30;
   --z-index-49: 49;
   --z-index-50: 50;
@@ -49,12 +50,37 @@
   --z-index-max: 2147483647;
   --z-index-explosion: 100000000000000000000;
 
+  /* Game board, bottom to top.
+   *
+   * Everything drawn inside the location grid shares one stacking context, so
+   * these values are compared ACROSS components (Connections.vue draws the
+   * lines and the cards on them, Scenario.vue the cells, Location.vue the card
+   * itself). Use these rather than a bare number when the thing being layered
+   * is part of the board.
+   */
+  --z-board-connections: var(--z-index-0);
+  --z-board-locations: var(--z-index-1);
+  --z-board-location-active: var(--z-index-20);
+  --z-board-connection-attachments: var(--z-index-25);
+  --z-board-location-raised: var(--z-index-30);
+
   /* Semantic aliases */
+  /* The bamf layer (SmokePuffLayer.vue) draws over the whole board, so it has
+     to clear every card on it -- but it is flavour, and must not cover a card
+     preview, a modal or a toast. */
+  --z-board-smoke-puff: var(--z-index-9999);
   --z-card-hover-overlay: var(--z-index-20000);
   --z-tooltip: var(--z-index-25000);
   --z-card-hover-overlay-over-popover: var(--z-index-30000);
   --z-modal-overlay: var(--z-index-30000);
+  /* A modal that shows cards (the debug earned-card picker) opts in with
+     `data-card-overlay-above`, so hovering one previews over the modal instead
+     of behind it. */
+  --z-card-hover-overlay-over-modal: var(--z-index-100000);
   --z-tooltip-over-menus: var(--z-index-100000);
+  /* Above the modal overlay: a toast reports something that just happened and
+     must stay readable over whatever is open. */
+  --z-toasts: var(--z-index-100000);
 }
 
 /* Keep FloatingVue tooltips above the card hover preview overlay. */

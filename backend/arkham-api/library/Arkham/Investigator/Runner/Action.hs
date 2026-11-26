@@ -1,9 +1,8 @@
-{-# OPTIONS_GHC -Wno-unused-record-wildcards -Wno-unused-imports -Wno-unused-matches -Wno-missing-signatures -Wno-orphans #-}
 {-# LANGUAGE TypeAbstractions #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
+{-# OPTIONS_GHC -Wno-unused-record-wildcards -Wno-unused-imports -Wno-unused-matches -Wno-missing-signatures -Wno-orphans #-}
 
 module Arkham.Investigator.Runner.Action where
-
 
 import Arkham.Ability as X hiding (PaidCost)
 import Arkham.ChaosToken as X
@@ -31,7 +30,6 @@ import Arkham.Action (Action)
 import Arkham.Action qualified as Action
 import Arkham.Action.Additional
 import Arkham.Actions (actionsToList)
-import Arkham.Asset.Cards qualified as Assets
 import Arkham.Asset.Types (Field (..))
 import Arkham.Campaign.Option
 import Arkham.CampaignLog
@@ -51,12 +49,14 @@ import Arkham.DefeatedBy
 import Arkham.Discard
 import Arkham.Discover
 import Arkham.Draw.Types
+import Arkham.Effect.Window (EffectWindow (EffectNextActionWindow))
+import Arkham.EffectMetadata (EffectMetadata (EffectModifiers))
 import Arkham.Enemy.Types qualified as Field
 import Arkham.Event.Types (Field (..))
 import Arkham.Fight.Types
 import {-# SOURCE #-} Arkham.Game (asIfTurn, withoutCanModifiers)
 import Arkham.Game.Settings (settingsStrictAsIfAt)
-import {-# SOURCE #-} Arkham.GameEnv
+import Arkham.GameEnv
 import Arkham.Helpers
 import Arkham.Helpers.Ability (
   getAbilityLimit,
@@ -121,12 +121,12 @@ import Arkham.History
 import Arkham.I18n (countVar, ikey', withI18n)
 import Arkham.Investigate.Types
 import {-# SOURCE #-} Arkham.Investigator
+import Arkham.Investigator.Runner.Damage
 import Arkham.Investigator.Types qualified as Attrs
 import Arkham.Key
 import Arkham.Keyword (Keyword (Starting))
 import Arkham.Location.Types (Field (..))
 import Arkham.Matcher (
-  basic,
   AssetMatcher (..),
   CardMatcher (..),
   EnemyMatcher (..),
@@ -141,6 +141,7 @@ import Arkham.Matcher (
   assetControlledBy,
   assetIs,
   at_,
+  basic,
   cardIs,
   colocatedWith,
   enemyEngagedWith,
@@ -151,19 +152,18 @@ import Arkham.Matcher (
   pattern AnyInPlayEnemy,
   pattern AssetWithAnyClues,
  )
-import Arkham.Metrics (withMetric)
 import Arkham.Message qualified as Msg
 import Arkham.Message.Lifted (obtainCard, takeControlOfAsset)
 import Arkham.Message.Lifted qualified as Lifted
 import Arkham.Message.Lifted.Choose qualified as Choose
 import Arkham.Message.Lifted.Move (moveTo, moveToEdit)
+import Arkham.Metrics (withMetric)
 import Arkham.Modifier
 import Arkham.Modifier qualified as Modifier
 import Arkham.Modifier.Builder (runCachedQueryT)
 import Arkham.Movement
 import Arkham.Phase
 import Arkham.Placement
-import Arkham.Plural
 import Arkham.Prelude
 import Arkham.Projection
 import Arkham.ScenarioLogKey
@@ -175,7 +175,6 @@ import Arkham.Slot
 import Arkham.Timing qualified as Timing
 import Arkham.Token
 import Arkham.Token qualified as Token
-import Arkham.Treachery.Cards qualified as Treacheries
 import Arkham.Window (Window (..), defaultWindows, mkAfter, mkWhen, mkWindow, primaryWindowTarget)
 import Arkham.Window qualified as Window
 import Arkham.Zone qualified as Zone
@@ -187,9 +186,8 @@ import Data.Map.Strict qualified as Map
 import Data.Monoid
 import Data.Set qualified as Set
 import Data.UUID (nil)
-import Arkham.Investigator.Runner.Damage
 
-handlePerformAction a@InvestigatorAttrs{..} iid source action = do
+handlePerformAction a@InvestigatorAttrs {..} iid source action = do
   let windows' = defaultWindows iid
   let decreaseCost = flip applyAbilityModifiers [ActionCostModifier (-1)]
   actions <-
@@ -199,13 +197,55 @@ handlePerformAction a@InvestigatorAttrs{..} iid source action = do
   handCards <- field InvestigatorHand iid
   let actionCards = filter (elem action . actionsToList . cdActions . toCardDef) handCards
   playableCards <- filterM (getIsPlayable iid source (UnpaidCost NoAction) windows') actionCards
-  when (notNull actions || notNull playableCards) do
+  basics <- basicActions
+  -- playCardPayingCostMessages, not a bare PayCardCost: the bare message opens no
+  -- PlayCard window, so "when/after you play a card" reactions never see this play
+  -- (#5998)
+  cardChoices <- for playableCards \item ->
+    targetLabel (toCardId item) <$> playCardPayingCostMessages iid item windows'
+  when (notNull actions || notNull playableCards || notNull basics) do
     Lifted.chooseOne iid
       $ map ((\f -> f windows' [] []) . AbilityLabel iid) actions
-      <> [targetLabel (toCardId item) [PayCardCost iid item windows'] | item <- playableCards]
+      <> cardChoices
+      <> basics
   pure a
+ where
+  {- Resource and draw are not abilities -- the player window offers them as
+  components -- so "take a Resource action" found nothing here and silently did
+  nothing. They go through their own full action sequence (windows, attacks of
+  opportunity, TakenActions), with the action cost waived the way every ability
+  offered here has it waived. -}
+  basicActions
+    | action == #resource = do
+        ok <- andM [canDo_ iid #resource, can.gain.resources (sourceToFromSource source) iid]
+        pure [ResourceLabel iid (freeAction [TakeResources iid 1 (ResourceSource iid) True]) | ok]
+    | action == #draw = do
+        mods <- getModifiers iid
+        ok <- andM [canDo_ iid #draw, pure $ none (`elem` mods) [CannotDrawCards, CannotManipulateDeck]]
+        pure
+          [ ComponentLabel (InvestigatorDeckComponent iid) (freeAction [drawCardsAction iid source 1])
+          | ok
+          ]
+    | otherwise = pure []
 
-handleSpendResources a@InvestigatorAttrs{..} iid n msg = do
+  {- The action it is about to start, at no action cost. 'EffectNextActionWindow'
+  is exactly that scope: it arms on the BeginAction the message below pushes and
+  is disabled again by its FinishAction. -}
+  freeAction msgs =
+    CreateWindowModifierEffect
+      EffectNextActionWindow
+      ( EffectModifiers
+          [Modifier source (ActionCostOf (IsAction action) (-1)) False Nothing Nothing False False]
+      )
+      source
+      (toTarget iid)
+      : msgs
+
+{- Spending nothing is not spending: an X cost that works out to 0 (Lola Santiago at a
+location whose shroud a Flashlight has reduced to 0) must neither open a @SpendsResources@
+window nor ask which pool to take it from. -}
+handleSpendResources a _ n _ | n <= 0 = pure a
+handleSpendResources a@InvestigatorAttrs {..} iid n msg = do
   let defaultFlow = do
         beforeWindowMsg <- checkWindows [mkWhen (Window.SpendsResources iid n)]
         pushAll [beforeWindowMsg, Do msg]
@@ -225,20 +265,22 @@ handleSpendResources a@InvestigatorAttrs{..} iid n msg = do
         <> replicate a.resources (ResourceLabel iid [Do (SpendResources iid 1)])
       pure a
 
-handleDoSpendResources a@InvestigatorAttrs{..} iid n = do
+handleDoSpendResources a@InvestigatorAttrs {..} iid n = do
   Lifted.checkAfter (Window.SpendsResources iid n)
   pure $ a & tokensL %~ subtractTokens Resource n
 
-handleLoseResources a@InvestigatorAttrs{..} iid source n msg = do
+handleLoseResources a@InvestigatorAttrs {..} iid source n msg = do
   beforeWindowMsg <- checkWindows [mkWhen (Window.LostResources iid source n)]
   afterWindowMsg <- checkWindows [mkAfter (Window.LostResources iid source n)]
   pushAll [beforeWindowMsg, Do msg, afterWindowMsg]
   pure a
 
-handleTakeResources a@InvestigatorAttrs{..} iid n source = do
+handleTakeResources a@InvestigatorAttrs {..} iid n source = do
+  initiationTick <- getWindowTick
   let ability = restricted iid ResourceAbility (Self <> Never) (ActionAbility #resource Nothing $ ActionCost 1)
   whenActivateAbilityWindow <- checkWhen $ Window.ActivateAbility iid [] ability
-  afterActivateAbilityWindow <- checkAfter $ Window.ActivateAbility iid [] ability
+  afterActivateAbilityWindow <-
+    Helpers.checkWindowsAt initiationTick [mkAfter $ Window.ActivateAbility iid [] ability]
   beforeWindowMsg <- checkWhen $ Window.PerformAction iid #resource
   afterWindowMsg <- checkAfter $ Window.PerformAction iid #resource
   canGain <- can.gain.resources (sourceToFromSource source) iid
@@ -265,17 +307,17 @@ handleTakeResources a@InvestigatorAttrs{..} iid n source = do
          ]
   pure a
 
-handleTakeResourcesV2 a@InvestigatorAttrs{..} iid n source msg = do
+handleTakeResourcesV2 a@InvestigatorAttrs {..} iid n source msg = do
   canGain <- can.gain.resources (sourceToFromSource source) iid
   when canGain do
     beforeWindowMsg <- checkWindows [mkWhen (Window.GainsResources iid source n)]
     pushAll [beforeWindowMsg, Do msg]
   pure a
 
-handleSpendActions a@InvestigatorAttrs{..} iid = do
+handleSpendActions a@InvestigatorAttrs {..} iid = do
   pure a
 
-handleSpendActionsV2 a@InvestigatorAttrs{..} iid source mAction n = do
+handleSpendActionsV2 a@InvestigatorAttrs {..} iid source mAction n = do
   -- We want to try and spend the most restrictive action so we get any
   -- action that is not any additional action first, and if not that then the
   -- any additional action
@@ -323,7 +365,7 @@ handleSpendActionsV2 a@InvestigatorAttrs{..} iid source mAction n = do
           ]
       pure a
 
-handleUseEffectAction a@InvestigatorAttrs{..} iid eid = do
+handleUseEffectAction a@InvestigatorAttrs {..} iid eid = do
   additionalActions <- getAdditionalActions a
   let
     isEffectAction aAction = case additionalActionType aAction of
@@ -333,15 +375,22 @@ handleUseEffectAction a@InvestigatorAttrs{..} iid eid = do
     Nothing -> pure a
     Just aAction -> pure $ a & usedAdditionalActionsL %~ (aAction :)
 
-handleLoseActions a@InvestigatorAttrs{..} iid source n msg = do
+handleLoseActions a@InvestigatorAttrs {..} iid source n msg = do
   beforeWindowMsg <- checkWindows [mkWhen $ Window.LostActions iid source n]
   afterWindowMsg <- checkWindows [mkAfter $ Window.LostActions iid source n]
   pushAll [beforeWindowMsg, Do msg, afterWindowMsg]
   pure a
 
-handleDoLoseActions a@InvestigatorAttrs{..} iid n = do
+handleDoLoseActions a@InvestigatorAttrs {..} iid n = do
   -- TODO: after losing all remaining actions we can lose additional actions
   additionalActions <- getAdditionalActions a
+  doLoseActionsFrom a iid n additionalActions
+
+handleDoLoseUnrestrictedActions a@InvestigatorAttrs {..} iid n = do
+  additionalActions <- filter isUnrestrictedAdditionalAction <$> getAdditionalActions a
+  doLoseActionsFrom a iid n additionalActions
+
+doLoseActionsFrom a iid n additionalActions = do
   let
     remaining = max 0 (n - a ^. remainingActionsL)
     additional = min remaining (length additionalActions)
@@ -360,7 +409,7 @@ handleDoLoseActions a@InvestigatorAttrs{..} iid n = do
           pure a'
     else pure a'
 
-handleSetActions a@InvestigatorAttrs{..} iid = do
+handleSetActions a@InvestigatorAttrs {..} iid = do
   additionalActions <- getAdditionalActions a
   pure
     $ a
@@ -369,30 +418,47 @@ handleSetActions a@InvestigatorAttrs{..} iid = do
     & usedAdditionalActionsL
     .~ nub (investigatorUsedAdditionalActions <> additionalActions)
 
-handleSetActionsV2 a@InvestigatorAttrs{..} iid n = do
+handleSetActionsV2 a@InvestigatorAttrs {..} iid n = do
   pure $ a & remainingActionsL .~ n
 
-handleGainActions a@InvestigatorAttrs{..} iid n = do
-  -- TODO: If we add a window here we need to reconsider Ace of Rods, likely it would need a Do variant
-  pure $ a & remainingActionsL +~ n
+{- | Shaped like 'handleTakeResourcesV2': the increment becomes a @Do@ of its
+own behind a @#when@ window, so an ability there can cancel the gain by dropping
+that @Do@ -- and the @#after@ window is raised from the @Do@, so a cancelled
+gain raises no "after" window either. A negative gain is a debug adjustment
+rather than a gain, and raises neither.
+-}
+handleGainActions a@InvestigatorAttrs {..} iid source n msg = do
+  beforeWindowMsgs <-
+    if n > 0
+      then pure <$> checkWindows [mkWhen $ Window.GainsActions iid source n]
+      else pure []
+  pushAll $ beforeWindowMsgs <> [Do msg]
+  pure a
 
-handleLoseAdditionalAction a@InvestigatorAttrs{..} iid n = do
+handleDoGainActions a@InvestigatorAttrs {..} iid source n = do
+  when (n > 0) do
+    afterWindowMsg <- checkWindows [mkAfter $ Window.GainsActions iid source n]
+    push afterWindowMsg
+  pure $ a & remainingActionsL %~ max 0 . (+ n)
+
+handleLoseAdditionalAction a@InvestigatorAttrs {..} iid n = do
   pure $ a & usedAdditionalActionsL %~ (n :)
 
-handleTakeActions a@InvestigatorAttrs{..} iid actions cost = do
+handleTakeActions a@InvestigatorAttrs {..} iid actions cost = do
   push $ PayForAbility (abilityEffect a actions cost) []
   pure a
 
-handleTakenActions a@InvestigatorAttrs{..} iid actions = do
+handleTakenActions a@InvestigatorAttrs {..} iid actions = do
+  ignored <- isRepeatIgnoredAction a
   let previous = fromMaybe [] $ lastMay investigatorActionsPerformed
   let duplicated = actions `List.intersect` previous
   let streak = longestUniqueStreak (actions : reverse investigatorActionsPerformed)
 
-  when (notNull duplicated)
+  when (notNull duplicated && not ignored)
     $ pushM
     $ checkWindows [mkAfter (Window.PerformedSameTypeOfAction iid duplicated)]
 
-  when (length streak > 1)
+  when (length streak > 1 && not ignored)
     $ pushM
     $ checkWindows
       [mkAfter (Window.PerformedDifferentTypesOfActionsInARow iid (length streak) streak)]
@@ -401,13 +467,17 @@ handleTakenActions a@InvestigatorAttrs{..} iid actions = do
     $ pushM
     $ checkWindows [mkWhen (Window.FirstTimeParleyingThisRound iid)]
 
-  pure $ a & actionsTakenL %~ (<> [actions]) & actionsPerformedL %~ (<> [actions])
+  pure
+    $ a
+    & (actionsTakenL %~ (<> [actions]))
+    & ((if ignored then ignoredPerformedActionsL else actionsPerformedL) %~ (<> [actions]))
 
-handlePerformedActions a@InvestigatorAttrs{..} iid actions = do
+handlePerformedActions a@InvestigatorAttrs {..} iid actions = do
+  ignored <- isRepeatIgnoredAction a
   let previous = fromMaybe [] $ lastMay investigatorActionsPerformed
   let duplicated = actions `List.intersect` previous
 
-  when (notNull duplicated)
+  when (notNull duplicated && not ignored)
     $ pushM
     $ checkWindows [mkAfter (Window.PerformedSameTypeOfAction iid duplicated)]
 
@@ -415,9 +485,17 @@ handlePerformedActions a@InvestigatorAttrs{..} iid actions = do
     $ pushM
     $ checkWindows [mkWhen (Window.FirstTimeParleyingThisRound iid)]
 
-  pure $ a & actionsPerformedL %~ (<> [actions])
+  pure $ a & (if ignored then ignoredPerformedActionsL else actionsPerformedL) %~ (<> [actions])
 
-handlePlayerWindow a@InvestigatorAttrs{..} iid additionalActions isAdditional immediate = do
+{- | Whether the action being recorded is one the "same type of action" checks
+must not see -- a card granting an action it also says to ignore. It is still
+recorded, in its own list, because it remains an action the investigator
+performed for everything that merely counts them.
+-}
+isRepeatIgnoredAction :: HasGame m => InvestigatorAttrs -> m Bool
+isRepeatIgnoredAction a = (ActionDoesNotCountAsRepeatedAction `elem`) <$> getModifiers a
+
+handlePlayerWindow a@InvestigatorAttrs {..} iid additionalActions isAdditional immediate = do
   modifiers <- lift $ withMetric "getModifiers" $ getModifiers iid
   mTurnInvestigator <-
     if immediate
@@ -495,29 +573,38 @@ handlePlayerWindow a@InvestigatorAttrs{..} iid additionalActions isAdditional im
           then pure playableCards
           else playableCards & filterM (cardIsFast' promoteCanBecomeFast)
 
+      let
+        beforeEndTurn =
+          additionalActions
+            <> [ ResourceLabel iid [TakeResources iid 1 (ResourceSource iid) usesAction]
+               | canAffordTakeResources && canTakeResource
+               ]
+            <> [ ComponentLabel (InvestigatorDeckComponent iid) [drawing]
+               | canAffordDrawCards
+               , canDraw
+               , none (`elem` modifiers) [CannotDrawCards, CannotManipulateDeck]
+               ]
+            <> [ targetLabel (toCardId c) [InitiatePlayCardWithWindows iid c Nothing NoPayment windows usesAction]
+               | c <- playableCards'
+               ]
+        afterEndTurn = map ((\f -> f windows [] []) . AbilityLabel iid) actions' <> effectActions
+        {- 'CannotEndTurn' takes the button away only while there is something
+        else to do -- /Ritual Circle: A Harnessed Future/ holds you there while
+        you still have actions. With nothing else on offer the window would
+        carry no option at all and the turn could not go anywhere, so the
+        button comes back. -}
+        canEndTurn = CannotEndTurn `notElem` modifiers || null (beforeEndTurn <> afterEndTurn)
       push
         $ AskPlayer
         $ Ask player
         $ PlayerWindowChooseOne
         $ nub
-        $ additionalActions
-        <> [ ResourceLabel iid [TakeResources iid 1 (ResourceSource iid) usesAction]
-           | canAffordTakeResources && canTakeResource
-           ]
-        <> [ ComponentLabel (InvestigatorDeckComponent iid) [drawing]
-           | canAffordDrawCards
-           , canDraw
-           , none (`elem` modifiers) [CannotDrawCards, CannotManipulateDeck]
-           ]
-        <> [ targetLabel (toCardId c) [InitiatePlayCardWithWindows iid c Nothing NoPayment windows usesAction]
-           | c <- playableCards'
-           ]
-        <> [EndTurnButton iid [ChooseEndTurn iid]]
-        <> map ((\f -> f windows [] []) . AbilityLabel iid) actions'
-        <> effectActions
+        $ beforeEndTurn
+        <> [EndTurnButton iid [ChooseEndTurn iid] | canEndTurn]
+        <> afterEndTurn
   pure a
 
-handlePlayerWindowV2 a@InvestigatorAttrs{..} iid additionalActions isAdditional = do
+handlePlayerWindowV2 a@InvestigatorAttrs {..} iid additionalActions isAdditional = do
   let windows = [mkWhen Window.FastPlayerWindow]
   actions <- getActions investigatorId windows
   anyForced <- anyM (isForcedAbility investigatorId) actions
@@ -559,7 +646,7 @@ handlePlayerWindowV2 a@InvestigatorAttrs{..} iid additionalActions isAdditional 
       <> [SkipTriggersButton investigatorId]
   pure a
 
-handleUseCardAbility a@InvestigatorAttrs{..} iid = do
+handleUseCardAbility a@InvestigatorAttrs {..} iid = do
   otherInvestigators <- select $ colocatedWith a <> not_ (InvestigatorWithId investigatorId)
   case nonEmpty otherInvestigators of
     Nothing -> error "No other investigators"
@@ -580,7 +667,7 @@ handleUseCardAbility a@InvestigatorAttrs{..} iid = do
           ]
   pure a
 
-handleUseCardAbilityV2 a@InvestigatorAttrs{..} iid = do
+handleUseCardAbilityV2 a@InvestigatorAttrs {..} iid = do
   otherInvestigators <- select $ colocatedWith a <> not_ (InvestigatorWithId investigatorId)
   case nonEmpty otherInvestigators of
     Nothing -> error "No other investigators"
@@ -600,7 +687,7 @@ handleUseCardAbilityV2 a@InvestigatorAttrs{..} iid = do
           ]
   pure a
 
-handleUseCardAbilityV3 a@InvestigatorAttrs{..} iid = do
+handleUseCardAbilityV3 a@InvestigatorAttrs {..} iid = do
   otherInvestigators <-
     selectWithField InvestigatorSeals $ colocatedWith a
       <> not_ (InvestigatorWithId investigatorId)
@@ -623,11 +710,26 @@ handleUseCardAbilityV3 a@InvestigatorAttrs{..} iid = do
           ]
   pure a
 
-handleUseAbility a@InvestigatorAttrs{..} ab msg = do
+handleUseAbility a@InvestigatorAttrs {..} ab msg = do
   push $ Do msg
   pure a
 
-handleDoUseAbility a@InvestigatorAttrs{..} iid ability windows = do
+handleDoUseAbility a@InvestigatorAttrs {..} iid ability windows = do
+  -- A When window's pending effect (the Damaged/CheckDefeated a damage window stands in
+  -- front of) has to wait for this initiation to finish resolving, even when that
+  -- resolution is a nested skill test deferred past EndSkillTestWindow. Wrapping the
+  -- messages IN PLACE in MoveWithSkillTest does exactly that: handleSkillTestNesting
+  -- glues them behind a deferred test, and every other path unwraps them where they
+  -- stand, changing nothing.
+  lift
+    $ wrapMessagesMatchingNested
+      (\queued -> any (`Helpers.pendingWindowEffect` queued) windows)
+      MoveWithSkillTest
+  -- an initiation resolved out of a materialised queue holds its pending effects in the
+  -- queued ResolveWindowInitiations marker instead; hand them back to the queue, behind
+  -- this use, or behind the marker on the last initiation so the window's optional
+  -- reactions still get to change the damage (#5751)
+  lift $ releaseInitiationEffects iid ability windows
   activeInvestigator <- selectOne ActiveInvestigator
   mods <- filter (\m -> m.kind == MayIgnoreLocationEffectsAndKeywords) <$> getFullModifiers iid
   -- mayIgnoreLocationEffectsAndKeywords <- hasModifier iid MayIgnoreLocationEffectsAndKeywords
@@ -654,7 +756,10 @@ handleDoUseAbility a@InvestigatorAttrs{..} iid ability windows = do
     [] -> pushAll resolveAbility
     [x] -> do
       after <- checkAfter $ Window.CancelledOrIgnoredCardOrGameEffect x.source (toCardId <$> x.card)
-      push $ chooseOne player [Label "$label.ignoreEffect" [after], Label "$label.doNotIgnoreEffect" resolveAbility]
+      push
+        $ chooseOne
+          player
+          [Label "$label.ignoreEffect" [after], Label "$label.doNotIgnoreEffect" resolveAbility]
     _ -> error "Multiple may ignore modifiers, not sure which one to use"
   case find ((== ability) . usedAbility) investigatorUsedAbilities of
     Nothing -> do
@@ -692,14 +797,14 @@ handleDoUseAbility a@InvestigatorAttrs{..} iid ability windows = do
           | otherwise = used
       pure $ a & usedAbilitiesL %~ map updateUsed
 
-handleDoNotCountUseTowardsAbilityLimit a@InvestigatorAttrs{..} iid ability = do
+handleDoNotCountUseTowardsAbilityLimit a@InvestigatorAttrs {..} iid ability = do
   let
     updateUsed used
       | usedAbility used == ability = used {usedTimes = max 0 (usedTimes used - 1)}
       | otherwise = used
   pure $ a & usedAbilitiesL %~ map updateUsed
 
-handleResolvedAbility a@InvestigatorAttrs{..} = do
+handleResolvedAbility a@InvestigatorAttrs {..} = do
   depth <- getWindowDepth
   pure
     $ a

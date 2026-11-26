@@ -41,7 +41,9 @@ import Arkham.Scenario.Setup (ScenarioBuilderT)
 import Arkham.Scenario.Types (Field (ScenarioCounts))
 import Arkham.ScenarioLogKey (ScenarioCountKey (HemlockStandaloneDay, HemlockStandaloneNight))
 import Arkham.Source
-import Arkham.Story.Cards qualified as Stories
+import Arkham.Story.CardDefs.TheFeastOfHemlockVale.TheFinalDay qualified as Stories
+import Arkham.Story.CardDefs.TheFeastOfHemlockVale.TheFirstDay qualified as Stories
+import Arkham.Story.CardDefs.TheFeastOfHemlockVale.TheSecondDay qualified as Stories
 import Arkham.Target
 import Arkham.Trait (Trait (Dark))
 import Data.Monoid (First (..))
@@ -66,6 +68,10 @@ youCanTriggerCodex entry =
 codexDone :: Codex -> ModifierType
 codexDone entry = ScenarioModifierValue "codex:done" (toJSON entry)
 
+-- | This scenario's codex has no section for the entry.
+noCodexEntry :: Codex -> ModifierType
+noCodexEntry = codexDone
+
 codexFinished :: ReverseQueue m => Codex -> m ()
 codexFinished entry = eachInvestigator (codexFinishedFor entry)
 
@@ -87,7 +93,7 @@ makePreparationsForNextSurvey iid = do
 
   for_ persistAssets \(asset, _) -> setupModifier ScenarioSource asset Persist
   unless (null otherAssets) $ campaignI18n $ chooseOrRunOneM iid do
-    questionLabeled' "chooseAssetToKeepForNextSurvey"
+    questionLabeled "chooseAssetToKeepForNextSurvey"
     for_ (eachWithRest (map fst otherAssets)) \(asset, rest) ->
       targeting asset do
         setupModifier ScenarioSource asset Persist

@@ -25,6 +25,7 @@ import Arkham.Location.BreachStatus
 import Arkham.Location.Cards
 import Arkham.Location.FloodLevel
 import Arkham.Location.Grid
+import Arkham.Location.Group
 import Arkham.LocationSymbol
 import Arkham.Matcher.Base (Be (..))
 import Arkham.Matcher.Location (LocationMatcher (..))
@@ -95,12 +96,14 @@ data instance Field Location :: Type -> Type where
   LocationPrintedShroud :: Field Location (Maybe GameValue)
   LocationShroud :: Field Location (Maybe Int)
   LocationJustShroud :: Field Location Int
+  LocationBaseShroud :: Field Location Int
   LocationTokens :: Field Location Tokens
   LocationTraits :: Field Location (Set Trait)
   LocationUnrevealedName :: Field Location Name
   LocationVengeance :: Field Location (Maybe Int)
   LocationVictory :: Field Location (Maybe Int)
   LocationPosition :: Field Location (Maybe Pos)
+  LocationGroupMembership :: Field Location (Maybe GroupMembership)
   LocationCostToEnterUnrevealed :: Field Location Cost
   LocationKeys :: Field Location (Set ArkhamKey)
   LocationSeals :: Field Location (Set Seal)
@@ -131,12 +134,14 @@ fieldLens = \case
   LocationPrintedShroud -> shroudL
   LocationShroud -> virtual
   LocationJustShroud -> virtual
+  LocationBaseShroud -> virtual
   LocationConnectedMatchers -> connectedMatchersL
   LocationRevealedConnectedMatchers -> revealedConnectedMatchersL
   LocationRevealed -> revealedL
   LocationConnectsTo -> connectsToL
   LocationCardsUnderneath -> cardsUnderneathL
   LocationPosition -> positionL
+  LocationGroupMembership -> groupL
   LocationCostToEnterUnrevealed -> costToEnterUnrevealedL
   LocationInvestigateSkill -> investigateSkillL
   LocationInFrontOf -> virtual
@@ -206,6 +211,7 @@ instance FromJSON (SomeField Location) where
     "LocationPlacement" -> pure $ SomeField LocationPlacement
     "LocationInvestigateSkill" -> pure $ SomeField LocationInvestigateSkill
     "LocationJustShroud" -> pure $ SomeField LocationJustShroud
+    "LocationBaseShroud" -> pure $ SomeField LocationBaseShroud
     "LocationKeywords" -> pure $ SomeField LocationKeywords
     "LocationLabel" -> pure $ SomeField LocationLabel
     "LocationName" -> pure $ SomeField LocationName
@@ -228,8 +234,10 @@ instance FromJSON (SomeField Location) where
     "LocationVictory" -> pure $ SomeField LocationVictory
     "LocationInvestigateDifficulty" -> pure $ SomeField LocationInvestigateDifficulty
     "LocationPosition" -> pure $ SomeField LocationPosition
+    "LocationGroupMembership" -> pure $ SomeField LocationGroupMembership
     "LocationCostToEnterUnrevealed" -> pure $ SomeField LocationCostToEnterUnrevealed
     "LocationGlobalMeta" -> pure $ SomeField LocationGlobalMeta
+    "LocationConcealedCards" -> pure $ SomeField LocationConcealedCards
     _ -> error "no such Location field"
 
 instance Entity LocationAttrs where
@@ -271,7 +279,7 @@ instance HasCardCode LocationAttrs where
   toCardCode = locationCardCode
 
 instance HasCardDef LocationAttrs where
-  toCardDef a = case lookup (locationCardCode a) (allLocationCards <> allSpecialLocationCards <> allEnemyLocationCards) of
+  toCardDef a = case lookup (locationCardCode a) (allLocationCards <> allSpecialLocationCards <> allEnemyLocationCards) <|> lookupCustomCardDef (locationCardCode a) of
     Just def -> def
     Nothing ->
       error $ "missing card def for location " <> show (locationCardCode a)
@@ -340,6 +348,7 @@ locationWith f def shroud' revealClues g =
             , locationBreaches = Nothing
             , locationFloodLevel = Nothing
             , locationPosition = Nothing
+            , locationGroup = Nothing
             , locationBeingRemoved = False
             , locationConcealedCards = []
             , locationOutOfGame = False

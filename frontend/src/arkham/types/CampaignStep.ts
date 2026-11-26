@@ -2,10 +2,18 @@ import * as JsonDecoder from 'ts.data.json'
 import scenarios from '@/arkham/data/scenarios'
 import type { Game } from '@/arkham/types/Game'
 import type { Scenario } from '@/arkham/types/Scenario'
-import { toCamelCase } from '@/arkham/helpers'
+import { imgsrc, toCamelCase } from '@/arkham/helpers'
 import { useI18n } from 'vue-i18n';
-import { scenarioIdToI18n } from '@/arkham/types/Scenario'
+import { campaignIdToI18n, scenarioIdToI18n } from '@/arkham/types/Scenario'
+import { localizedScenarioName } from '@/arkham/scenarioNames'
 import { ScenarioOptions, defaultScenarioOptions, scenarioOptionsDecoder } from '@/arkham/types/ScenarioOptions';
+
+/* The locale scope a campaign's own text lives under. By id first, so a "Return
+to" box reads the campaign's scope rather than a scope of its own that no locale
+file has; by name for anything the id table does not know. */
+function campaignScope(campaign: { id: string; name: string }): string {
+  return campaignIdToI18n(campaign.id) ?? toCamelCase(campaign.name)
+}
 
 // Resolves a scenario name by id, including scenarios nested inside
 // multi-scenario side stories (e.g. Guardians of the Abyss).
@@ -31,6 +39,7 @@ export type CampaignStep
   | ResupplyPoint
   | CheckpointStep
   | CampaignSpecificStep
+  | CampaignOptionStep
   | ContinueCampaignStep
   | StandaloneScenarioStep
   | StandaloneScenarioStepWithOptions
@@ -57,6 +66,22 @@ export type CampaignSpecificStep = {
   tag: 'CampaignSpecificStep';
   contents: [string, string | null];
 }
+
+/* An extra action the campaign offered on the continuation screen. The step the
+ * screen was showing rides along so the campaign can hand the table back to it;
+ * nothing here needs it, so only the key is decoded. */
+export type CampaignOptionStep = {
+  tag: 'CampaignOptionStep';
+  contents: string;
+}
+
+export const campaignOptionStepDecoder = JsonDecoder.object<CampaignOptionStep>(
+  {
+    tag: JsonDecoder.literal('CampaignOptionStep'),
+    contents: JsonDecoder.tuple([JsonDecoder.string(), JsonDecoder.succeed()], 'contents').map(([key]) => key),
+  },
+  'CampaignOptionStep',
+);
 
 export type EpilogueStep = {
   tag: 'EpilogueStep';
@@ -229,6 +254,7 @@ export const campaignStepDecoder = JsonDecoder.oneOf<CampaignStep>(
     prologueStepDecoder,
     resupplyPointStepDecoder,
     campaignSpecificStepDecoder,
+    campaignOptionStepDecoder,
     scenarioStepDecoder,
     scenarioStepWithOptionsDecoder,
     standaloneScenarioStepDecoder,
@@ -275,6 +301,10 @@ export function extendWithOptions(step: ScenarioStep | ScenarioStepWithOptions |
 
 export function campaignStepName(game: Game, step: CampaignStep, scenario?: Scenario) {
   const { t, te } = useI18n();
+  const scenarioName = (id: string) => {
+    const normalized = id.replace(/^c(?=[0-9:])/, '')
+    return localizedScenarioName(normalized, findScenarioName(normalized) || 'Unknown Scenario', t, te)
+  }
   if (scenario) {
     const scenarioId = scenario.id.replace(/^c/, '')
     if (step.tag === 'CheckpointStep') {
@@ -295,11 +325,11 @@ export function campaignStepName(game: Game, step: CampaignStep, scenario?: Scen
       if (te(key)) return t(key)
     }
 
-    return findScenarioName(scenarioId) || "Unknown Scenario"
+    return scenarioName(scenarioId)
   }
 
-  if (step.tag === 'StandaloneScenarioStep') {
-    const scenarioId = step.contents[0].slice(1)
+  if (step.tag === 'StandaloneScenarioStep' || step.tag === 'StandaloneScenarioStepWithOptions') {
+    const scenarioId = step.contents[0].replace(/^c(?=[0-9:])/, '')
     if (step.contents[1]?.tag === 'CheckpointStep') {
       const prefix = scenarioIdToI18n(scenarioId)
       const key = `${prefix}.names.checkpoint${step.contents[1].contents}`
@@ -317,22 +347,20 @@ export function campaignStepName(game: Game, step: CampaignStep, scenario?: Scen
       const key = `${prefix}.names.${part}`
       if (te(key)) return t(key)
     }
-    return findScenarioName(scenarioId) || "Unknown Scenario"
+    return scenarioName(scenarioId)
   }
 
   if (step.tag === 'ScenarioStep') {
-    const scenarioId = step.contents.slice(1)
-    return findScenarioName(scenarioId) || "Unknown Scenario"
+    return scenarioName(step.contents)
   }
 
   if (step.tag === 'ScenarioStepWithOptions') {
-    const scenarioId = step.contents[0].slice(1)
-    return findScenarioName(scenarioId) || "Unknown Scenario"
+    return scenarioName(step.contents[0])
   }
 
   if (step.tag === 'InterludeStep') {
     if (game.campaign) {
-      const key = `${toCamelCase(game.campaign.name)}.interludes.${step.contents[0]}`
+      const key = `${campaignScope(game.campaign)}.interludes.${step.contents[0]}`
       if (te(key)) {
         return t(key)
       }
@@ -350,7 +378,7 @@ export function campaignStepName(game: Game, step: CampaignStep, scenario?: Scen
 
   if (step.tag === 'PrologueStep') {
     if (game.campaign) {
-      const key = `${toCamelCase(game.campaign.name)}.headings.prologue`
+      const key = `${campaignScope(game.campaign)}.headings.prologue`
       if (te(key)) return t(key)
     }
     return t('headings.prologue')
@@ -368,10 +396,31 @@ export function campaignStepName(game: Game, step: CampaignStep, scenario?: Scen
   if (step.tag === 'CampaignSpecificStep') {
     if (game.campaign) {
       const [a, b] = step.contents
-      const key = `${toCamelCase(game.campaign.name)}.headings.${b ? `${a}.${b}`: a}`
+      const key = `${campaignScope(game.campaign)}.headings.${b ? `${a}.${b}`: a}`
       if (te(key)) return t(key)
     }
   }
 
   return "Unknown step: " + step.tag
+}
+
+/** The encounter-set icon for a step that names a scenario, if it names one. */
+export function campaignStepIcon(step: CampaignStep): string | null {
+  const scenarioId = step.tag === 'ScenarioStep'
+    ? step.contents
+    : step.tag === 'ScenarioStepWithOptions'
+      || step.tag === 'StandaloneScenarioStep'
+      || step.tag === 'StandaloneScenarioStepWithOptions'
+      ? step.contents[0]
+      : null
+
+  if (!scenarioId) return null
+
+  const homebrewMatch = scenarioId.match(/^c?:([^:]+):(.+)$/)
+  if (homebrewMatch) {
+    const [, campaignId, setId] = homebrewMatch
+    return imgsrc(`homebrew/${campaignId}/sets/${setId}.png`)
+  }
+
+  return imgsrc(`sets/${scenarioId.replace(/^c/, '')}.png`)
 }
